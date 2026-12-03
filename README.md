@@ -9,6 +9,7 @@ is a separate backend behind a shared interface.
 **Status: spike.** The library currently contains the pure crypto primitives, the SigV4 signer,
 S3 request builders, and the transport capability. `SPIKE.md` records what was measured, the
 provider matrix, the verification plan, and the overlap with other Scidonia libraries.
+`ROADMAP.md` is the dependency plan for the delivery items.
 
 ## Layout
 
