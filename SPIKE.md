@@ -278,16 +278,22 @@ The **HTTP/transport consolidation is delivered**: `scidonia-cloud-lean` depends
 client-to-client edge. Every later fix (streaming request bodies, redirect handling, TLS
 behavior, deadline semantics) has one owner.
 
-What remains is an upstream wishlist for `sc-http-lean`, not a reason to depend on another
-client:
+Filed upstream, so the client does not carry a private workaround for each:
 
-- an **effect-generic capability** with `buffered` and `streaming`, so an IO session and a
-  LeanIn-native stream share one seam;
-- **date/time formatting** (`Date`, `x-ms-date`, `x-amz-date`);
-- **header ergonomics** (#30) and UTF-8 header text (#31);
-- **raw query pairs** for byte-exact canonicalization;
-- a **buffered-body bound** for error responses;
-- the open transport gaps #14, #15, #29, and #32.
+| Issue | Gap |
+| --- | --- |
+| #33 | Effect-generic session/pool driver |
+| #34 | Streamed response over a pooled carrier |
+| #35 | Early final response during a request-body write |
+| #36 | Pure UTC date/time formatting |
+| #37 | Public authority and origin-form target helpers |
+| #38 | All header values and a combine rule |
+| #39 | Encoded pairs from a raw query |
+| #40 | Buffered response body bound |
+
+Already open and not duplicated: #14 (abandoned `TransportStd` socket), #15 (deadline during
+DNS/connect/TLS write), #29 (LeanIn absolute deadline), #30 (header construction), #31 (UTF-8
+header text), #32 (`TransportStd` connect timeout).
 
 ## Milestones
 
