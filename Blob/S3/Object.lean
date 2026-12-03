@@ -1,0 +1,303 @@
+/-
+  Object operations: the four exchanges a client performs on one object.
+
+  A request builder in `Blob.S3` describes an object operation but does not sign it, and the
+  signing client in `Blob.Transport` adds the credential-derived headers. This module joins the
+  two in an effect that supplies the clock and the carrier, so a caller names an operation and
+  its options rather than assembling headers at each call site.
+
+  Three properties are load-bearing:
+
+  * A `GET` streams. It uses `Transport.streaming` and hands the caller the live body, so an
+    object's bytes are never assembled by this module. A non-success status is the exception:
+    the small error document is read from the stream, decoded, and returned as a typed service
+    response.
+  * A `PUT` carries either a whole `ByteArray` or an `Http.BodySource`. The source form selects
+    the signer's `UNSIGNED-PAYLOAD` policy, because this module never opens, hashes, or
+    materializes a source; the whole-body form lets the signer digest the array it already has.
+  * Every header the operation adds is attached before signing, so `Range`, the conditional
+    fields, the content type, and `x-amz-meta-*` are part of the canonical request.
+
+  Failure is one typed value: a transport refusal, a builder or signer refusal, an undecodable
+  error document, or the provider's own `<Error>` response with its class, code, and message
+  preserved.
+-/
+import Blob.S3
+import Blob.S3.Error
+import Blob.Time
+import Blob.Transport
+
+namespace Blob.S3.Object
+
+open Http
+
+/-! ## Response values -/
+
+/-- The metadata an object response carries. `etag` keeps its quotes, because it is echoed back
+verbatim by a later multipart completion. `userMetadata` holds the `x-amz-meta-*` fields with the
+prefix removed, in response order. -/
+structure Metadata where
+  etag : Option String := none
+  contentType : Option String := none
+  contentLength : Option Nat := none
+  userMetadata : Array (String × String) := #[]
+deriving Repr, BEq
+
+/-- One object read, once its head has been received. `status` distinguishes a normal response
+from `304 Not Modified`, which is a successful answer to a conditional read rather than an
+error; either way `stream` is the live body, and a `304` has no body pieces. The caller owns that
+stream: it pulls the pieces it wants to completion, or calls `close` when it abandons the read. -/
+structure GetResult (m : Type → Type) where
+  status : Http.Status
+  metadata : Metadata
+  stream : Blob.Stream m
+
+/-- Why an object operation did not return a result. A provider error keeps the decoded class,
+code, and message; everything else is an operation failure. -/
+inductive Failure where
+  /-- The carrier did not complete the exchange. -/
+  | transport (cause : Blob.TransportError)
+  /-- The operation produced a request this module refused to build. -/
+  | build (detail : String)
+  /-- The signer refused the request. -/
+  | sign (detail : String)
+  /-- A non-success response body was not an S3 `<Error>` document. -/
+  | decode (cause : Blob.S3.Error.DecodeError)
+  /-- The provider returned a typed S3 error. -/
+  | service (response : Blob.S3.Error.Response)
+deriving Repr
+
+/-! ## Request options -/
+
+/-- The optional headers a `GET` carries. A range is inclusive and one pair; the two date
+conditionals are epoch seconds, formatted as RFC 1123 by `Blob.Time`, so the header carries a
+fixed spelling rather than host-dependent text. -/
+structure GetOptions where
+  range : Option (Nat × Nat) := none
+  ifMatch : Option String := none
+  ifNoneMatch : Option String := none
+  ifModifiedSince : Option Nat := none
+  ifUnmodifiedSince : Option Nat := none
+deriving Repr
+
+/-- The body of a `PUT`. `source` is never opened or buffered here; the transport pulls it one
+piece at a time and the source's declared length supplies `Content-Length`. -/
+inductive PutBody where
+  | bytes (data : ByteArray)
+  | source (source : Http.BodySource)
+
+/-- The optional headers a `PUT` carries. A metadata name is the suffix after `x-amz-meta-`; the
+prefix is added here, so a caller cannot accidentally sign a header outside that namespace. -/
+structure PutOptions where
+  contentType : Option String := none
+  metadata : Array (String × String) := #[]
+deriving Repr
+
+/-! ## Helpers -/
+
+/-- A response status in the 2xx range. -/
+private def isSuccess (status : Http.Status) : Bool :=
+  200 ≤ status.code && status.code < 300
+
+/-- A `GET` status that carries a successful answer: 2xx, or the `304` a satisfied conditional
+read returns. -/
+private def isGetSuccess (status : Http.Status) : Bool :=
+  isSuccess status || status.code == 304
+
+private def headerValue? (headers : Array Http.Header) (name : String) : Option String :=
+  headers.findSome? fun header => if header.nameEq name then some header.value else none
+
+/-- The object metadata carried by a response head. -/
+private def metadataOfHeaders (headers : Array Http.Header) : Metadata :=
+  let userMetadata := headers.foldl (fun fields header =>
+    let name := header.name.toLower
+    if name.startsWith "x-amz-meta-" then
+      fields.push (name.drop 11 |>.toString, header.value)
+    else
+      fields) #[]
+  { etag := headerValue? headers "etag"
+    contentType := headerValue? headers "content-type"
+    contentLength := (headerValue? headers "content-length").bind String.toNat?
+    userMetadata }
+
+/-- Add one header to a request under construction, refusing an invalid field instead of
+letting a malformed value reach the wire. -/
+private def addHeader (request : Http.Request) (name value : String) :
+    Except Failure Http.Request :=
+  match request.withHeader? name value with
+  | .ok request => pure request
+  | .error _ => throw (.build s!"the operation produced an invalid header {name}")
+
+private def headerOfDate (name : String) (epochSeconds : Nat) :
+    Except Failure (String × String) :=
+  match Blob.Time.rfc1123 epochSeconds with
+  | some value => pure (name, value)
+  | none =>
+      throw (.build s!"{name} epoch {epochSeconds} is outside the supported UTC range")
+
+/-- Sign one request, naming the payload policy explicitly. A whole body is digested by the
+signer; a source selects `UNSIGNED-PAYLOAD`, because the signer never opens the source and this
+module must not either. -/
+private def signRequest (client : Blob.Client m) (timestamp : Blob.SigV4.Timestamp)
+    (request : Http.Request) (unsignedPayload : Bool) : Except Failure Http.Request :=
+  match Blob.SigV4.signRequest
+    { request
+      credentials := client.credentials
+      timestamp
+      region := client.endpoint.region
+      service := client.endpoint.service
+      unsignedPayload } with
+  | .ok request => pure request
+  | .error detail => throw (.sign detail)
+
+/-- Decode a non-success response body onto the provider's typed error, or report why the body
+was not an S3 error document. -/
+private def serviceFailure (body : ByteArray) : Failure :=
+  match Blob.S3.Error.parse body with
+  | .ok response => .service response
+  | .error cause => .decode cause
+
+/-- A buffered exchange succeeds only on a 2xx status; anything else carries an error document. -/
+private def checkBuffered (response : Http.Response) : Except Failure Http.Response :=
+  if isSuccess response.status then
+    .ok response
+  else
+    .error (serviceFailure response.body)
+
+private def buildGet (client : Blob.Client m) (object : ObjectRef)
+    (options : GetOptions) : Except Failure Http.Request := do
+  let request ←
+    match Blob.S3.getObject client.endpoint object options.range with
+    | .ok request => pure request
+    | .error detail => throw (.build detail)
+  let mut request := request
+  if let some value := options.ifMatch then
+    request ← addHeader request "If-Match" value
+  if let some value := options.ifNoneMatch then
+    request ← addHeader request "If-None-Match" value
+  if let some epochSeconds := options.ifModifiedSince then
+    let (name, value) ← headerOfDate "If-Modified-Since" epochSeconds
+    request ← addHeader request name value
+  if let some epochSeconds := options.ifUnmodifiedSince then
+    let (name, value) ← headerOfDate "If-Unmodified-Since" epochSeconds
+    request ← addHeader request name value
+  pure request
+
+private def buildPut (client : Blob.Client m) (object : ObjectRef) (body : PutBody)
+    (options : PutOptions) : Except Failure Http.Request := do
+  let built :=
+    match body with
+    | .bytes data => Blob.S3.putObject client.endpoint object data options.contentType
+    | .source _ => Blob.S3.putObject client.endpoint object .empty options.contentType
+  let base ←
+    match built with
+    | .ok request => pure request
+    | .error detail => throw (.build detail)
+  let mut request :=
+    match body with
+    | .bytes _ => base
+    | .source source => { base with bodySource := some source }
+  for field in options.metadata do
+    request ← addHeader request ("x-amz-meta-" ++ field.1) field.2
+  pure request
+
+/-- Read an error response's stream to completion. The body of an `<Error>` document is small;
+the only reason to read it here is to decode the provider's code and message. -/
+private partial def readStreamBody {m : Type → Type} [Monad m] (stream : Blob.Stream m)
+    (body : ByteArray) : m (Except Failure ByteArray) := do
+  match ← stream.next with
+  | .error cause => pure (.error (.transport cause))
+  | .ok none => pure (.ok body)
+  | .ok (some (.data bytes)) => readStreamBody stream (body.append bytes)
+  | .ok (some (.trailers _)) => readStreamBody stream body
+
+/-! ## Operations -/
+
+/-- `GET` an object. The head is available on success and the body is a live stream; a `304`
+answer to a conditional read is also a success, with an empty body. A non-success status is
+drained, decoded, and returned as a typed service failure. -/
+def getObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : ObjectRef)
+    (options : GetOptions := {}) : m (Except Failure (GetResult m)) := do
+  let timestamp ← client.clock
+  match buildGet client object options with
+  | .error failure => pure (.error failure)
+  | .ok request =>
+    match signRequest client timestamp request false with
+    | .error failure => pure (.error failure)
+    | .ok signed =>
+      match ← Blob.Transport.streaming signed with
+      | .error cause => pure (.error (.transport cause))
+      | .ok stream =>
+        if isGetSuccess stream.response.status then
+          pure (.ok
+            { status := stream.response.status
+              metadata := metadataOfHeaders stream.response.headers
+              stream })
+        else
+          match ← readStreamBody stream .empty with
+          | .error failure =>
+            stream.close
+            pure (.error failure)
+          | .ok body =>
+            stream.close
+            pure (.error (serviceFailure body))
+
+/-- `HEAD` an object. The body is never read; a non-success head still carries the provider's
+error document only when the carrier delivered one. -/
+def headObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : ObjectRef) :
+    m (Except Failure Metadata) := do
+  let timestamp ← client.clock
+  match Blob.S3.headObject client.endpoint object with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+    match signRequest client timestamp request false with
+    | .error failure => pure (.error failure)
+    | .ok signed =>
+      match ← Blob.Transport.buffered signed with
+      | .error cause => pure (.error (.transport cause))
+      | .ok response =>
+        match checkBuffered response with
+        | .error failure => pure (.error failure)
+        | .ok _ => pure (.ok (metadataOfHeaders response.headers))
+
+/-- `PUT` an object from a whole body or a body source. The whole body is signed by its digest;
+a source is signed with `UNSIGNED-PAYLOAD` and is never opened here. -/
+def putObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : ObjectRef)
+    (body : PutBody) (options : PutOptions := {}) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match buildPut client object body options with
+  | .error failure => pure (.error failure)
+  | .ok request =>
+    let unsignedPayload :=
+      match body with
+      | .bytes _ => false
+      | .source _ => true
+    match signRequest client timestamp request unsignedPayload with
+    | .error failure => pure (.error failure)
+    | .ok signed =>
+      match ← Blob.Transport.buffered signed with
+      | .error cause => pure (.error (.transport cause))
+      | .ok response =>
+        match checkBuffered response with
+        | .error failure => pure (.error failure)
+        | .ok _ => pure (.ok ())
+
+/-- `DELETE` an object. S3 reports success for an absent key, so a 2xx answer is the whole
+outcome. -/
+def deleteObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (object : ObjectRef) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.deleteObject client.endpoint object with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+    match signRequest client timestamp request false with
+    | .error failure => pure (.error failure)
+    | .ok signed =>
+      match ← Blob.Transport.buffered signed with
+      | .error cause => pure (.error (.transport cause))
+      | .ok response =>
+        match checkBuffered response with
+        | .error failure => pure (.error failure)
+        | .ok _ => pure (.ok ())
+
+end Blob.S3.Object
