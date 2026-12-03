@@ -321,10 +321,11 @@ header text), #32 (`TransportStd` connect timeout).
    `4dd0a6e1704892fc523855f64c47dae681872a6c`. Keep the existing whole-body S3 builders for
    now and add source-backed builders in later operation work. `signRequest` refuses a
    source-backed request unless an explicit payload hash or `UNSIGNED-PAYLOAD` is selected.
-2. **XML reader. Resolved: use `scidonia/lexpat`.** A hand-written parser was rejected; common
-   format parsers are dependencies, not this library's code. `lexpat` is pinned at the
-   release-candidate commit `4b3c6ed68342e577df441a698a178644a0fdb1d5` (the `v0.1.0` tag is
-   pending). B2 maps its events to the S3 types and keeps only a bounded completion writer.
+2. **XML reader and writer. Resolved: use `scidonia/lexpat`.** A hand-written parser was
+   rejected; common format parsers are dependencies, not this library's code. `lexpat` is pinned
+   at the `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the
+   `v0.1.0` tag is not yet published; move to the tag when available). B2 maps its events to the
+   S3 types; the multipart completion writer uses lexpat's writer, not an in-tree writer.
 3. **One client or two.** A neutral `Blob` interface with S3 and Azure backends, or an S3-only
    interface plus an Azure adapter that is explicitly different? Recommendation: neutral
    interface for get/put/list/delete/presign; Azure-only features stay behind capability-gated

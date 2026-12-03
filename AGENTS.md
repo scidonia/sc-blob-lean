@@ -55,9 +55,10 @@ The package pins `sc-http-lean` at tag `v0.2.0`, whose manifest revision is
 build, the check executable, and the axiom probe; a result belongs to the pinned revision it
 observed. The sibling path checkout is no longer used.
 
-The package also pins `scidonia/lexpat` at the release-candidate commit
-`4b3c6ed68342e577df441a698a178644a0fdb1d5`; the `v0.1.0` tag is pending on the public remote
-(`scidonia/lexpat#1`). XML parsing uses that library, not an in-tree parser.
+The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
+`5f9a8fb9b622670c67392866a3089c26f16edf3c`; the `v0.1.0` tag is not yet published because of
+upstream CI churn. XML parsing and the multipart completion writer use that library, not an
+in-tree parser or writer. Move to the tag when it is published.
 
 The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
 any Python process. Another implementation may be read as evidence for provider URL patterns and

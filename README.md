@@ -46,9 +46,10 @@ require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.2.0"
 `4dd0a6e1704892fc523855f64c47dae681872a6c`; the annotated tag object is
 `b8f4693c7166e91d950b8309472c07f67f158575`.
 
-XML parsing uses `scidonia/lexpat`, pinned at the release-candidate commit
-`4b3c6ed68342e577df441a698a178644a0fdb1d5` (the `v0.1.0` tag is pending). The package does not
-carry its own XML parser.
+XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
+`dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is
+not yet published). The package does not carry its own XML parser or writer. Move to the tag when
+available.
 
 The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
 binding to `urlblob`. That project is reference reading only for provider URL patterns and

@@ -27,10 +27,10 @@ codecs. The pin is the `v0.2.0` tag, the revision that carries `BodySource`/`Bod
 resolves to. -/
 require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.2.0"
 
-/-- XML 1.0 parsing for untrusted input, used by the S3 response decoders. Pinned to the
-release-candidate commit; the `v0.1.0` tag is not yet visible on the public remote, tracked in
-`scidonia/lexpat#1`. -/
-require lexpat from git "https://github.com/scidonia/lexpat.git"@"4b3c6ed68342e577df441a698a178644a0fdb1d5"
+/-- XML 1.0 parsing and writing for untrusted input, used by the S3 response decoders and the
+multipart completion writer. Pinned to the `dag/xml-writer` branch commit; the `v0.1.0` tag is
+not yet published. Move to the tag when available. -/
+require lexpat from git "https://github.com/scidonia/lexpat.git"@"5f9a8fb9b622670c67392866a3089c26f16edf3c"
 
 /-- The blob library. The root module is `Blob`, and the submodule glob adds every module under
 `Blob/` as it lands. -/
