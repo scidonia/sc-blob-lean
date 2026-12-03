@@ -55,6 +55,10 @@ The package pins `sc-http-lean` at tag `v0.2.0`, whose manifest revision is
 build, the check executable, and the axiom probe; a result belongs to the pinned revision it
 observed. The sibling path checkout is no longer used.
 
+The package also pins `scidonia/lexpat` at the release-candidate commit
+`4b3c6ed68342e577df441a698a178644a0fdb1d5`; the `v0.1.0` tag is pending on the public remote
+(`scidonia/lexpat#1`). XML parsing uses that library, not an in-tree parser.
+
 The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
 any Python process. Another implementation may be read as evidence for provider URL patterns and
 range semantics, but no runtime, build, or subprocess dependency is permitted.
@@ -62,3 +66,15 @@ range semantics, but no runtime, build, or subprocess dependency is permitted.
 It also must not depend on `scidonia-cloud-lean`. Blob storage and cloud APIs are independent
 clients over `sc-http-lean`; reading the cloud client for context is fine, importing it is not.
 Generic behavior shared by both belongs upstream in `sc-http-lean`, or is implemented here.
+
+## Format codecs
+
+A parser for a common format is never implemented in this package. Use a separately maintained
+library, pinned like any other dependency; the blob layer owns the S3/Azure schema mapping,
+signing, and request construction, not the grammar.
+
+- XML parsing uses `lexpat`.
+- JSON, when a provider path needs it, uses Lean's `Json` or a dedicated JSON library.
+- A minimal bounded serializer for one fixed protocol document is the only permitted exception,
+  and only when no maintained writer exists; test it and record why.
+- Test-only parsers for fixed fixtures are outside this rule.

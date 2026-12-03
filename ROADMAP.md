@@ -26,6 +26,14 @@ The smallest useful client is B0, B1, B2, B3, B4, B5, and B7: object get/put/hea
 presigning, and error mapping on AWS-shaped storage. Multipart (B6), the retry/redirect driver
 (B8), provider descriptors (B9), Azure (B12, B13), and the proofs (B10, B11) follow.
 
+## Format codecs
+
+Parsers for common formats are dependencies, not this library's code. XML uses `lexpat`, pinned
+at the release-candidate commit `4b3c6ed68342e577df441a698a178644a0fdb1d5` (the `v0.1.0` tag is
+pending). JSON, if a provider path needs it, uses Lean's `Json` or a dedicated library. B2 is
+re-scoped to the S3 schema/event layer over `lexpat` plus a bounded completion writer; its JSON
+item outcome is amended when the item lands.
+
 ## Dependency graph
 
 ```mermaid

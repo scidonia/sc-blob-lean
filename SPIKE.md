@@ -116,7 +116,7 @@ permutation of the input parameters, so sorting neither drops nor invents a para
 | Delivered upstream: `Request.bodySource` with `BodySource`/`BodyReader` (#18) | The pinned API can carry replayable request bytes, while this spike's `putObject` and `uploadPart` builders remain whole-body only. | Add source-backed builders in later operation work; `signRequest` already refuses a source without explicit `payloadHash` or `UNSIGNED-PAYLOAD`. |
 | Delivered upstream: `Http.Session` applies retry and redirect (#11); `Http.Session.Pool` reuses connections (#12); `ConnectionMode.keepAlive` exists | These APIs are present in the pinned dependency; this spike retains the generic `Blob.Transport` seam and does not yet integrate the session or pool. | Use the session/pool for buffered operations when those operation and adapter paths land. |
 | The renderer still refuses a caller-supplied `Transfer-Encoding` | AWS SigV4 streaming (`aws-chunked`) is unavailable; a source without a declared length uses ordinary chunked framing, not signed chunks. | Use a declared length and `UNSIGNED-PAYLOAD` (or a two-pass hash); do not use `aws-chunked`. |
-| No XML codec | S3 listings, multipart completion responses, and errors are XML. | `sc-blob` needs a small strict XML reader for S3's restricted schema. |
+| XML parsing | S3 listings, multipart completion responses, and errors are XML. | Use pinned `lexpat`; `sc-blob` keeps only the S3 schema mapping and a bounded completion writer. |
 | No digest/HMAC/base64 in the HTTP package | Signing is impossible without a crypto layer. | `sc-blob` carries pure primitives (this spike); keep them transport-independent. |
 | Open #14: no deterministic socket close for an abandoned `TransportStd` exchange | A deadline, cancellation, or dropped stream can hold the socket and TLS session until GC. | Prefer completion; cap abandoned work; track #14. |
 | Open #15: DNS, connect, and TLS write can outlast a deadline or cancellation | A stalled connect or write is bounded only by the operating system. | Use the exchange deadline plus an outer bound; track #15. |
@@ -307,7 +307,7 @@ header text), #32 (`TransportStd` connect timeout).
 | Milestone | Outcome | Evidence |
 | --- | --- | --- |
 | **M0 (this spike)** | Crypto, SigV4, S3 request builders, transport shape, design and provider matrix. | 33/33 vector, signing and render checks on pinned `sc-http-lean` revision `4dd0a6e1704892fc523855f64c47dae681872a6c`; one kernel-checked invariant. |
-| **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, strict XML reader, typed error mapping, `Http.Session`/pool over both adapters, and object-body streaming. | Scripted peer contracts per operation; AWS vectors; buffered operations through the session and object bodies through the streaming route. |
+| **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, S3 XML decoding over `lexpat`, typed error mapping, `Http.Session`/pool over both adapters, and object-body streaming. | Scripted peer contracts per operation; AWS vectors; buffered operations through the session and object bodies through the streaming route. |
 | **M2** | Multipart: plan, part upload, completion document, ETag chaining, abort, list-parts; S3 region discovery and re-signing above `Http.Session`. | Plan theorems; peer scenarios for each part failure and completion; redirect scenario. |
 | **M3** | Presigning: GET and PUT, expiry bounds, signed headers, exact rendering; a URL-only surface for stat/get/put. | Vector and theorem evidence; round-trip render/parse checks. |
 | **M4** | Providers: R2, B2, Hetzner, GCS XML; capability table; gated live interop. | Per-provider matrix check; live report, not a CI gate. |
@@ -321,9 +321,10 @@ header text), #32 (`TransportStd` connect timeout).
    `4dd0a6e1704892fc523855f64c47dae681872a6c`. Keep the existing whole-body S3 builders for
    now and add source-backed builders in later operation work. `signRequest` refuses a
    source-backed request unless an explicit payload hash or `UNSIGNED-PAYLOAD` is selected.
-2. **XML reader.** Hand-written strict reader for the S3 schema, or a general XML library? A
-   general parser adds a dependency and attack surface; S3 responses are a small grammar.
-   Recommendation: strict reader with explicit element whitelists and bounds.
+2. **XML reader. Resolved: use `scidonia/lexpat`.** A hand-written parser was rejected; common
+   format parsers are dependencies, not this library's code. `lexpat` is pinned at the
+   release-candidate commit `4b3c6ed68342e577df441a698a178644a0fdb1d5` (the `v0.1.0` tag is
+   pending). B2 maps its events to the S3 types and keeps only a bounded completion writer.
 3. **One client or two.** A neutral `Blob` interface with S3 and Azure backends, or an S3-only
    interface plus an Azure adapter that is explicitly different? Recommendation: neutral
    interface for get/put/list/delete/presign; Azure-only features stay behind capability-gated
