@@ -29,6 +29,7 @@
   continuation state; this module does not iterate pages or retry requests on the caller's
   behalf.
 -/
+import Init.Data.List.Sort
 import Blob.S3
 import Blob.S3.Error
 import Blob.S3.Xml
@@ -91,7 +92,7 @@ deriving Repr, BEq, DecidableEq
 /-- Build the parts from a remaining count, the next part number, and the next input offset.
 The offset is accumulated from the lengths already emitted, so adjacent parts are contiguous by
 construction. -/
-private def buildParts (inputLength partSize : Nat) :
+def buildParts (inputLength partSize : Nat) :
     Nat → Nat → Nat → Array PlannedPart → Array PlannedPart
   | 0, _, _, parts => parts
   | count + 1, partNumber, offset, parts =>
@@ -409,13 +410,21 @@ private def writerFailure (error : LexPat.Writer.Error) : Failure :=
   | .limitExceeded limit =>
       .build s!"the completion document exceeds the {limit}-byte limit"
 
+/-- Order completion parts by nondecreasing part number. Every supplied `(partNumber, etag)`
+pair is kept exactly once; among parts with the same part number the emitted order is
+unspecified. -/
+def orderedParts (parts : Array (Nat × String)) : Array (Nat × String) :=
+  (parts.toList.mergeSort
+    (fun left right => decide (left.1 ≤ right.1))).toArray
+
 /-- The CompleteMultipartUpload document. Parts are sorted by ascending part number, because the
-provider joins them in document order, and each ETag is emitted exactly as supplied, quotes
-included. Text escaping and the byte bound are the pinned `LexPat.Writer`'s; the bound is the
-same fixed limit this client applies to the XML documents it accepts. -/
+provider joins them in document order; among parts with the same part number the emitted order
+is unspecified. Each ETag is emitted exactly as supplied, quotes included. Text escaping and the
+byte bound are the pinned `LexPat.Writer`'s; the bound is the same fixed limit this client
+applies to the XML documents it accepts. -/
 private def completeMultipartUploadBody (parts : Array (Nat × String)) :
     Except Failure ByteArray :=
-  let ordered := parts.qsort fun left right => left.1 < right.1
+  let ordered := orderedParts parts
   let partNode (partNumber : Nat) (etag : String) : LexPat.Writer.Node :=
     .element
       { name := "Part"

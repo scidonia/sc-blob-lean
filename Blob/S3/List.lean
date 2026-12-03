@@ -82,6 +82,38 @@ def listObjectsV2 (client : Blob.Client m) [Monad m] [Transport m]
           | .error error => pure (.error (.transport error))
           | .ok response => pure (decodeResponse response)
 
+/-! ## Cursor state -/
+
+/-- The part of a cursor that a decoded page can advance: the options that remain valid for the
+next request, and whether the listing has ended. `Cursor` pairs this state with the client and
+the bucket, which a page never changes. -/
+structure CursorState where
+  options : Blob.S3.ListOptions
+  done : Bool := false
+deriving Repr
+
+/-- Advance a cursor state over one decoded page. A terminal state stays terminal and consumes
+nothing. A truncated page adopts the token it returned and clears `startAfter`, because that
+position is a first-request parameter, not a continuation parameter; re-sending it would ask for
+the same range instead of the next one. A truncated page without a token is the decoder-visible
+truncation error, never a silent end. A complete page ends the listing. Request, transport, and
+decode failures happen around this transition, not inside it, so they leave the state unchanged. -/
+def cursorTransition (state : CursorState) (page : Blob.S3.ListPage) :
+    Except Error (Option (Blob.S3.ListPage × CursorState)) :=
+  if state.done then
+    .ok none
+  else if page.isTruncated then
+    match page.nextContinuationToken with
+    | some token =>
+        let options := { state.options with
+          continuationToken := some token
+          startAfter := none }
+        .ok (some (page, { state with options := options }))
+    | none =>
+        .error (.xml (.missingField "NextContinuationToken"))
+  else
+    .ok (some (page, { state with done := true }))
+
 /-! ## Cursor -/
 
 /-- A value cursor over a listing. It carries the client, the bucket, and the options that remain
@@ -116,20 +148,14 @@ def next (cursor : Cursor m) [Monad m] [Transport m] :
     match ← Blob.S3.List.listObjectsV2 cursor.client cursor.bucket cursor.options with
     | .error error => pure (.error error)
     | .ok page =>
-        if page.isTruncated then
-          match page.nextContinuationToken with
-          | some token =>
-              let options := { cursor.options with
-                continuationToken := some token
-                startAfter := none }
-              pure (.ok (some (page, { cursor with options })))
-          | none =>
-              -- The XML reader refuses this shape, so reaching it would mean a page value was
-              -- rebuilt outside the decoder. Report the same missing field rather than ending
-              -- a listing that says it continues.
-              pure (.error (.xml (.missingField "NextContinuationToken")))
-        else
-          pure (.ok (some (page, { cursor with done := true })))
+        match cursorTransition
+            { options := cursor.options, done := cursor.done } page with
+        | .error error => pure (.error error)
+        | .ok none => pure (.ok none)
+        | .ok (some (emitted, state)) =>
+            pure (.ok (some (emitted, { cursor with
+              options := state.options
+              done := state.done })))
 
 end Cursor
 
