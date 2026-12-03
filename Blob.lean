@@ -1,0 +1,17 @@
+/-
+# `Blob`
+
+The public barrel for the spike. It imports the pure modules and nothing runtime-specific:
+
+* `Blob.Crypto` — SHA-256, HMAC-SHA256, lowercase hex, base64.
+* `Blob.SigV4` — canonicalization, signing, presigning, and the first kernel-checked invariant.
+* `Blob.S3` — endpoints, object and bucket URLs, and the operation request builders.
+* `Blob.Transport` — the runtime capability and the signing client.
+
+A transport adapter imports `Blob` and implements `Transport` for its runtime; the library
+never imports the adapter.
+-/
+import Blob.Crypto
+import Blob.SigV4
+import Blob.S3
+import Blob.Transport
