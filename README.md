@@ -6,8 +6,11 @@ The target providers are AWS S3, Google Cloud Storage (XML API), Azure Blob, Clo
 Backblaze B2, and Hetzner Object Storage. Five speak the S3 wire protocol; Azure does not, and
 is a separate backend behind a shared interface.
 
-**Status: spike.** The library currently contains the pure crypto primitives, the SigV4 signer,
-S3 request builders, and the transport capability. `SPIKE.md` records what was measured, the
+**Status: client surface in progress.** The library contains the pure crypto primitives, the
+SigV4 signer, S3 request builders, the transport capability, the object/list/multipart
+operations, and the high-level `Blob.S3.Client` facade. The retry/redirect driver (roadmap B8)
+and the provider descriptors (roadmap B9) have not landed, and the facade does not claim them;
+Azure (roadmap B13/B15) is a separate backend. `SPIKE.md` records what was measured, the
 provider matrix, the verification plan, and the overlap with other Scidonia libraries.
 `ROADMAP.md` is the dependency plan for the delivery items.
 
@@ -17,7 +20,10 @@ provider matrix, the verification plan, and the overlap with other Scidonia libr
 Blob/Crypto.lean      SHA-256, HMAC-SHA256, hex, base64
 Blob/SigV4.lean       canonicalization, header signing, presigning
 Blob/S3.lean          endpoints, URLs, operation request builders
+Blob/S3/              object, list, multipart, presign, and response decoding
 Blob/Transport.lean   buffered/streaming transport capability, signing client
+Blob/Client.lean      high-level S3 client facade over the operation modules
+examples/s3/          facade conformance check and loopback example
 check/SpikeCheck.lean vectors and request-render checks
 SPIKE.md              findings, design, provider matrix, verification plan
 ```
@@ -33,6 +39,41 @@ nix develop path:$PWD -c bash -c 'lake build blob-spike-check && lake exe blob-s
 
 `lake build` compiles the library and its theorems. The check executable is not a default
 target; it prints one `PASS`/`FAIL` line per case and exits nonzero on a mismatch.
+
+## S3 client facade and example
+
+`Blob.S3.Client` is the high-level surface over the landed operations. Its object
+(`getObject`, `headObject`, `putObject`, `deleteObject`), listing (`listObjectsV2`,
+`startCursor`, `nextPage`), and multipart (`planMultipart`, `createMultipartUpload`,
+`uploadPart`, `completeMultipartUpload`, `abortMultipartUpload`, `listParts`) entries are the
+landed functions under one namespace, with the same signatures and typed errors. `presignGet`
+and `presignPut` build a link from the client's endpoint and credential and an explicit epoch
+second; they read no clock and send nothing.
+
+The caller supplies the `Blob.Client` (endpoint including region, credential, clock effect) and
+the `Blob.Transport` instance. The facade adds no retry, redirect policy, provider branch,
+hidden clock, or error conversion. `Blob.lean` re-exports the module, and the root library still
+imports no adapter.
+
+The `examples/s3` package is a separate downstream Lake package. `FacadeConformance.lean`
+imports only `Blob` and checks at compile time that each facade entry is definitionally its
+landed operation with the same result and error types. `Client.lean` runs a PUT, GET, and LIST
+round trip for one object through the facade, then renders explicit-instant presigned GET and
+PUT links. Its only network is the scripted peer in `peer.c`, bound to `127.0.0.1` on an
+ephemeral port; the peer stores the PUT bytes and serves them to GET and a matching listing. The
+presigned links are rendered but never sent or printed.
+
+Build the conformance check and the example, then run the loopback round trip:
+
+```bash
+nix develop path:$PWD -c bash -c 'cd examples/s3 && lake build'
+nix develop path:$PWD -c examples/s3/run.sh
+```
+
+The retry/redirect driver (roadmap B8) and provider descriptors (roadmap B9) are roadmap
+dependencies of the full B14 outcome and are not part of this surface. The facade delegates only
+to the landed B4–B7 operations; it carries no retry or provider behavior, and this slice does not
+represent the full roadmap outcome as delivered.
 
 ## Manual local S3 smoke
 
