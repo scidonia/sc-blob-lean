@@ -49,10 +49,11 @@ the two ran.
 
 ## Dependencies
 
-The spike requires `sc-http-lean` by path (`../sc-http-lean`). The first delivery milestone
-replaces that with a pinned `require … from git` entry and records the pinned revision. The
-local `sc-http-lean` checkout is a moving development tree, so a result obtained against a path
-dependency belongs to that tree's revision and must be re-checked after a pin.
+The package pins `sc-http-lean` at tag `v0.2.0`, whose manifest revision is
+`4dd0a6e1704892fc523855f64c47dae681872a6c` (annotated tag object
+`b8f4693c7166e91d950b8309472c07f67f158575`). A tag or revision change requires re-running the
+build, the check executable, and the axiom probe; a result belongs to the pinned revision it
+observed. The sibling path checkout is no longer used.
 
 The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
 any Python process. Another implementation may be read as evidence for provider URL patterns and

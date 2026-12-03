@@ -36,13 +36,15 @@ target; it prints one `PASS`/`FAIL` line per case and exits nonzero on a mismatc
 
 ## Dependency
 
-During the spike the package requires `sc-http-lean` by path:
+The package pins `sc-http-lean` at tag `v0.2.0`:
 
 ```lean
-require http from "../sc-http-lean"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.2.0"
 ```
 
-The first delivery milestone replaces that with a pinned `require … from git` entry.
+`lake-manifest.json` records the peeled commit
+`4dd0a6e1704892fc523855f64c47dae681872a6c`; the annotated tag object is
+`b8f4693c7166e91d950b8309472c07f67f158575`.
 
 The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
 binding to `urlblob`. That project is reference reading only for provider URL patterns and
@@ -57,7 +59,7 @@ range semantics. It also does not depend on `scidonia-cloud-lean`; both clients 
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities, so
   `Std.Async` and LeanIn adapters live outside the core.
 - `sc-http-lean` v0.2.0 carries request bodies either as a whole `ByteArray` or as a replayable
-  `BodySource` with a declared length. The local path dependency used for the spike predates
-  `BodySource`; after the pin, large uploads use a source and whole-body requests stay for small
-  objects and multipart parts. A source-backed request must not silently sign the empty body:
-  `signRequest` needs an explicit payload hash or `UNSIGNED-PAYLOAD` for that form.
+  `BodySource` with a declared length. The `Blob.S3` request builders still construct whole-body
+  requests; source-backed builders land with the object and multipart work. A source-backed
+  request must not silently sign the empty body: `signRequest` needs an explicit payload hash or
+  `UNSIGNED-PAYLOAD` for that form.
