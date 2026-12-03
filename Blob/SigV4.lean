@@ -138,9 +138,12 @@ def canonicalHeaders (pairs : Array (String × String)) : String × String :=
   let names := String.intercalate ";" (sorted.map fun pair => pair.1)
   (block, names)
 
-/-- The authority as the `Host` header carries it, matching what the HTTP renderer writes. -/
+/-- The authority as the `Host` header carries it, matching what the HTTP renderer writes:
+`Http.Url.authorityHost` brackets colon-bearing host text (IPv6 literals), then the port is
+appended in canonical decimal form. Signing the raw host would disagree with the rendered
+`Host` field for such a URL. -/
 def authority (url : Url) : String :=
-  url.host ++
+  Url.authorityHost url.host ++
     (match url.port with
      | some port => ":" ++ toString port
      | none => "")
@@ -193,7 +196,9 @@ def shouldSign (name : String) : Bool :=
 
 /-- A request to sign, and the caller's signing parameters. `payloadHash` overrides the body
 digest when supplied; `unsignedPayload` selects the literal `UNSIGNED-PAYLOAD` that S3 accepts
-for a presigned URL and for streaming. -/
+for a presigned URL and for streaming. A source-backed request must name one of the two: the
+signer does not open `bodySource`, so it refuses rather than digesting the empty `body` array
+standing in for bytes it never read. -/
 structure Input where
   request : Http.Request
   credentials : Credentials
@@ -223,14 +228,21 @@ private def addHeader (request : Http.Request) (name value : String) :
 
 /-- Sign a request in its `Authorization` header. The returned request carries
 `x-amz-date`, `x-amz-content-sha256`, the session token when there is one, and `Authorization`;
-its URL is unchanged. -/
+its URL is unchanged. A source-backed request whose input names neither `payloadHash` nor
+`unsignedPayload` is refused before anything is written: the signer does not open the source, so
+there is no payload digest to sign. -/
 def signRequest (input : Input) : Except String Http.Request := do
-  let payloadHash :=
+  let payloadHash ←
     match input.payloadHash with
-    | some hash => hash
+    | some hash => pure hash
     | none =>
-        if input.unsignedPayload then "UNSIGNED-PAYLOAD"
-        else Crypto.sha256Hex input.request.body
+        if input.unsignedPayload then pure "UNSIGNED-PAYLOAD"
+        else
+          match input.request.bodySource with
+          | some _ =>
+              throw "a source-backed request must supply payloadHash or select unsignedPayload; \
+                the signer does not open the body source"
+          | none => pure (Crypto.sha256Hex input.request.body)
   let pairs ← queryPairs input.request.url.query
   let mut signedPairs : Array (String × String) := #[("host", authority input.request.url)]
   for header in input.request.headers do

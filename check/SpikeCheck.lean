@@ -34,6 +34,29 @@ private def headerValue? (request : Http.Request) (name : String) : Option Strin
   request.headers.findSome? fun header =>
     if header.name.toLower == name.toLower then some header.value else none
 
+/-- The `Host` field's value from a rendered request head, or `none` when the head carries no
+such field. -/
+private def hostHeader? (head : String) : Option String :=
+  let rec find : List String → Option String
+    | [] => none
+    | line :: rest =>
+        if line.startsWith "Host: " then
+          some (String.ofList (line.toList.drop 6))
+        else find rest
+  find (head.splitOn "\r\n")
+
+/-- The `Authorization` value a correct signer produces for a request whose canonical `Host` is
+`host`, composed from the signer's own canonicalization steps. -/
+private def expectedAuthorization (credentials : SigV4.Credentials)
+    (timestamp : SigV4.Timestamp) (region method path payloadHash host : String) : String :=
+  let (headersBlock, signedNames) := SigV4.canonicalHeaders
+    #[("host", host), ("x-amz-date", timestamp.amzDate),
+      ("x-amz-content-sha256", payloadHash)]
+  let canonical := SigV4.canonicalRequest method path (SigV4.canonicalQuery #[])
+    headersBlock signedNames payloadHash
+  let signature := SigV4.signature credentials timestamp region "s3" canonical
+  SigV4.authorization credentials timestamp region "s3" signedNames signature
+
 def main : IO Unit := do
   let failures ← IO.mkRef (0 : Nat)
   let total ← IO.mkRef (0 : Nat)
@@ -170,6 +193,133 @@ def main : IO Unit := do
           check "s3-put-payload-hash" <|
             headerValue? signedRequest "x-amz-content-sha256" ==
               some (Crypto.sha256Hex "hello".toUTF8)
+
+  -- A source-backed request with neither a payload hash nor `unsignedPayload` is refused: the
+  -- signer does not open the source, so it cannot digest bytes it never read. The whole-body
+  -- array is empty, which is what an unfixed signer would have hashed instead.
+  let sourcePiece : ByteArray := "payload".toUTF8
+  let source : Http.BodySource :=
+    { length := some sourcePiece.size
+      openReader := do
+        let cursor ← IO.mkRef (some sourcePiece)
+        pure { next := do
+          match ← cursor.get with
+          | some bytes =>
+            cursor.set none
+            pure (.piece bytes)
+          | none => pure .end } }
+  let sourceUrl : Http.Url :=
+    { scheme := "https", host := "s3.example.com", path := "/my-bucket/dir/a%20b.txt" }
+  let sourceRequest : Http.Request :=
+    { method := .put, url := sourceUrl, bodySource := some source }
+  match SigV4.signRequest {
+      request := sourceRequest
+      credentials
+      timestamp := presignTimestamp
+      region := "us-east-1" } with
+  | .error _ =>
+      check "sigv4-source-backed-refused" true
+  | .ok _ =>
+      check "sigv4-source-backed-refused" false
+
+  -- A source-backed request that names the digest of the bytes it will stream signs exactly that
+  -- hash, and the canonical `Host` is the rendered DNS authority.
+  let sourceHash : String := Crypto.sha256Hex sourcePiece
+  match SigV4.signRequest {
+      request := sourceRequest
+      credentials
+      timestamp := presignTimestamp
+      region := "us-east-1"
+      payloadHash := some sourceHash
+      unsignedPayload := false } with
+  | .error _ => check "sigv4-source-backed-explicit-hash" false
+  | .ok signedSourceRequest =>
+      let sourceUri := if sourceUrl.path.isEmpty then "/" else sourceUrl.path
+      check "sigv4-source-backed-explicit-hash" <|
+        headerValue? signedSourceRequest "x-amz-content-sha256" == some sourceHash &&
+          (match hostHeader? (headText signedSourceRequest) with
+           | some host =>
+               headerValue? signedSourceRequest "Authorization" ==
+                 some (expectedAuthorization credentials presignTimestamp "us-east-1"
+                   sourceRequest.method.toString sourceUri sourceHash host)
+           | none => false)
+
+  -- A source-backed request that selects the unsigned payload signs the S3 literal instead of a
+  -- digest, over the same rendered DNS authority.
+  match SigV4.signRequest {
+      request := sourceRequest
+      credentials
+      timestamp := presignTimestamp
+      region := "us-east-1"
+      payloadHash := none
+      unsignedPayload := true } with
+  | .error _ => check "sigv4-source-backed-unsigned" false
+  | .ok signedSourceRequest =>
+      let sourceUri := if sourceUrl.path.isEmpty then "/" else sourceUrl.path
+      check "sigv4-source-backed-unsigned" <|
+        headerValue? signedSourceRequest "x-amz-content-sha256" == some "UNSIGNED-PAYLOAD" &&
+          (match hostHeader? (headText signedSourceRequest) with
+           | some host =>
+               headerValue? signedSourceRequest "Authorization" ==
+                 some (expectedAuthorization credentials presignTimestamp "us-east-1"
+                   sourceRequest.method.toString sourceUri "UNSIGNED-PAYLOAD" host)
+           | none => false)
+
+  -- Signing an IPv6 URL: the canonical `Host` is what the HTTP renderer writes, brackets and
+  -- port included, so the signed authority is the one the request carries.
+  let ipv6Url : Http.Url :=
+    { scheme := "https", host := "2001:db8::1", port := some 9000,
+      path := "/my-bucket/dir/a%20b.txt" }
+  let ipv6Body : ByteArray := "hello".toUTF8
+  let ipv6PayloadHash : String := Crypto.sha256Hex ipv6Body
+  let ipv6Request : Http.Request := { method := .put, url := ipv6Url, body := ipv6Body }
+  match SigV4.signRequest {
+      request := ipv6Request
+      credentials
+      timestamp := presignTimestamp
+      region := "us-east-1"
+      payloadHash := some ipv6PayloadHash } with
+  | .error _ => check "sigv4-ipv6-host-matches-render" false
+  | .ok signedRequest =>
+      let renderedHost := hostHeader? (headText signedRequest)
+      check "sigv4-ipv6-host-matches-render" <|
+        renderedHost == some (SigV4.authority ipv6Url)
+      match renderedHost with
+      | none => check "sigv4-ipv6-signature-uses-rendered-host" false
+      | some host =>
+          let uri := if ipv6Url.path.isEmpty then "/" else ipv6Url.path
+          check "sigv4-ipv6-signature-uses-rendered-host" <|
+            headerValue? signedRequest "Authorization" ==
+              some (expectedAuthorization credentials presignTimestamp "us-east-1"
+                ipv6Request.method.toString uri ipv6PayloadHash host)
+
+  -- Control: a DNS host with a port signs the plain `host:port` authority the renderer writes,
+  -- and the signature covers exactly that field.
+  let plainUrl : Http.Url :=
+    { scheme := "https", host := "s3.example.com", port := some 9000,
+      path := "/my-bucket/dir/a%20b.txt" }
+  let plainRequest : Http.Request := { method := .put, url := plainUrl, body := ipv6Body }
+  match SigV4.signRequest {
+      request := plainRequest
+      credentials
+      timestamp := presignTimestamp
+      region := "us-east-1"
+      payloadHash := some ipv6PayloadHash } with
+  | .error _ => check "sigv4-host-plain-port-unchanged" false
+  | .ok signedRequest =>
+      let renderedHost := hostHeader? (headText signedRequest)
+      check "sigv4-host-plain-port-unchanged" <|
+        renderedHost == some "s3.example.com:9000" &&
+          SigV4.authority plainUrl == "s3.example.com:9000"
+      let uri := if plainUrl.path.isEmpty then "/" else plainUrl.path
+      check "sigv4-plain-host-signature-uses-rendered-host" <|
+        match renderedHost with
+        | some host =>
+            headerValue? signedRequest "Authorization" ==
+              some (expectedAuthorization credentials presignTimestamp "us-east-1"
+                plainRequest.method.toString uri ipv6PayloadHash host)
+        | none => false
+
   match S3.uploadPart endpoint object "upload-1" 0 ByteArray.empty with
   | .ok _ => check "s3-part-number-refused" false
   | .error _ => check "s3-part-number-refused" true

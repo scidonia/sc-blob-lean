@@ -22,9 +22,10 @@ package blob where
   fixedToolchain := true
 
 /-- The shared HTTP package: the exchange as data, the request renderer, and the response
-codecs. During the spike this is a path dependency; the first delivery milestone pins a commit
-and replaces it with a `require … from git` entry. -/
-require http from "../sc-http-lean"
+codecs. The pin is the `v0.2.0` tag, the revision that carries `BodySource`/`BodyReader`,
+`Http.Session`, and `Http.Session.Pool`; `lake-manifest.json` records the commit the tag
+resolves to. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.2.0"
 
 /-- The blob library. The root module is `Blob`, and the submodule glob adds every module under
 `Blob/` as it lands. -/
