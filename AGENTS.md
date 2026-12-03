@@ -53,3 +53,7 @@ The spike requires `sc-http-lean` by path (`../sc-http-lean`). The first deliver
 replaces that with a pinned `require … from git` entry and records the pinned revision. The
 local `sc-http-lean` checkout is a moving development tree, so a result obtained against a path
 dependency belongs to that tree's revision and must be re-checked after a pin.
+
+The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
+any Python process. Another implementation may be read as evidence for provider URL patterns and
+range semantics, but no runtime, build, or subprocess dependency is permitted.

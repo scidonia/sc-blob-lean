@@ -15,10 +15,15 @@ and Hetzner Object Storage, with client-side formal verification?
    multipart parts and needs an upstream streaming-request-body change for whole-object PUT of
    large bodies.
 
-The spike also found substantial overlap with in-development Scidonia libraries: two HTTP value
-models, two retry policies, two transport capability classes, and two adapter stacks. Those are
-listed in [Commonalities](#commonalities-with-other-in-development-libraries) with a
-recommendation for each.
+The spike also found substantial overlap with in-development Scidonia libraries: a duplicated
+retry policy and, until the in-flight HTTP migration lands, a transitional duplication of the
+HTTP values and transport adapters. Those are listed in
+[Commonalities](#commonalities-with-other-in-development-libraries) with a recommendation for
+each.
+
+**Non-dependency.** sc-blob is standalone Lean. It does not depend on, invoke, or bind
+`urlblob` (or any Python process). That project is read only as evidence for provider URL
+patterns and range semantics; none of its code runs as part of this library.
 
 ## What the spike contains
 
@@ -221,22 +226,32 @@ everything.
 
 | Concern | Existing implementations | Overlap | Recommendation |
 | --- | --- | --- | --- |
-| HTTP exchange values | `sc-http-lean` `Http.Value`; `scidonia-cloud-lean` `Cloud.Http` | Near-duplicate `Request`/`Response`/`Url`/`Header`/`Query`, same encoded-path/raw-query rule, same percent-encoding. `Http.Value` is stricter (`Header` private constructor, URL validation). | One owner: `sc-http-lean`. `Cloud` should re-export or migrate; `sc-blob` uses `Http.Value`. Do not add a third copy. |
-| Percent encoding | `Http.Value`; `Cloud.Http`; `Cloud.UriTemplate` | Three implementations of the same unreserved set and uppercase-hex rule. | Keep the canonical one in `Http.Value`; `UriTemplate` may keep its reserved-set variant but should call the shared byte encoder. |
+| HTTP exchange values | `sc-http-lean` `Http.Value`; `scidonia-cloud-lean` `Cloud.Http` (being replaced) | Near-duplicate `Request`/`Response`/`Url`/`Header`/`Query`, same encoded-path/raw-query rule, same percent-encoding. `Http.Value` is stricter (`Header` private constructor, URL validation). | Already settled: `Cloud.Http` is being swapped for `sc-http-lean`; `sc-blob` uses `Http.Value`. Do not add a third copy. |
+| Percent encoding | `Http.Value`; `Cloud.UriTemplate` | `Cloud.Http`'s copy goes away with the migration; `UriTemplate` still reimplements the unreserved set and uppercase-hex rule. | Keep the canonical one in `Http.Value`; `UriTemplate` may keep its reserved-set variant but should call the shared byte encoder. |
 | Retry policy | `sc-http-lean` `Http.Policy.Retry`; `scidonia-cloud-lean` `Cloud.Retry` | Near-identical fields and decision (`maxAttempts`, exponential delay, jitter, idempotency, transport flag). Both have invariant modules. | Extract one shared policy, or make `Cloud` re-export `Http.Policy.Retry`; `sc-blob` supplies operation-specific idempotency and should not implement a third. |
 | Redirect policy | `sc-http-lean` `Http.Policy.Redirect` | Handles method/body adjustment and cross-origin credential stripping; useful for provider redirects. | Reuse; add S3 region discovery (`x-amz-bucket-region`) above it. |
 | Paging | `scidonia-cloud-lean` `Cloud.Paging`; S3 listing needs the same cursor idea | Origin-confined link following and query cursors. S3 uses continuation tokens, not links. | Reuse the `query` cursor; keep the S3-specific token extraction in `sc-blob`. |
-| Transport capability | `scidonia-cloud-lean` `Cloud.Transport.Transport` (buffered `send`); this spike's `Blob.Transport` (buffered + streaming); `CloudTransport` adapter; `TransportStd`; `TransportLeanin` | Two capability classes and two adapter stacks over the same problem. `CloudTransport` uses its own `Cloud.Http` and `Std.Async`/curl; `sc-http-lean` has a pure engine plus std/leanin/curl adapters. | Consolidate on `sc-http-lean`'s engine and adapters. A shared capability with `buffered` and `streaming` serves both Google REST and blob; buffered becomes a derived convenience. |
+| Transport capability | `scidonia-cloud-lean` `Cloud.Transport.Transport` and `CloudTransport` (being replaced); this spike's `Blob.Transport` (buffered + streaming); `TransportStd`; `TransportLeanin` | The adapter stacks are converging on `sc-http-lean`; what remains is the capability shape. `Cloud.Transport` is buffered-only, while blob needs `buffered` and `streaming`. | Put the shared capability in `sc-http-lean`: `buffered` and `streaming`, with buffered a derived convenience. `Blob.Transport` then extends it rather than duplicating it. |
 | Auth capability | `Cloud.Auth.TokenSource` (bearer); SigV4 credential; Azure SharedKey/SAS | Different mechanisms, same seam: "give me the material the request needs". Azure and GCS OAuth still need bearer tokens. | Model credentials as a sum; reuse `TokenSource` for the bearer variants only. Do not generalize it into a signer. |
 | Crypto | LeanIn `WebSocket/Crypto` (SHA-1 + base64, private, runtime-coupled); sc-tls OpenSSL bridge (no digest exports); this spike (SHA-256/HMAC/base64) | Base64 duplicated; SHA-1 is not enough for SigV4. | Keep `sc-blob`'s pure primitives; if a shared `sc-crypto-lean` appears, move them and keep the vectors as the contract. |
 | Test harness | `sc-http-lean` `tests/suite` + C loopback peer; `scidonia-cloud-lean` `CloudTest` + mock transport | Two idioms for scripted HTTP behavior. | `sc-blob` uses the `sc-http-lean` peer for transport behavior and pure vector checks for signing; no live cloud in CI. |
-| Presigned-URL surface | `urlblob` (Python): provider detection, stat/get/put, ranges, multipart planned | Direct precedent: provider URL patterns (`*.your-objectstorage.com`, `*.storage.googleapis.com`, `*.blob.core.windows.net`), range semantics, stat via range GET. | Share provider endpoint knowledge; a Lean implementation can later replace or bind `urlblob`. Note `urlblob`'s end-exclusive Python range versus inclusive HTTP `Range`. |
+| Presigned-URL surface | `urlblob` (Python, reference only): provider detection, stat/get/put, ranges, multipart planned | Direct precedent: provider URL patterns (`*.your-objectstorage.com`, `*.storage.googleapis.com`, `*.blob.core.windows.net`), range semantics, stat via range GET. | Read the patterns and semantics as evidence; implement the surface natively in Lean. No dependency, subprocess, or binding. Note the end-exclusive Python range versus inclusive HTTP `Range` when defining our own API. |
 
-The largest decision is the **HTTP/transport consolidation**. Building `sc-blob` on
-`sc-http-lean` while `scidonia-cloud-lean` keeps `Cloud.Http` plus its own adapters means every
-future fix (streaming request bodies, redirect handling, TLS behavior, deadline semantics) lands
-twice. The spike's recommendation is to make `sc-http-lean` the single HTTP/transport base and
-let `Cloud` depend on it, before either library grows another provider slice.
+The **HTTP/transport consolidation is already in progress**: `scidonia-cloud-lean` is replacing
+`Cloud.Http` and its adapter stack with `sc-http-lean`. That removes the largest duplication
+before `sc-blob` adds provider code, and it means every later fix (streaming request bodies,
+redirect handling, TLS behavior, deadline semantics) has one owner.
+
+What remains is smaller but still worth settling once:
+
+- the **capability shape** — `buffered` plus `streaming` in `sc-http-lean`, rather than a
+  buffered-only class in one client and a different class in the other;
+- **retry** — `Cloud.Retry` and `Http.Policy.Retry` are still near-identical; one should
+  re-export the other;
+- **encoding** — `Cloud.UriTemplate` should use `Http.Value`'s byte encoder rather than keep a
+  third copy;
+- **paging** — `Cloud.Paging`'s query cursor fits S3 continuation tokens; keep the S3 token
+  extraction in `sc-blob` and reuse the cursor.
 
 ## Milestones
 
@@ -245,7 +260,7 @@ let `Cloud` depend on it, before either library grows another provider slice.
 | **M0 (this spike)** | Crypto, SigV4, S3 request builders, transport shape, design and provider matrix. | 26/26 vectors and render checks; one kernel-checked invariant. |
 | **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, strict XML reader, typed error mapping, `TransportStd` and `TransportLeanin` adapters. | Scripted peer contracts per operation; AWS vectors; two adapters run the same operation suite. |
 | **M2** | Multipart: plan, part upload, completion document, ETag chaining, abort, list-parts; retry and region redirect with re-signing. | Plan theorems; peer scenarios for each part failure and completion; redirect scenario. |
-| **M3** | Presigning: GET and PUT, expiry bounds, signed headers, exact rendering; `urlblob`-compatible surface. | Vector and theorem evidence; round-trip render/parse checks. |
+| **M3** | Presigning: GET and PUT, expiry bounds, signed headers, exact rendering; a URL-only surface for stat/get/put. | Vector and theorem evidence; round-trip render/parse checks. |
 | **M4** | Providers: R2, B2, Hetzner, GCS XML; capability table; gated live interop. | Per-provider matrix check; live report, not a CI gate. |
 | **M5** | Azure Blob backend: SharedKey/SAS/bearer, block blobs, container listing, error mapping; shared neutral client interface. | Azure signing vectors; peer scenarios; cross-backend contract suite. |
 | **M6** | Verification pass: sortedness/no-duplicate headers, signing determinism, key injectivity, multipart and listing invariants; axiom audit. | Kernel-checked theorems; audit output. |
@@ -280,8 +295,10 @@ let `Cloud` depend on it, before either library grows another provider slice.
 
 - `sc-http-lean`: `Http/Value.lean`, `Http/Engine.lean`, `Http/Wire`, `Http/Policy`,
   `packages/transport-std`, `packages/transport-leanin`.
-- `scidonia-cloud-lean`: `Cloud/Http.lean`, `Cloud/Paging.lean`, `Cloud/Retry.lean`,
-  `Cloud/UriTemplate.lean`, `Cloud/Auth.lean`, `packages/transport`.
-- `urlblob`: `urlblob/util.py` (provider detection), `urlblob/blob.py` (range/stat/get/put).
+- `scidonia-cloud-lean`: `Cloud/Paging.lean`, `Cloud/Retry.lean`, `Cloud/UriTemplate.lean`,
+  `Cloud/Auth.lean`, `packages/transport`; `Cloud/Http.lean` until its migration to
+  `sc-http-lean` lands.
+- `urlblob`: reference reading only, no dependency or invocation. `urlblob/util.py` (provider
+  detection), `urlblob/blob.py` (range/stat/get/put).
 - AWS SigV4 test material: the IAM and S3 presigned examples above; RFC 4231, FIPS 180-4,
   RFC 4648 for the primitives.

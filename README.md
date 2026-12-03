@@ -43,6 +43,10 @@ require http from "../sc-http-lean"
 
 The first delivery milestone replaces that with a pinned `require … from git` entry.
 
+The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
+binding to `urlblob`. That project is reference reading only for provider URL patterns and
+range semantics.
+
 ## Design constraints
 
 - The core is pure: no `IO`, socket, clock, randomness, or TLS. A clock is an effect supplied by
