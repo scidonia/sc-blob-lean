@@ -57,3 +57,7 @@ dependency belongs to that tree's revision and must be re-checked after a pin.
 The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
 any Python process. Another implementation may be read as evidence for provider URL patterns and
 range semantics, but no runtime, build, or subprocess dependency is permitted.
+
+It also must not depend on `scidonia-cloud-lean`. Blob storage and cloud APIs are independent
+clients over `sc-http-lean`; reading the cloud client for context is fine, importing it is not.
+Generic behavior shared by both belongs upstream in `sc-http-lean`, or is implemented here.

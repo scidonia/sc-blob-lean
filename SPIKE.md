@@ -9,19 +9,33 @@ and Hetzner Object Storage, with client-side formal verification?
 1. **Signing needs no native crypto.** SigV4 (and Azure SharedKey/SAS) is SHA-256,
    HMAC-SHA256, lowercase hex, and base64. A pure Lean implementation reproduces the published
    AWS vectors exactly, including the S3 presigned-URL example. No OpenSSL bridge is needed.
-2. **`sc-http-lean` is the right base, with one structural limit.** Its `Request`/`Response`
-   values, request renderer, pure engine, and streamed response body fit. Its request body is a
-   single `ByteArray` written once, so uploads are bounded by memory. That is acceptable for
-   multipart parts and needs an upstream streaming-request-body change for whole-object PUT of
-   large bodies.
+2. **`sc-http-lean` is the right base.** Its values, renderer, pure engine, session, pool, and
+   streamed bodies fit. The local checkout used for this spike predates v0.2.0, which already
+   delivers streamed request bodies and connection reuse; the dependency must be pinned or
+   updated before M1.
 
-The spike also found substantial overlap with in-development Scidonia libraries: a duplicated
-retry policy and, until the in-flight HTTP migration lands, a transitional duplication of the
-HTTP values and transport adapters. Those are listed in
-[Commonalities](#commonalities-with-other-in-development-libraries) with a recommendation for
-each.
+**Upstream state.** `sc-http-lean` `origin/main` is v0.2.0 (`7d461ca`); the path dependency used
+here is `ba60693`, 28 commits behind. Delivered upstream: streamed request bodies
+(`Request.bodySource`, `BodySource`, `BodyReader`, #18), `Http.Session` applying retry and
+redirect decisions (#11), `Http.Session.Pool` with `ConnectionMode.keepAlive` reusing
+connections (#12), and pooled routes in both adapters. Still open: deterministic socket release
+on an abandoned `TransportStd` exchange (#14), deadline/cancellation during DNS/connect/TLS write
+(#15), a LeanIn exchange-wide absolute deadline (#29), header construction ergonomics (#30),
+UTF-8 header text (#31), and a `TransportStd` connect timeout (#32). The 26/26 evidence below
+belongs to the older local tree and must be re-run after the pin.
 
-**Non-dependency.** sc-blob is standalone Lean. It does not depend on, invoke, or bind
+The spike also found overlap with in-development Scidonia libraries. The HTTP-value and adapter
+duplication is resolved: `scidonia-cloud-lean` now depends on `sc-http-lean` rather than
+defining a second model. What remains is listed in
+[Commonalities](#commonalities-with-other-in-development-libraries).
+
+**Dependency boundary.** sc-blob depends only on `sc-http-lean` (and, in adapter packages, its
+transport packages). It does not depend on `scidonia-cloud-lean`; that project is context for
+how Google and Azure APIs are shaped, not a code dependency. Both clients sit on
+`sc-http-lean`, and generic behavior shared by both belongs upstream there rather than in a
+client-to-client edge.
+
+**Non-dependency (urlblob).** sc-blob is standalone Lean. It does not depend on, invoke, or bind
 `urlblob` (or any Python process). That project is read only as evidence for provider URL
 patterns and range semantics; none of its code runs as part of this library.
 
@@ -73,34 +87,54 @@ permutation of the input parameters, so sorting neither drops nor invents a para
   the property a presigned URL needs.
 - **Response bodies stream.** `Http.Engine` emits `bodyChunk` as bytes arrive; the adapters
   expose `nextEvent`/`Stream.read?`. Object GET does not need to buffer.
+- **Request bodies stream, upstream.** `Request.bodySource` carries a replayable
+  `BodySource`/`BodyReader`; the adapters pull one piece at a time. A declared length becomes
+  `Content-Length`, and an absent length is framed with chunked coding. This is the large-upload
+  path; the spike's own builders still use the whole-body form.
+- **A session and a pool exist, upstream.** `Http.Session` applies the retry and redirect
+  decisions; `Http.Session.Pool` reuses a connection by origin once the prior response is
+  complete. `TransportStd` and `TransportLeanin` expose pooled routes, and
+  `renderRequestHead` takes a `ConnectionMode` (`.closing` or `.keepAlive`) instead of always
+  writing `Connection: close`.
 - **The engine is clock-free.** Deadline and cancellation arrive as `Input.deadline`/`.cancel`.
   SigV4's timestamp belongs at the same seam: the spike's `Client.clock : m Timestamp`.
 - **Request rendering is strict.** `renderRequestHead` validates `Host`, refuses conflicting or
-  duplicate `Content-Length`, refuses `Transfer-Encoding`, and adds `Connection: close`.
+  duplicate `Content-Length`, refuses a caller-supplied `Transfer-Encoding`, and writes the
+  connection field from its mode.
 
 ### Gaps and consequences
 
-| Gap | Consequence for `sc-blob` | Action |
+| Status | Consequence for `sc-blob` | Action |
 | --- | --- | --- |
-| `Request.body : ByteArray`, emitted once as `writeRequestBody` | A whole-object PUT or a multipart part is held in memory. Parts of 8–64 MiB are fine; a 5 GiB object is not one request. | Design for multipart; propose a streaming request-body producer upstream. |
-| `renderRequestHead` refuses `Transfer-Encoding` | AWS SigV4 streaming (`aws-chunked`) is unavailable. | Do not use it; hash the body or use `UNSIGNED-PAYLOAD` where accepted. |
-| Retry/redirect policies are pure but no adapter drives them | A 301/400 region redirect or a transient 503 must be handled above the adapter. | `sc-blob` owns the loop; it knows which operations are idempotent. |
+| Delivered upstream: `Request.bodySource` with `BodySource`/`BodyReader` (#18) | The local `ba60693` checkout predates it, so the spike's builders use only whole-body requests. | Pin/update before M1. Add source-backed `putObject`/`uploadPart`; keep whole-body for small objects. |
+| Delivered upstream: `Http.Session` applies retry and redirect (#11); `Http.Session.Pool` reuses connections (#12); `ConnectionMode.keepAlive` exists | The local checkout predates all three, so its one-shot adapters still close every connection. | Use `Http.Session` and the adapter `pooledPool` routes for buffered operations; supply the retry classifier and per-operation idempotency. |
+| The renderer still refuses a caller-supplied `Transfer-Encoding` | AWS SigV4 streaming (`aws-chunked`) is unavailable; a source without a declared length uses ordinary chunked framing, not signed chunks. | Use a declared length and `UNSIGNED-PAYLOAD` (or a two-pass hash); do not use `aws-chunked`. |
 | No XML codec | S3 listings, multipart completion responses, and errors are XML. | `sc-blob` needs a small strict XML reader for S3's restricted schema. |
 | No digest/HMAC/base64 in the HTTP package | Signing is impossible without a crypto layer. | `sc-blob` carries pure primitives (this spike); keep them transport-independent. |
-| No IPv6 URL authority, no userinfo | Fine for the provider endpoints here. | Keep endpoints DNS names; revisit only if a provider requires IPv6 literals. |
+| Open #14: no deterministic socket close for an abandoned `TransportStd` exchange | A deadline, cancellation, or dropped stream can hold the socket and TLS session until GC. | Prefer completion; cap abandoned work; track #14. |
+| Open #15: DNS, connect, and TLS write can outlast a deadline or cancellation | A stalled connect or write is bounded only by the operating system. | Use the exchange deadline plus an outer bound; track #15. |
+| Open #29: LeanIn `readDeadline` is per-read, not exchange-wide | An exchange whose reads each fit can exceed the caller's total budget. | Pass an outer bound where the caller can; track #29. |
+| Open #30/#31: `Header.of?` is the only constructor; no UTF-8 header-text helper | Fixed headers are fine; user-supplied `Content-Type` metadata may need conversion. | Keep metadata ASCII; track #30/#31 if a provider needs otherwise. |
+| Open #32: no `TransportStd` connect timeout | Endpoint failover can spend the whole exchange deadline on one connect. | Use the exchange deadline; track #32. |
+| Delivered upstream: IPv6 authorities and noncanonical ports (#20, PR #25) | Not needed for the provider endpoints here. | Keep endpoints as DNS names. |
 
 ### Adapter fit
 
 - **`TransportStd`** gives `exchange` (writes the request before returning) and `nextEvent`
   (head, body chunks, trailers, completion), with a per-exchange deadline and cancellation
   token. It reads no clock for signing, which is correct: the caller supplies the timestamp
-  before the exchange starts.
+  before the exchange starts. Its `Pool` module supplies `Http.Session.Pool` carriers over
+  `Std.Async`, including a `Connection` that records its reuse disposition.
 - **`TransportLeanin`** gives `openStream` (returns after the response head) and `Stream.read?`,
   with caller-owned hooks, clock, stop token, and relative read bound. Its effect is
   `LeanIn.Task.EAsync Error`, so the blob client must be generic over `m`, not fixed to `IO`.
-- The spike's `Blob.Transport` class is the common shape: `buffered` for small responses,
-  `streaming` for object bodies. Implementing it for the two adapters is mechanical; the spike
-  deliberately does not pull their native dependencies into the core library.
+  Its `Pool` module supplies the same pool seam and runs every carrier operation on the caller's
+  executor.
+- **The session seam is buffered and IO.** `Http.Session.Transport` is
+  `Request → IO (Except Error Response)`, and `Http.Session`/`Pool` run in `IO`. That fits
+  buffered operations and the pooled routes, but not a LeanIn-native streaming operation.
+  `Blob.Transport m` therefore remains useful for `streaming` and for effect genericity; when a
+  generic capability lands upstream, `Blob.Transport` should extend it rather than duplicate it.
 
 ## Provider matrix
 
@@ -221,45 +255,47 @@ Evidence layers:
 
 ## Commonalities with other in-development libraries
 
-This is the part worth resolving before more code is written. There are currently two of nearly
-everything.
+Read this as context for how the other client is shaped, not as a dependency graph. sc-blob
+depends only on `sc-http-lean`; `scidonia-cloud-lean` is another client over the same HTTP base.
+Generic behavior both need belongs upstream in `sc-http-lean`, or is implemented here; it is
+never imported from another client.
 
 | Concern | Existing implementations | Overlap | Recommendation |
 | --- | --- | --- | --- |
-| HTTP exchange values | `sc-http-lean` `Http.Value`; `scidonia-cloud-lean` `Cloud.Http` (being replaced) | Near-duplicate `Request`/`Response`/`Url`/`Header`/`Query`, same encoded-path/raw-query rule, same percent-encoding. `Http.Value` is stricter (`Header` private constructor, URL validation). | Already settled: `Cloud.Http` is being swapped for `sc-http-lean`; `sc-blob` uses `Http.Value`. Do not add a third copy. |
-| Percent encoding | `Http.Value`; `Cloud.UriTemplate` | `Cloud.Http`'s copy goes away with the migration; `UriTemplate` still reimplements the unreserved set and uppercase-hex rule. | Keep the canonical one in `Http.Value`; `UriTemplate` may keep its reserved-set variant but should call the shared byte encoder. |
-| Retry policy | `sc-http-lean` `Http.Policy.Retry`; `scidonia-cloud-lean` `Cloud.Retry` | Near-identical fields and decision (`maxAttempts`, exponential delay, jitter, idempotency, transport flag). Both have invariant modules. | Extract one shared policy, or make `Cloud` re-export `Http.Policy.Retry`; `sc-blob` supplies operation-specific idempotency and should not implement a third. |
-| Redirect policy | `sc-http-lean` `Http.Policy.Redirect` | Handles method/body adjustment and cross-origin credential stripping; useful for provider redirects. | Reuse; add S3 region discovery (`x-amz-bucket-region`) above it. |
-| Paging | `scidonia-cloud-lean` `Cloud.Paging`; S3 listing needs the same cursor idea | Origin-confined link following and query cursors. S3 uses continuation tokens, not links. | Reuse the `query` cursor; keep the S3-specific token extraction in `sc-blob`. |
-| Transport capability | `scidonia-cloud-lean` `Cloud.Transport.Transport` and `CloudTransport` (being replaced); this spike's `Blob.Transport` (buffered + streaming); `TransportStd`; `TransportLeanin` | The adapter stacks are converging on `sc-http-lean`; what remains is the capability shape. `Cloud.Transport` is buffered-only, while blob needs `buffered` and `streaming`. | Put the shared capability in `sc-http-lean`: `buffered` and `streaming`, with buffered a derived convenience. `Blob.Transport` then extends it rather than duplicating it. |
-| Auth capability | `Cloud.Auth.TokenSource` (bearer); SigV4 credential; Azure SharedKey/SAS | Different mechanisms, same seam: "give me the material the request needs". Azure and GCS OAuth still need bearer tokens. | Model credentials as a sum; reuse `TokenSource` for the bearer variants only. Do not generalize it into a signer. |
-| Crypto | LeanIn `WebSocket/Crypto` (SHA-1 + base64, private, runtime-coupled); sc-tls OpenSSL bridge (no digest exports); this spike (SHA-256/HMAC/base64) | Base64 duplicated; SHA-1 is not enough for SigV4. | Keep `sc-blob`'s pure primitives; if a shared `sc-crypto-lean` appears, move them and keep the vectors as the contract. |
-| Test harness | `sc-http-lean` `tests/suite` + C loopback peer; `scidonia-cloud-lean` `CloudTest` + mock transport | Two idioms for scripted HTTP behavior. | `sc-blob` uses the `sc-http-lean` peer for transport behavior and pure vector checks for signing; no live cloud in CI. |
-| Presigned-URL surface | `urlblob` (Python, reference only): provider detection, stat/get/put, ranges, multipart planned | Direct precedent: provider URL patterns (`*.your-objectstorage.com`, `*.storage.googleapis.com`, `*.blob.core.windows.net`), range semantics, stat via range GET. | Read the patterns and semantics as evidence; implement the surface natively in Lean. No dependency, subprocess, or binding. Note the end-exclusive Python range versus inclusive HTTP `Range` when defining our own API. |
+| HTTP exchange values | `sc-http-lean` `Http.Value`; `scidonia-cloud-lean` depends on it | The duplicate value model is gone. | No action for `sc-blob`; use `Http.Value`, no cloud dependency. |
+| Percent encoding | `Http.Value`; `Cloud.UriTemplate` (context) | `UriTemplate` still reimplements the unreserved set and uppercase-hex rule. | Use `Http.Value`. If a shared encoder is wanted, upstream it; `sc-blob` does not import `Cloud.UriTemplate`. |
+| Retry policy | `Http.Policy.Retry`; `Cloud.Retry` (context) | Near-identical fields and decision. | `sc-blob` uses `Http.Policy.Retry` directly. `Cloud.Retry` is not a dependency; a remaining copy there is cloud's own migration. |
+| Redirect policy | `Http.Policy.Redirect` and `Http.Session` | The session applies the decision; S3 region discovery is above it. | Reuse both; add `x-amz-bucket-region` handling in `sc-blob`. |
+| Paging | `Cloud.Paging` (context); S3 needs a continuation-token cursor | Same cursor idea, different token source. | Implement the S3 cursor in `sc-blob`. If both clients need it, upstream a neutral cursor; do not import `Cloud.Paging`. |
+| Transport capability | `Http.Session.Transport` (IO, buffered), `Http.Session.Pool`, adapter `pooledPool`; this spike's `Blob.Transport` | The cloud adapter stack is gone; what remains is the effect-generic streaming shape. | Use the session and pool for buffered operations and the adapter stream routes for object bodies. Keep `Blob.Transport m` for LeanIn genericity until a shared capability lands upstream. |
+| Auth capability | `Cloud.Auth.TokenSource` (context); the blob credential sum | The same seam only for bearer modes; SigV4 and SharedKey sign rather than present a token. | Define the blob credential sum here. `TokenSource` is context, not a dependency; upstream a neutral interface if both clients need it. |
+| Crypto | LeanIn `WebSocket/Crypto` (SHA-1 + base64, private, runtime-coupled); sc-tls OpenSSL bridge (no digest exports); this spike (SHA-256/HMAC/base64) | Base64 duplicated; SHA-1 is not enough for SigV4. | Keep `sc-blob`'s pure primitives; if a shared `sc-crypto-lean` appears, move them and keep the vectors as the contract. No cloud dependency. |
+| Test harness | `sc-http-lean` `tests/suite` + C loopback peer; `CloudTest` (context) | Two idioms for scripted HTTP behavior. | `sc-blob` uses the `sc-http-lean` peer and pure vector checks; no `CloudTest` dependency and no live cloud in CI. |
+| Presigned-URL surface | `urlblob` (Python, reference only) | Provider URL patterns, range semantics, stat via range GET. | Read the patterns and semantics as evidence; implement the surface natively in Lean. No dependency, subprocess, or binding. |
 
-The **HTTP/transport consolidation is already in progress**: `scidonia-cloud-lean` is replacing
-`Cloud.Http` and its adapter stack with `sc-http-lean`. That removes the largest duplication
-before `sc-blob` adds provider code, and it means every later fix (streaming request bodies,
-redirect handling, TLS behavior, deadline semantics) has one owner.
+The **HTTP/transport consolidation is delivered**: `scidonia-cloud-lean` depends on
+`sc-http-lean` rather than defining a second model. sc-blob follows the same rule: one base, no
+client-to-client edge. Every later fix (streaming request bodies, redirect handling, TLS
+behavior, deadline semantics) has one owner.
 
-What remains is smaller but still worth settling once:
+What remains is an upstream wishlist for `sc-http-lean`, not a reason to depend on another
+client:
 
-- the **capability shape** — `buffered` plus `streaming` in `sc-http-lean`, rather than a
-  buffered-only class in one client and a different class in the other;
-- **retry** — `Cloud.Retry` and `Http.Policy.Retry` are still near-identical; one should
-  re-export the other;
-- **encoding** — `Cloud.UriTemplate` should use `Http.Value`'s byte encoder rather than keep a
-  third copy;
-- **paging** — `Cloud.Paging`'s query cursor fits S3 continuation tokens; keep the S3 token
-  extraction in `sc-blob` and reuse the cursor.
+- an **effect-generic capability** with `buffered` and `streaming`, so an IO session and a
+  LeanIn-native stream share one seam;
+- **date/time formatting** (`Date`, `x-ms-date`, `x-amz-date`);
+- **header ergonomics** (#30) and UTF-8 header text (#31);
+- **raw query pairs** for byte-exact canonicalization;
+- a **buffered-body bound** for error responses;
+- the open transport gaps #14, #15, #29, and #32.
 
 ## Milestones
 
 | Milestone | Outcome | Evidence |
 | --- | --- | --- |
-| **M0 (this spike)** | Crypto, SigV4, S3 request builders, transport shape, design and provider matrix. | 26/26 vectors and render checks; one kernel-checked invariant. |
-| **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, strict XML reader, typed error mapping, `TransportStd` and `TransportLeanin` adapters. | Scripted peer contracts per operation; AWS vectors; two adapters run the same operation suite. |
-| **M2** | Multipart: plan, part upload, completion document, ETag chaining, abort, list-parts; retry and region redirect with re-signing. | Plan theorems; peer scenarios for each part failure and completion; redirect scenario. |
+| **M0 (this spike)** | Crypto, SigV4, S3 request builders, transport shape, design and provider matrix. | 26/26 vectors and render checks on the local `ba60693` tree; one kernel-checked invariant. |
+| **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, strict XML reader, typed error mapping, `Http.Session`/pool over both adapters, and object-body streaming. | Scripted peer contracts per operation; AWS vectors; buffered operations through the session and object bodies through the streaming route. |
+| **M2** | Multipart: plan, part upload, completion document, ETag chaining, abort, list-parts; S3 region discovery and re-signing above `Http.Session`. | Plan theorems; peer scenarios for each part failure and completion; redirect scenario. |
 | **M3** | Presigning: GET and PUT, expiry bounds, signed headers, exact rendering; a URL-only surface for stat/get/put. | Vector and theorem evidence; round-trip render/parse checks. |
 | **M4** | Providers: R2, B2, Hetzner, GCS XML; capability table; gated live interop. | Per-provider matrix check; live report, not a CI gate. |
 | **M5** | Azure Blob backend: SharedKey/SAS/bearer, block blobs, container listing, error mapping; shared neutral client interface. | Azure signing vectors; peer scenarios; cross-backend contract suite. |
@@ -267,10 +303,12 @@ What remains is smaller but still worth settling once:
 
 ## Open decisions
 
-1. **Streaming uploads.** Accept the memory bound for M1–M4, or block on an upstream
-   `sc-http-lean` request-body producer? Recommendation: accept for parts, design the API so the
-   body source can become a stream without changing operations, and propose the upstream change
-   separately.
+1. **Streaming uploads.** `sc-http-lean` v0.2.0 already provides `Request.bodySource`
+   (`BodySource`/`BodyReader`). Decide whether to pin v0.2.0 and add source-backed builders
+   immediately, or keep whole-body requests for M1 and add sources for large `PutObject` and
+   `UploadPart` in M2. Recommendation: pin v0.2.0 before M1, ship whole-body first, then add
+   sources; a source-backed request must carry an explicit payload hash or `UNSIGNED-PAYLOAD` so
+   the signer never signs the empty `body` by accident.
 2. **XML reader.** Hand-written strict reader for the S3 schema, or a general XML library? A
    general parser adds a dependency and attack surface; S3 responses are a small grammar.
    Recommendation: strict reader with explicit element whitelists and bounds.
@@ -281,9 +319,10 @@ What remains is smaller but still worth settling once:
 4. **Credential providers.** Static keys first; then environment/file; then instance roles,
    workload identity, and Entra. Presigned URLs need no credential at use time, which is a good
    first public surface.
-5. **`sc-http-lean` pin.** The spike uses a path dependency; the delivery must pin a commit or
-   tag. The local checkout was 28 commits behind `origin/main`, so the pinned revision must be
-   chosen deliberately and its streaming/redirect state recorded.
+5. **`sc-http-lean` pin.** The spike uses the local path dependency at `ba60693`; `origin/main`
+   is `7d461ca` (v0.2.0), 28 commits ahead. Pin v0.2.0 or later before M1, re-run the vectors and
+   render checks, and record which revision each result belongs to. v0.2.0 is the revision that
+   carries `BodySource`, `Http.Session`, and `Http.Session.Pool`.
 6. **Checksums.** AWS SDKs increasingly add `x-amz-checksum-*` by default; not every
    S3-compatible provider accepts them. Recommendation: send none unless requested, and add
    CRC32C/SHA-256 as an opt-in capability.
@@ -295,9 +334,10 @@ What remains is smaller but still worth settling once:
 
 - `sc-http-lean`: `Http/Value.lean`, `Http/Engine.lean`, `Http/Wire`, `Http/Policy`,
   `packages/transport-std`, `packages/transport-leanin`.
-- `scidonia-cloud-lean`: `Cloud/Paging.lean`, `Cloud/Retry.lean`, `Cloud/UriTemplate.lean`,
-  `Cloud/Auth.lean`, `packages/transport`; `Cloud/Http.lean` until its migration to
-  `sc-http-lean` lands.
+- `scidonia-cloud-lean`: context only, not a dependency. `Cloud/Paging.lean`,
+  `Cloud/Retry.lean`, `Cloud/UriTemplate.lean`, `Cloud/Auth.lean` describe how the Google-shaped
+  client solved adjacent problems; `Cloud/Http.lean` is gone as that client moves onto
+  `sc-http-lean`.
 - `urlblob`: reference reading only, no dependency or invocation. `urlblob/util.py` (provider
   detection), `urlblob/blob.py` (range/stat/get/put).
 - AWS SigV4 test material: the IAM and S3 presigned examples above; RFC 4231, FIPS 180-4,

@@ -45,7 +45,8 @@ The first delivery milestone replaces that with a pinned `require … from git` 
 
 The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
 binding to `urlblob`. That project is reference reading only for provider URL patterns and
-range semantics.
+range semantics. It also does not depend on `scidonia-cloud-lean`; both clients sit on
+`sc-http-lean`, and shared behavior belongs upstream there.
 
 ## Design constraints
 
@@ -54,5 +55,8 @@ range semantics.
 - Operations produce `Http.Request` values; signing and decoding are pure transformations.
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities, so
   `Std.Async` and LeanIn adapters live outside the core.
-- `Http.Request.body` is a single `ByteArray`, so a request body is bounded by memory. Multipart
-  parts are the intended large-object path until `sc-http-lean` can stream a request body.
+- `sc-http-lean` v0.2.0 carries request bodies either as a whole `ByteArray` or as a replayable
+  `BodySource` with a declared length. The local path dependency used for the spike predates
+  `BodySource`; after the pin, large uploads use a source and whole-body requests stay for small
+  objects and multipart parts. A source-backed request must not silently sign the empty body:
+  `signRequest` needs an explicit payload hash or `UNSIGNED-PAYLOAD` for that form.
