@@ -91,6 +91,11 @@
               lean4
               pkgs.stdenv.cc
               pkgs.git
+              pkgs.openssl
+              pkgs.openssl.dev
+              pkgs.libuv
+              pkgs.libuv.dev
+              pkgs.pkg-config
               config.treefmt.build.wrapper
             ];
 
