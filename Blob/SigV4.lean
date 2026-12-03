@@ -28,12 +28,18 @@ open Http
 /-! ## Inputs -/
 
 /-- One access key. A temporary credential carries a session token, which joins the signed
-headers as `x-amz-security-token`. -/
+headers as `x-amz-security-token`. The value is bearer material: `Repr` is redacted rather than
+derived, so printing a credential or a structure that holds one cannot disclose the key, secret,
+or token. -/
 structure Credentials where
   accessKeyId : String
   secretAccessKey : String
   sessionToken : Option String := none
-deriving Repr
+
+/-- Credentials stay out of `Repr`: the access key, secret key, and session token are all
+bearer material, so only the type is named. -/
+instance : Repr Credentials where
+  reprPrec _ _ := "<credentials redacted>"
 
 /-- The request time. SigV4 uses `YYYYMMDD'T'HHMMSS'Z'` and the credential scope uses
 `YYYYMMDD`; keeping the two fields explicit means no date arithmetic is hidden in the signer. A
@@ -161,8 +167,10 @@ def stringToSign (timestamp : Timestamp) (region service canonicalRequestHash : 
   "AWS4-HMAC-SHA256\n" ++ timestamp.amzDate ++ "\n" ++
     scope timestamp region service ++ "\n" ++ canonicalRequestHash
 
-/-- Derive the signing key: HMAC chain over date, region, service, and `aws4_request`. -/
-def signingKey (secretAccessKey date region service : String) : ByteArray :=
+/-- Derive the signing key: HMAC chain over date, region, service, and `aws4_request`. It is
+private because the derived key is as sensitive as the secret it comes from; `signature` is the
+public operation that consumes it. -/
+private def signingKey (secretAccessKey date region service : String) : ByteArray :=
   let k0 := ("AWS4" ++ secretAccessKey).toUTF8
   let k1 := Crypto.hmacSha256 k0 date.toUTF8
   let k2 := Crypto.hmacSha256 k1 region.toUTF8
