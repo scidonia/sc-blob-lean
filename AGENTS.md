@@ -27,6 +27,10 @@ the two ran.
   Provider behavior uses a scripted loopback peer. No check depends on a live cloud service, a
   language model, or the public network.
 - Live provider interop is a manual, gated exercise reported as observed; it is not a CI gate.
+- The local S3-compatible smoke is a separate manual, loopback-only exercise. It starts a pinned
+  RustFS server with temporary data and non-production credentials, uses no cloud endpoints or
+  credentials, and is not part of the default `lake build` or CI.
+- From the repository root, run `nix develop path:$PWD -c tests/s3-smoke/run.sh`.
 
 ## Package boundary
 

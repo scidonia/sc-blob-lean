@@ -34,6 +34,19 @@ nix develop path:$PWD -c bash -c 'lake build blob-spike-check && lake exe blob-s
 `lake build` compiles the library and its theorems. The check executable is not a default
 target; it prints one `PASS`/`FAIL` line per case and exits nonzero on a mismatch.
 
+## Manual local S3 smoke
+
+The `tests/s3-smoke` package is a manual end-to-end exercise against RustFS 1.0.1 from the locked
+nixpkgs input. It runs the service on loopback with temporary data and non-production test
+credentials; S3 traffic goes only to that local server. It uses no cloud credentials and is not
+part of the default `lake build` or CI.
+
+Run it from the repository root:
+
+```bash
+nix develop path:$PWD -c tests/s3-smoke/run.sh
+```
+
 ## Dependency
 
 The package pins `sc-http-lean` at tag `v0.2.0`:
