@@ -1,0 +1,10 @@
+<EnumerationResults>
+  <Prefix>photos-</Prefix>
+  <Marker>cursor-A</Marker>
+  <Containers>
+    <Container>
+      <Name>photos-b</Name>
+    </Container>
+  </Containers>
+  <NextMarker></NextMarker>
+</EnumerationResults>
