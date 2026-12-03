@@ -75,6 +75,9 @@ signing, and request construction, not the grammar.
 
 - XML parsing uses `lexpat`.
 - JSON, when a provider path needs it, uses Lean's `Json` or a dedicated JSON library.
+- If a needed format feature is missing from the chosen library, request it in that library's
+  repository rather than implementing it here. Use a local exception only if the dependency
+  declines, and then test and record it.
 - A minimal bounded serializer for one fixed protocol document is the only permitted exception,
   and only when no maintained writer exists; test it and record why.
 - Test-only parsers for fixed fixtures are outside this rule.
