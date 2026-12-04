@@ -31,12 +31,14 @@ inductive TransportError where
 deriving Repr
 
 /-- A live response body. The head is already available; `next` yields body chunks and the
-trailer section in engine order, then `none` after completion. `close` releases the carrier and
-is idempotent. This is the shape both adapters can present: `TransportStd.Exchange` and
-`TransportLeanin.Stream`. -/
+trailer section in engine order, then `none` after completion. `close` asks the runtime to
+release the carrier and is idempotent; it is best effort, so a runtime that cannot eagerly close
+a live carrier may leave release to completion or finalization. This is the shape both adapters
+can present: `TransportStd.Exchange` and `TransportLeanin.Stream`. -/
 structure Stream (m : Type → Type) where
   response : Http.StreamResponse
   next : m (Except TransportError (Option Http.StreamPiece))
+  /-- Best-effort carrier release; idempotent, and not guaranteed to close a live carrier eagerly. -/
   close : m Unit
 
 /-- One runtime's ability to carry an HTTP exchange. `buffered` is for operations whose body is

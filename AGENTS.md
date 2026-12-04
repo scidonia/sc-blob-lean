@@ -27,6 +27,10 @@ the two ran.
   Provider behavior uses a scripted loopback peer. No check depends on a live cloud service, a
   language model, or the public network.
 - Live provider interop is a manual, gated exercise reported as observed; it is not a CI gate.
+- The local S3-compatible smoke is a separate manual, loopback-only exercise. It starts a pinned
+  RustFS server with temporary data and non-production credentials, uses no cloud endpoints or
+  credentials, and is not part of the default `lake build` or CI.
+- From the repository root, run `nix develop path:$PWD -c tests/s3-smoke/run.sh`.
 
 ## Package boundary
 
@@ -49,10 +53,16 @@ the two ran.
 
 ## Dependencies
 
-The spike requires `sc-http-lean` by path (`../sc-http-lean`). The first delivery milestone
-replaces that with a pinned `require … from git` entry and records the pinned revision. The
-local `sc-http-lean` checkout is a moving development tree, so a result obtained against a path
-dependency belongs to that tree's revision and must be re-checked after a pin.
+The package pins `sc-http-lean` at tag `v0.4.0`, whose manifest revision is
+`2124189bc88689db7ae9b40f71579b0c6db29cd8` (annotated tag object
+`b843d56fc1be36d369307204cf60d8d8726250ee`). A tag or revision change requires re-running the
+build, the check executable, and the axiom probe; a result belongs to the pinned revision it
+observed. The sibling path checkout is no longer used.
+
+The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
+`5f9a8fb9b622670c67392866a3089c26f16edf3c`; the `v0.1.0` tag is not yet published because of
+upstream CI churn. XML parsing and the multipart completion writer use that library, not an
+in-tree parser or writer. Move to the tag when it is published.
 
 The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
 any Python process. Another implementation may be read as evidence for provider URL patterns and
@@ -61,3 +71,18 @@ range semantics, but no runtime, build, or subprocess dependency is permitted.
 It also must not depend on `scidonia-cloud-lean`. Blob storage and cloud APIs are independent
 clients over `sc-http-lean`; reading the cloud client for context is fine, importing it is not.
 Generic behavior shared by both belongs upstream in `sc-http-lean`, or is implemented here.
+
+## Format codecs
+
+A parser for a common format is never implemented in this package. Use a separately maintained
+library, pinned like any other dependency; the blob layer owns the S3/Azure schema mapping,
+signing, and request construction, not the grammar.
+
+- XML parsing uses `lexpat`.
+- JSON, when a provider path needs it, uses Lean's `Json` or a dedicated JSON library.
+- If a needed format feature is missing from the chosen library, request it in that library's
+  repository rather than implementing it here. Use a local exception only if the dependency
+  declines, and then test and record it.
+- A minimal bounded serializer for one fixed protocol document is the only permitted exception,
+  and only when no maintained writer exists; test it and record why.
+- Test-only parsers for fixed fixtures are outside this rule.

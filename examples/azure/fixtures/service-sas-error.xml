@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>AZF5-provider-marker</Code>
+  <Message>The service SAS request was refused; this provider detail must not be re-exposed.</Message>
+  <RequestId>contract-request</RequestId>
+</Error>

@@ -19,6 +19,8 @@
   so a signed request refuses it rather than guessing.
 -/
 import Http.Value
+import Http.Wire
+import Http.Time
 import Blob.Crypto
 
 namespace Blob.SigV4
@@ -28,12 +30,18 @@ open Http
 /-! ## Inputs -/
 
 /-- One access key. A temporary credential carries a session token, which joins the signed
-headers as `x-amz-security-token`. -/
+headers as `x-amz-security-token`. The value is bearer material: `Repr` is redacted rather than
+derived, so printing a credential or a structure that holds one cannot disclose the key, secret,
+or token. -/
 structure Credentials where
   accessKeyId : String
   secretAccessKey : String
   sessionToken : Option String := none
-deriving Repr
+
+/-- Credentials stay out of `Repr`: the access key, secret key, and session token are all
+bearer material, so only the type is named. -/
+instance : Repr Credentials where
+  reprPrec _ _ := "<credentials redacted>"
 
 /-- The request time. SigV4 uses `YYYYMMDD'T'HHMMSS'Z'` and the credential scope uses
 `YYYYMMDD`; keeping the two fields explicit means no date arithmetic is hidden in the signer. A
@@ -42,6 +50,14 @@ structure Timestamp where
   date : String
   time : String
 deriving Repr, BEq
+
+/-- The request timestamp for an explicit instant, taken from the shared ISO 8601 basic UTC
+stamp. The date is the stamp's leading `YYYYMMDD` and the time its `HHMMSS`, so both fields name
+the one instant; an instant past the four-digit-year range yields `none`. -/
+def Timestamp.ofEpoch? (epochSeconds : Nat) : Option Timestamp :=
+  (Http.Time.iso8601Basic epochSeconds).map fun stamp =>
+    { date := (stamp.take 8).toString
+      time := ((stamp.drop 9).take 6).toString }
 
 /-- The `YYYYMMDD'T'HHMMSS'Z'` spelling. -/
 def Timestamp.amzDate (t : Timestamp) : String := t.date ++ "T" ++ t.time ++ "Z"
@@ -103,6 +119,242 @@ private theorem mem_insertPair (p q : String × String) (ps : List (String × St
           · exact Or.inl hq
           · exact Or.inr (Or.inr hq)
 
+private theorem stringLt_irrefl (s : List Char) : stringLt s s = false := by
+  induction s with
+  | nil => rfl
+  | cons a as ih =>
+      simp only [stringLt]
+      rw [ite_eq_right (Nat.lt_irrefl a.toNat), ite_eq_right (Nat.lt_irrefl a.toNat)]
+      exact ih
+
+example : stringLt "a".toList "a".toList = false := by
+  decide
+
+private theorem stringLt_trans (s : List Char) :
+    ∀ t u : List Char, stringLt s t = true → stringLt t u = true →
+      stringLt s u = true := by
+  induction s with
+  | nil =>
+      intro t u h1 h2
+      cases t <;> cases u <;> simp [stringLt] at h1 h2 ⊢
+  | cons a as ih =>
+      intro t u h1 h2
+      cases t with
+      | nil => simp [stringLt] at h1
+      | cons b bs =>
+          cases u with
+          | nil => simp [stringLt] at h2
+          | cons c cs =>
+              simp only [stringLt] at h1 h2 ⊢
+              by_cases hab : a.toNat < b.toNat
+              · rw [ite_eq_left hab] at h1
+                by_cases hbc : b.toNat < c.toNat
+                · rw [ite_eq_left (Nat.lt_trans hab hbc)]
+                · rw [ite_eq_right hbc] at h2
+                  by_cases hcb : c.toNat < b.toNat
+                  · rw [ite_eq_left hcb] at h2
+                    simp at h2
+                  · rw [ite_eq_right hcb] at h2
+                    have hceq : b.toNat = c.toNat :=
+                      Nat.le_antisymm (Nat.le_of_not_lt hcb) (Nat.le_of_not_lt hbc)
+                    have hac : a.toNat < c.toNat := by
+                      rw [← hceq]
+                      exact hab
+                    rw [ite_eq_left hac]
+              · rw [ite_eq_right hab] at h1
+                by_cases hba : b.toNat < a.toNat
+                · rw [ite_eq_left hba] at h1
+                  simp at h1
+                · rw [ite_eq_right hba] at h1
+                  have hab' : a.toNat = b.toNat :=
+                    Nat.le_antisymm (Nat.le_of_not_lt hba) (Nat.le_of_not_lt hab)
+                  by_cases hbc : b.toNat < c.toNat
+                  · have hac : a.toNat < c.toNat := by
+                      rw [hab']
+                      exact hbc
+                    rw [ite_eq_left hac]
+                  · rw [ite_eq_right hbc] at h2
+                    by_cases hcb : c.toNat < b.toNat
+                    · rw [ite_eq_left hcb] at h2
+                      simp at h2
+                    · rw [ite_eq_right hcb] at h2
+                      have hceq : b.toNat = c.toNat :=
+                        Nat.le_antisymm (Nat.le_of_not_lt hcb) (Nat.le_of_not_lt hbc)
+                      have hac : ¬ a.toNat < c.toNat := by
+                        rw [hab', hceq]
+                        exact Nat.lt_irrefl c.toNat
+                      have hca : ¬ c.toNat < a.toNat := by
+                        rw [← hceq, ← hab']
+                        exact Nat.lt_irrefl a.toNat
+                      rw [ite_eq_right hac, ite_eq_right hca]
+                      exact ih bs cs h1 h2
+
+example :
+    stringLt "a".toList "b".toList = true ∧
+      stringLt "b".toList "c".toList = true ∧
+      stringLt "a".toList "c".toList = true := by
+  decide
+
+private theorem stringLt_eq_of_false (s : List Char) :
+    ∀ t : List Char, stringLt s t = false → stringLt t s = false → s = t := by
+  induction s with
+  | nil =>
+      intro t h1 h2
+      cases t with
+      | nil => rfl
+      | cons b bs => simp [stringLt] at h1
+  | cons a as ih =>
+      intro t h1 h2
+      cases t with
+      | nil => simp [stringLt] at h2
+      | cons b bs =>
+          simp only [stringLt] at h1 h2
+          by_cases hab : a.toNat < b.toNat
+          · rw [ite_eq_left hab] at h1
+            simp at h1
+          · rw [ite_eq_right hab] at h1
+            by_cases hba : b.toNat < a.toNat
+            · rw [ite_eq_left hba] at h2
+              simp at h2
+            · rw [ite_eq_right hba] at h1
+              rw [ite_eq_right hba, ite_eq_right hab] at h2
+              have hab' : a = b :=
+                Char.toNat_inj.mp
+                  (Nat.le_antisymm (Nat.le_of_not_lt hba) (Nat.le_of_not_lt hab))
+              have has : as = bs := ih bs h1 h2
+              rw [hab', has]
+
+example :
+    stringLt "ab".toList "ab".toList = false ∧
+      stringLt "ab".toList "ab".toList = false ∧
+      "ab".toList = "ab".toList := by
+  decide
+
+private theorem stringLt_gt_of_false {s t : List Char} (h : stringLt s t = false)
+    (hne : s ≠ t) : stringLt t s = true := by
+  cases ht : stringLt t s with
+  | true => rfl
+  | false => exact absurd (stringLt_eq_of_false s t h ht) hne
+
+example :
+    stringLt "b".toList "a".toList = false ∧
+      "b".toList ≠ "a".toList ∧
+      stringLt "a".toList "b".toList = true := by
+  decide
+
+private theorem pairLt_trans {a b c : String × String} (hab : pairLt a b = true)
+    (hbc : pairLt b c = true) : pairLt a c = true := by
+  simp only [pairLt, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hab hbc ⊢
+  rcases hab with hf1 | ⟨heq1, hs1⟩
+  · rcases hbc with hf2 | ⟨heq2, hs2⟩
+    · exact Or.inl (stringLt_trans _ _ _ hf1 hf2)
+    · rw [heq2] at hf1
+      exact Or.inl hf1
+  · rcases hbc with hf2 | ⟨heq2, hs2⟩
+    · rw [← heq1] at hf2
+      exact Or.inl hf2
+    · exact Or.inr ⟨heq1.trans heq2, stringLt_trans _ _ _ hs1 hs2⟩
+
+example :
+    pairLt ("a", "1") ("a", "2") = true ∧
+      pairLt ("a", "2") ("b", "1") = true ∧
+      pairLt ("a", "1") ("b", "1") = true := by
+  decide
+
+private theorem pairLt_gt_of_false {a b : String × String} (h : pairLt a b = false)
+    (hne : a ≠ b) : pairLt b a = true := by
+  simp only [pairLt] at h
+  have hor := Bool.or_eq_false_iff.mp h
+  have hfst : stringLt a.1.toList b.1.toList = false := hor.1
+  have hsnd : (a.1 == b.1 && stringLt a.2.toList b.2.toList) = false := hor.2
+  by_cases hhead : a.1 = b.1
+  · have hs2 : stringLt a.2.toList b.2.toList = false := by
+      rcases Bool.and_eq_false_iff.mp hsnd with h1 | h1
+      · rw [hhead] at h1
+        simp at h1
+      · exact h1
+    have htail : a.2.toList ≠ b.2.toList := by
+      intro h2
+      exact hne (Prod.ext hhead (String.toList_injective h2))
+    have hgt := stringLt_gt_of_false hs2 htail
+    simp only [pairLt]
+    rw [← hhead, stringLt_irrefl, hgt]
+    simp
+  · have hneList : a.1.toList ≠ b.1.toList := by
+      intro htl
+      exact hhead (String.toList_injective htl)
+    have hgt := stringLt_gt_of_false hfst hneList
+    simp only [pairLt]
+    rw [hgt]
+    rfl
+
+example :
+    pairLt ("b", "1") ("a", "1") = false ∧
+      ("b", "1") ≠ ("a", "1") ∧
+      pairLt ("a", "1") ("b", "1") = true := by
+  decide
+
+private theorem perm_insertPair (p : String × String) (l : List (String × String)) :
+    List.Perm (insertPair p l) (p :: l) := by
+  induction l with
+  | nil => simp [insertPair]
+  | cons q qs ih =>
+      simp only [insertPair]
+      split
+      · exact List.Perm.refl _
+      · exact (List.Perm.cons q ih).trans (List.Perm.swap p q qs)
+
+example :
+    List.Perm (insertPair ("b", "2") [("a", "1"), ("a", "1")])
+      [("b", "2"), ("a", "1"), ("a", "1")] := by
+  decide
+
+private theorem pairwise_insertPair (p : String × String) (l : List (String × String))
+    (h : List.Pairwise (fun a b => pairLt a b = true ∨ a = b) l) :
+    List.Pairwise (fun a b => pairLt a b = true ∨ a = b) (insertPair p l) := by
+  revert h
+  induction l with
+  | nil => intro _; simp [insertPair]
+  | cons q qs ih =>
+      intro h
+      have hq : ∀ r ∈ qs, pairLt q r = true ∨ q = r := (List.pairwise_cons.mp h).1
+      have hqs : List.Pairwise (fun a b => pairLt a b = true ∨ a = b) qs :=
+        (List.pairwise_cons.mp h).2
+      simp only [insertPair]
+      split
+      · rename_i hp
+        apply List.Pairwise.cons
+        · intro r hr
+          rcases List.mem_cons.mp hr with rfl | hr
+          · exact Or.inl hp
+          · rcases hq r hr with hqr | her
+            · exact Or.inl (pairLt_trans hp hqr)
+            · exact Or.inl (her ▸ hp)
+        · exact h
+      · rename_i hp
+        apply List.Pairwise.cons
+        · intro r hr
+          rw [mem_insertPair] at hr
+          rcases hr with h_eq | hr
+          · rw [h_eq]
+            by_cases hqp : pairLt q p = true
+            · exact Or.inl hqp
+            · have hqpf : pairLt q p = false := by
+                cases h' : pairLt q p with
+                | false => rfl
+                | true => exact absurd h' hqp
+              by_cases hqp_eq : q = p
+              · exact Or.inr hqp_eq
+              · exact absurd (pairLt_gt_of_false hqpf hqp_eq) hp
+          · exact hq r hr
+        · exact ih hqs
+
+example :
+    List.Pairwise (fun a b => pairLt a b = true ∨ a = b) [("a", "1"), ("c", "1")] ∧
+      List.Pairwise (fun a b => pairLt a b = true ∨ a = b)
+        (insertPair ("b", "2") [("a", "1"), ("c", "1")]) := by
+  decide
+
 /-- Canonicalization is a permutation: it neither drops nor invents a parameter. Sorting is the
 only transformation. This is the first kernel-checked invariant of the signer; the production
 module extends it to sortedness, header canonicalization, and the presign query. -/
@@ -114,6 +366,25 @@ theorem mem_sortPairs (ps : List (String × String)) (p : String × String) :
       simp only [sortPairs, List.mem_cons]
       rw [mem_insertPair]
       simp [ih]
+
+/-- The canonical order is a permutation of its input: sorting drops no pair and invents none. -/
+theorem sortPairs_perm (pairs : List (String × String)) :
+    List.Perm (sortPairs pairs) pairs := by
+  induction pairs with
+  | nil => simp [sortPairs]
+  | cons p ps ih =>
+      simp only [sortPairs]
+      exact (perm_insertPair p (sortPairs ps)).trans (List.Perm.cons p ih)
+
+/-- The canonical order is sorted: every pair comes before only pairs it is strictly smaller
+than, or equal to. -/
+theorem sortPairs_pairwise (pairs : List (String × String)) :
+    List.Pairwise (fun a b => pairLt a b = true ∨ a = b) (sortPairs pairs) := by
+  induction pairs with
+  | nil => simp [sortPairs]
+  | cons p ps ih =>
+      simp only [sortPairs]
+      exact pairwise_insertPair p (sortPairs ps) ih
 
 /-- The canonical query: each name and value encoded, pairs sorted by encoded name and then
 encoded value, joined with `&`. -/
@@ -138,12 +409,13 @@ def canonicalHeaders (pairs : Array (String × String)) : String × String :=
   let names := String.intercalate ";" (sorted.map fun pair => pair.1)
   (block, names)
 
-/-- The authority as the `Host` header carries it, matching what the HTTP renderer writes. -/
+/-- The authority as the `Host` header carries it, taken from the upstream
+`Http.Wire.requestAuthority` helper so the signed value and the rendered field share one
+composition. It brackets colon-bearing host text (IPv6 literals) and appends the port in
+canonical decimal form; signing the raw host would disagree with the rendered `Host` field for
+such a URL. -/
 def authority (url : Url) : String :=
-  url.host ++
-    (match url.port with
-     | some port => ":" ++ toString port
-     | none => "")
+  Http.Wire.requestAuthority url
 
 /-! ## The signing steps -/
 
@@ -158,8 +430,10 @@ def stringToSign (timestamp : Timestamp) (region service canonicalRequestHash : 
   "AWS4-HMAC-SHA256\n" ++ timestamp.amzDate ++ "\n" ++
     scope timestamp region service ++ "\n" ++ canonicalRequestHash
 
-/-- Derive the signing key: HMAC chain over date, region, service, and `aws4_request`. -/
-def signingKey (secretAccessKey date region service : String) : ByteArray :=
+/-- Derive the signing key: HMAC chain over date, region, service, and `aws4_request`. It is
+private because the derived key is as sensitive as the secret it comes from; `signature` is the
+public operation that consumes it. -/
+private def signingKey (secretAccessKey date region service : String) : ByteArray :=
   let k0 := ("AWS4" ++ secretAccessKey).toUTF8
   let k1 := Crypto.hmacSha256 k0 date.toUTF8
   let k2 := Crypto.hmacSha256 k1 region.toUTF8
@@ -193,7 +467,9 @@ def shouldSign (name : String) : Bool :=
 
 /-- A request to sign, and the caller's signing parameters. `payloadHash` overrides the body
 digest when supplied; `unsignedPayload` selects the literal `UNSIGNED-PAYLOAD` that S3 accepts
-for a presigned URL and for streaming. -/
+for a presigned URL and for streaming. A source-backed request must name one of the two: the
+signer does not open `bodySource`, so it refuses rather than digesting the empty `body` array
+standing in for bytes it never read. -/
 structure Input where
   request : Http.Request
   credentials : Credentials
@@ -223,14 +499,21 @@ private def addHeader (request : Http.Request) (name value : String) :
 
 /-- Sign a request in its `Authorization` header. The returned request carries
 `x-amz-date`, `x-amz-content-sha256`, the session token when there is one, and `Authorization`;
-its URL is unchanged. -/
+its URL is unchanged. A source-backed request whose input names neither `payloadHash` nor
+`unsignedPayload` is refused before anything is written: the signer does not open the source, so
+there is no payload digest to sign. -/
 def signRequest (input : Input) : Except String Http.Request := do
-  let payloadHash :=
+  let payloadHash ←
     match input.payloadHash with
-    | some hash => hash
+    | some hash => pure hash
     | none =>
-        if input.unsignedPayload then "UNSIGNED-PAYLOAD"
-        else Crypto.sha256Hex input.request.body
+        if input.unsignedPayload then pure "UNSIGNED-PAYLOAD"
+        else
+          match input.request.bodySource with
+          | some _ =>
+              throw "a source-backed request must supply payloadHash or select unsignedPayload; \
+                the signer does not open the body source"
+          | none => pure (Crypto.sha256Hex input.request.body)
   let pairs ← queryPairs input.request.url.query
   let mut signedPairs : Array (String × String) := #[("host", authority input.request.url)]
   for header in input.request.headers do

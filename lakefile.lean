@@ -21,10 +21,15 @@ package blob where
   licenseFiles := #["LICENSE", "NOTICE"]
   fixedToolchain := true
 
-/-- The shared HTTP package: the exchange as data, the request renderer, and the response
-codecs. During the spike this is a path dependency; the first delivery milestone pins a commit
-and replaces it with a `require … from git` entry. -/
-require http from "../sc-http-lean"
+/-- The shared HTTP package: the exchange as data, the request renderer, the response codecs,
+and the clock-free UTC time spellings. The pin is the `v0.4.0` tag, whose `Http.Time` replaces
+the former local formatter; `lake-manifest.json` records the commit the tag resolves to. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0"
+
+/-- XML 1.0 parsing and writing for untrusted input, used by the S3 response decoders and the
+multipart completion writer. Pinned to the `dag/xml-writer` branch commit; the `v0.1.0` tag is
+not yet published. Move to the tag when available. -/
+require lexpat from git "https://github.com/scidonia/lexpat.git"@"5f9a8fb9b622670c67392866a3089c26f16edf3c"
 
 /-- The blob library. The root module is `Blob`, and the submodule glob adds every module under
 `Blob/` as it lands. -/

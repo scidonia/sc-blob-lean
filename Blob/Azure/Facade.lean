@@ -1,0 +1,185 @@
+/-
+  The high-level Azure Blob Storage client surface.
+
+  This module names, through one facade over `Blob.Azure.Client.Client m`, the Azure-native
+  operations the backend implements: block-blob get, head, put, delete, and block upload;
+  container create, delete, and list; and the supported blob service-SAS URL builder. Every
+  operation forwards to the landed `Blob.Azure.Client` operation, so its result type, its typed
+  `Failure` and `Unsupported` outcomes, and the layers those outcomes preserve are exactly
+  that operation's. A completed service-SAS non-success response retains only status; transport
+  or response-body read failures remain the backend's fixed, redacted transport failure. Nothing
+  is retried, redirected, timed, retyped, or decoded a second time.
+
+  The caller still supplies the service endpoint, the authorization form, the clock effect
+  Shared Key signs with, and the `Blob.Transport` instance. A service-SAS URL is bearer
+  material: it redacts itself in `Repr`, and `SasUrl.render` is the only way to obtain the link
+  text.
+
+  The names here are Azure's own vocabulary, not S3 compatibility. The S3-only operations have
+  no entry: there is no `ListBuckets`, object listing, or multipart upload. The landed
+  capability value still records container listing as the bucket-listing replacement and
+  `ListBuckets` as refused, and asking the backend directly for the S3 operation returns the
+  typed `Unsupported` outcome.
+
+  The module imports only the runtime-neutral Azure client and its XML result types. It names
+  no runtime adapter, so the transport stays caller-supplied.
+-/
+import Blob.Azure.Client
+import Blob.Azure.Xml
+
+namespace Blob.Azure.Facade
+
+/-! ## Client values and public data -/
+
+/-- Where one Azure Storage account's Blob service lives. -/
+abbrev Endpoint := Blob.Azure.Client.Endpoint
+
+/-- One blob inside one container. The names are unencoded; a builder encodes them once. -/
+abbrev BlobRef := Blob.Azure.Client.BlobRef
+
+/-- The Shared Key credential. Its access key redacts itself in `Repr`. -/
+abbrev Credentials := Blob.Azure.Client.Credentials
+
+/-- How a request claims its authorization. Only `.sharedKey` and a blob-scoped `.serviceSas`
+URL are implemented; every other form fails closed with `Unsupported`. -/
+abbrev Auth := Blob.Azure.Client.Auth
+
+/-- One runtime's Azure client: the service endpoint, the authorization form, and the clock
+effect that supplies the epoch second Shared Key signs. -/
+abbrev Client (m : Type → Type) := Blob.Azure.Client.Client m
+
+/-- Why an Azure operation did not return a result. -/
+abbrev Failure := Blob.Azure.Client.Failure
+
+/-- Why a request was not attempted. -/
+abbrev Unsupported := Blob.Azure.Client.Unsupported
+
+/-- The metadata a blob response carries. -/
+abbrev Metadata := Blob.Azure.Client.Metadata
+
+/-- One blob read, once its head has been received. `stream` is the live body the caller owns. -/
+abbrev GetResult (m : Type → Type) := Blob.Azure.Client.GetResult m
+
+/-- One block in a block-blob upload. `id` is the protocol's identifier text, used unchanged by
+the stage and the commit. -/
+abbrev Block := Blob.Azure.Client.Block
+
+/-- The options of a `List Containers` request: an optional name prefix and continuation
+marker. -/
+abbrev ListContainersOptions := Blob.Azure.Client.ListContainersOptions
+
+/-- One container a `List Containers` page reports. -/
+abbrev ContainerSummary := Blob.Azure.Xml.ContainerSummary
+
+/-- One page of `List Containers`. `nextMarker` is the server's continuation marker: send it
+back as `marker` for the next page; its absence means the listing is complete. -/
+abbrev ListContainersPage := Blob.Azure.Xml.ListContainersPage
+
+/-- The fields of the supported `2012-02-12` blob service SAS. -/
+abbrev ServiceSasOptions := Blob.Azure.Client.ServiceSasOptions
+
+/-- What this Azure backend implements and what it refuses. A `false` flag names an operation
+or authorization form that returns `Failure.unsupported` rather than attempting a guessed
+request. -/
+abbrev Capabilities := Blob.Azure.Client.Capabilities
+
+/-- The `x-ms-version` this client sends. -/
+abbrev apiVersion : String := Blob.Azure.Client.apiVersion
+
+/-- The only service-SAS schema this client signs. -/
+abbrev serviceSasVersion : String := Blob.Azure.Client.serviceSasVersion
+
+/-- The capability set of this backend. -/
+abbrev capabilities : Blob.Azure.Client.Capabilities := Blob.Azure.Client.capabilities
+
+/-- A blob service-SAS URL. The query carries the signature, so the value is bearer material:
+`Repr` names only the value, while `render` writes the complete link deliberately. -/
+abbrev SasUrl := Blob.Azure.Client.SasUrl
+
+namespace SasUrl
+
+/-- The complete URL text, including `sig`. Give it only to the party that must use the link. -/
+def render (sas : Blob.Azure.Client.SasUrl) : String :=
+  Blob.Azure.Client.SasUrl.render sas
+
+end SasUrl
+
+/-! ## Blob operations -/
+
+/-- `GET` a blob. On success the body is a live stream the caller owns. A completed service-SAS
+non-success returns only status; transport or error-body read failures remain the backend's fixed,
+redacted transport failure. -/
+def getBlob {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef) :
+    m (Except Blob.Azure.Client.Failure (Blob.Azure.Client.GetResult m)) :=
+  Blob.Azure.Client.getBlob client blob
+
+/-- `HEAD` a blob. A Shared Key non-success keeps the provider's error document only when the
+response carried one; otherwise it is the status alone. A completed service-SAS non-success is
+status-only; an exchange failure remains a typed transport failure. -/
+def headBlob {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef) :
+    m (Except Blob.Azure.Client.Failure Blob.Azure.Client.Metadata) :=
+  Blob.Azure.Client.headBlob client blob
+
+/-- `PUT` a blob in one request, with the body carried whole and its exact byte count in
+`Content-Length`. -/
+def putBlob {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
+    (body : ByteArray) : m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.putBlob client blob body
+
+/-- `DELETE` a blob. A 2xx answer is the whole outcome; an absent blob is the provider's typed
+error, not this module's guess. -/
+def deleteBlob {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef) :
+    m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.deleteBlob client blob
+
+/-! ## Block upload -/
+
+/-- Upload a blob as blocks: each block is staged with `Put Block`, then the same identifiers
+are committed with `Put Block List` against the same blob. A failed stage stops before the
+commit, and no partial block list is committed. -/
+def uploadBlocks {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
+    (blocks : Array Blob.Azure.Client.Block) :
+    m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.uploadBlocks client blob blocks
+
+/-! ## Container operations -/
+
+/-- Create a container with `PUT /<container>?restype=container`. Container operations require
+Shared Key, so a service-SAS client is refused before a request is built. -/
+def createContainer {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (container : String) :
+    m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.createContainer client container
+
+/-- Delete a container with `DELETE /<container>?restype=container`. -/
+def deleteContainer {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (container : String) :
+    m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.deleteContainer client container
+
+/-- One page of `List Containers`, `GET /?comp=list`. `namePrefix` and `marker` are sent as
+query fields; the returned `nextMarker` is the value for the next page's `marker`. A service-SAS
+client is refused with `Unsupported.containerServiceSas` before a request is built, because a
+service SAS does not authorize container operations. -/
+def listContainers {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m)
+    (options : Blob.Azure.Client.ListContainersOptions := {}) :
+    m (Except Blob.Azure.Client.Failure Blob.Azure.Xml.ListContainersPage) :=
+  Blob.Azure.Client.listContainers client options
+
+/-! ## Service-SAS URL construction -/
+
+/-- Build a blob-scoped service-SAS URL in the supported `2012-02-12` form. The returned value
+redacts itself in `Repr`; `SasUrl.render` is the only way to obtain the link text. -/
+def blobServiceSasUrl (endpoint : Blob.Azure.Client.Endpoint)
+    (blob : Blob.Azure.Client.BlobRef) (credentials : Blob.Azure.Client.Credentials)
+    (options : Blob.Azure.Client.ServiceSasOptions) :
+    Except Blob.Azure.Client.Failure Blob.Azure.Client.SasUrl :=
+  Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials options
+
+end Blob.Azure.Facade
