@@ -19,6 +19,8 @@
   so a signed request refuses it rather than guessing.
 -/
 import Http.Value
+import Http.Wire
+import Http.Time
 import Blob.Crypto
 
 namespace Blob.SigV4
@@ -48,6 +50,14 @@ structure Timestamp where
   date : String
   time : String
 deriving Repr, BEq
+
+/-- The request timestamp for an explicit instant, taken from the shared ISO 8601 basic UTC
+stamp. The date is the stamp's leading `YYYYMMDD` and the time its `HHMMSS`, so both fields name
+the one instant; an instant past the four-digit-year range yields `none`. -/
+def Timestamp.ofEpoch? (epochSeconds : Nat) : Option Timestamp :=
+  (Http.Time.iso8601Basic epochSeconds).map fun stamp =>
+    { date := (stamp.take 8).toString
+      time := ((stamp.drop 9).take 6).toString }
 
 /-- The `YYYYMMDD'T'HHMMSS'Z'` spelling. -/
 def Timestamp.amzDate (t : Timestamp) : String := t.date ++ "T" ++ t.time ++ "Z"
@@ -399,15 +409,13 @@ def canonicalHeaders (pairs : Array (String × String)) : String × String :=
   let names := String.intercalate ";" (sorted.map fun pair => pair.1)
   (block, names)
 
-/-- The authority as the `Host` header carries it, matching what the HTTP renderer writes:
-`Http.Url.authorityHost` brackets colon-bearing host text (IPv6 literals), then the port is
-appended in canonical decimal form. Signing the raw host would disagree with the rendered
-`Host` field for such a URL. -/
+/-- The authority as the `Host` header carries it, taken from the upstream
+`Http.Wire.requestAuthority` helper so the signed value and the rendered field share one
+composition. It brackets colon-bearing host text (IPv6 literals) and appends the port in
+canonical decimal form; signing the raw host would disagree with the rendered `Host` field for
+such a URL. -/
 def authority (url : Url) : String :=
-  Url.authorityHost url.host ++
-    (match url.port with
-     | some port => ":" ++ toString port
-     | none => "")
+  Http.Wire.requestAuthority url
 
 /-! ## The signing steps -/
 

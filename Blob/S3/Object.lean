@@ -24,7 +24,7 @@
 -/
 import Blob.S3
 import Blob.S3.Error
-import Blob.Time
+import Http.Time
 import Blob.Transport
 
 namespace Blob.S3.Object
@@ -70,7 +70,7 @@ deriving Repr
 /-! ## Request options -/
 
 /-- The optional headers a `GET` carries. A range is inclusive and one pair; the two date
-conditionals are epoch seconds, formatted as RFC 1123 by `Blob.Time`, so the header carries a
+conditionals are epoch seconds, formatted as RFC 1123 by `Http.Time`, so the header carries a
 fixed spelling rather than host-dependent text. -/
 structure GetOptions where
   range : Option (Nat × Nat) := none
@@ -130,7 +130,7 @@ private def addHeader (request : Http.Request) (name value : String) :
 
 private def headerOfDate (name : String) (epochSeconds : Nat) :
     Except Failure (String × String) :=
-  match Blob.Time.rfc1123 epochSeconds with
+  match Http.Time.rfc1123 epochSeconds with
   | some value => pure (name, value)
   | none =>
       throw (.build s!"{name} epoch {epochSeconds} is outside the supported UTC range")

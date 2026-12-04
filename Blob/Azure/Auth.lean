@@ -16,8 +16,8 @@
   `Repr` omits key and signature text. Errors carry no caller-controlled value.
 -/
 import Http.Value
+import Http.Time
 import Blob.Crypto
-import Blob.Time
 
 namespace Blob.Azure.Auth
 
@@ -228,7 +228,7 @@ private def canonicalizedResource (credentials : Credentials) (url : Url) : Stri
 
 /-- The caller's request instant in the RFC 1123 spelling `x-ms-date` carries. -/
 private def signedDate (epochSeconds : Nat) : Except String String :=
-  match Blob.Time.rfc1123 epochSeconds with
+  match Http.Time.rfc1123 epochSeconds with
   | some date => .ok date
   | none => .error "the request time is outside the supported format range"
 

@@ -13,7 +13,7 @@
 -/
 import Blob.S3
 import Blob.S3.Object
-import Blob.Time
+import Http.Time
 import BlobTransportStd
 
 open Blob
@@ -248,7 +248,7 @@ private def bytesSource (pieces : Array ByteArray) : Http.BodySource :=
 
 private def etag : String := "\"abc123\""
 private def epochSeconds : Nat := 1700000000
-private def expectedHttpDate : String := (Blob.Time.rfc1123 epochSeconds).getD ""
+private def expectedHttpDate : String := (Http.Time.rfc1123 epochSeconds).getD ""
 private def putBytes : ByteArray := "payload-one".toUTF8
 private def sourcePieces : Array ByteArray := #["hello".toUTF8, "world".toUTF8]
 private def sourceLength : Nat :=

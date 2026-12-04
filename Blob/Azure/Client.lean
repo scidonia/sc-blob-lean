@@ -37,6 +37,7 @@
   a key, signature, or service-SAS URL.
 -/
 import Http.Value
+import Http.Wire
 import Blob.Transport
 import Blob.Azure.Auth
 import Blob.Azure.Xml
@@ -441,12 +442,9 @@ private def serviceSasSignatureSpellings (url : Url) : Option (Array ByteArray) 
                    String.toUTF8 (Http.percentEncode value),
                    String.toUTF8 value]
       | _ => none
-  | .raw text =>
-      let values := (text.splitOn "&").toArray.filterMap fun part =>
-        match part.splitOn "=" with
-        | [] => none
-        | key :: rest =>
-            if key == "sig" then some (String.intercalate "=" rest) else none
+  | .raw _ =>
+      let values := (Http.Query.encodedPairs url.query).filterMap fun pair =>
+        if pair.1 == "sig" then some pair.2 else none
       match values.toList with
       | [value] => rawSignatureSpellings value
       | _ => none
@@ -801,31 +799,23 @@ private structure BlobPlan where
   url : Url
 
 /-- The query value of `name`, in either the constructing form's decoded pairs or the received
-form's encoded text. The service-SAS fields this client inspects (`sv`, `sr`, `sig`) keep their
-plain spelling through either representation. -/
+form's encoded text. The received form is read through the shared `Http.Query.encodedPairs`,
+which keeps the wire spelling, order, duplicates, and a value's first `=`. The service-SAS fields
+this client inspects (`sv`, `sr`, `sig`) keep their plain spelling through either
+representation. -/
 private def queryField? (url : Url) (name : String) : Option String :=
   match url.query with
   | .empty => none
   | .params pairs => (pairs.find? (fun pair => pair.1 == name)).map (fun pair => pair.2)
-  | .raw text =>
-      if text.isEmpty then
-        none
-      else
-        let parts := (text.splitOn "&").toArray
-        parts.findSome? fun part =>
-          match part.splitOn "=" with
-          | [key, value] => if key == name then some value else none
-          | [key] => if key == name then some "" else none
-          | key :: rest =>
-              if key == name then some (String.intercalate "=" rest) else none
-          | [] => none
+  | .raw _ =>
+      (Http.Query.encodedPairs url.query).findSome? fun pair =>
+        if pair.1 == name then some pair.2 else none
 
 /-- Whether the URL renders to an origin-form request target `Http.Wire` will accept: one
 starting with `/`, with no literal `#`, and made only of characters in `0x21` through `0x7E`.
 Percent-encoded data such as `%23` is ordinary ASCII and stays accepted. -/
 private def hasOriginFormTarget (url : Url) : Bool :=
-  let path := if url.path.isEmpty then "/" else url.path
-  let target := path ++ url.query.render
+  let target := Http.Wire.requestTarget url
   target.startsWith "/" &&
     !target.toList.any (fun c => c == '#') &&
     target.toList.all (fun c => decide (0x21 ≤ c.toNat ∧ c.toNat ≤ 0x7E))

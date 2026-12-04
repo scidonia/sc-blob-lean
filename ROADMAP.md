@@ -6,25 +6,32 @@ at the end is the plan of record.
 
 ## Start now
 
-Only one item is a prerequisite: **B0** pins `sc-http-lean` v0.2.0 and re-baselines the spike.
-The open `sc-http-lean` issues do not block the first usable client; each has a local fallback,
-and several are throughput or robustness improvements rather than correctness requirements.
+Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
+current pin is `v0.4.0`. The upstream issues that remain open do not block the first usable
+client; each has a local fallback, and several are throughput or robustness improvements rather
+than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
+are byte-for-byte equivalent; #33 and #34 remain unadopted.
 
 | Upstream issue | Blocks? | Local plan |
 | --- | --- | --- |
 | #33 effect-generic session/pool | No | `Blob.Transport m` plus a driver generic over the caller's effect; adopt the upstream session when its effect fits |
 | #34 pooled streaming response | No | Stream object GET over the one-shot adapter route; use the pool for buffered operations only |
 | #35 early response during a body write | No | Uploads still complete; an early error may waste a body until the adapter observes it |
-| #36 pure UTC date/time formatting | No | B1 adds a small clock-free formatter; replace it with `Http.Time` when #36 lands |
-| #37 public authority/target helpers | No | The signer derives them and a check pins equality with the rendered head; swap to the helper when it lands |
-| #38 all header values and a combine rule | No | Sign the explicit, unique header set the client builds; needed only when user metadata can duplicate a field |
-| #39 encoded pairs from a raw query | No | Operations build `Query.params`; presign output is write-only; adopt for parsed-link signing |
+| #36 pure UTC date/time formatting | No | Landed in `v0.4.0` as `Http.Time`; the B1 local formatter is retired and callers use the shared module directly |
+| #37 public authority/target helpers | No | Landed in `v0.4.0`; the SigV4 signer uses `Http.Wire.requestAuthority` and the Azure client validates with `Http.Wire.requestTarget`; the canonical URI stays the already-encoded path |
+| #38 all header values and a combine rule | No | Landed in `v0.4.0` as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so no production callsite adopts it and that refusal is unchanged |
+| #39 encoded pairs from a raw query | No | Landed in `v0.4.0` as `Http.Query.encodedPairs`; the Azure client reads received-query fields through it while signing still refuses raw query text |
 | #40 buffered response body bound | No | The blob layer caps the bodies it collects; adopt the shared limit when it lands |
 | #14, #15, #29, #30, #31, #32 | No | Completion, an outer deadline, ASCII metadata, and documented limits cover the first client |
 
-The smallest useful client is B0, B1, B2, B3, B4, B5, and B7: object get/put/head/delete, listing,
-presigning, and error mapping on AWS-shaped storage. Multipart (B6), the retry/redirect driver
-(B8), provider descriptors (B9), Azure (B12, B13), and the proofs (B10, B11) follow.
+The smallest useful client is B0, B2, B3, B4, B5, and B7: object get/put/head/delete, listing,
+presigning, and error mapping on AWS-shaped storage. Time formatting comes from the pinned
+upstream `Http.Time`. Multipart (B6), the retry/redirect driver (B8), provider descriptors (B9),
+Azure (B12, B13), and the proofs (B10, B11) follow.
+
+The **B0** and **B1** records in the plan of record are historical: B0 pinned `v0.2.0` at the
+time, and B1's local formatter has since been retired in favour of the pinned upstream
+`Http.Time`.
 
 ## Format codecs
 
@@ -38,7 +45,7 @@ item outcome is amended when the item lands.
 
 ```mermaid
 flowchart LR
-  B0["B0 · pin v0.2.0"] --> B1["B1 · time"]
+  B0["B0 · pin sc-http-lean"] --> B1["B1 · time (upstream Http.Time)"]
   B0 --> B2["B2 · XML + errors"]
   B0 --> B3["B3 · transport + peer"]
   B1 --> B7["B7 · presign"]
@@ -82,7 +89,7 @@ facade. B15 adds new files only and changes no S3 surface.
 | `SigV4` | B0 | `Blob/SigV4.lean` | B4, B5, B6, B7, B10 |
 | `Crypto` | B0 | `Blob/Crypto.lean` | B12 |
 | `HttpTransport` | B0 | `Blob/Transport.lean` | B3, B4, B5, B6, B8, B13, B14 |
-| `Time` | B1 | `Blob/Time.lean` | B7, B12 |
+| `Time` | upstream `sc-http-lean` | `Http.Time` | B7, B12 |
 | `XmlCodec` | B2 | `Blob/Xml.lean` | B5, B6, B13 |
 | `S3Error` | B2 | `Blob/S3/Error.lean` | B4, B5, B6, B8 |
 | `TestPeer` | B3 | `tests/peer/` | B4, B5, B6 |
@@ -150,8 +157,8 @@ item once the core S3 and Azure paths are delivered.
     {
       "id": "Time",
       "name": "UTC date and time formatting",
-      "owner": "B1",
-      "surface": ["Blob/Time.lean"]
+      "owner": "upstream",
+      "surface": ["Http.Time"]
     },
     {
       "id": "XmlCodec",

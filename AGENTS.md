@@ -53,9 +53,9 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.2.0`, whose manifest revision is
-`4dd0a6e1704892fc523855f64c47dae681872a6c` (annotated tag object
-`b8f4693c7166e91d950b8309472c07f67f158575`). A tag or revision change requires re-running the
+The package pins `sc-http-lean` at tag `v0.4.0`, whose manifest revision is
+`2124189bc88689db7ae9b40f71579b0c6db29cd8` (annotated tag object
+`b843d56fc1be36d369307204cf60d8d8726250ee`). A tag or revision change requires re-running the
 build, the check executable, and the axiom probe; a result belongs to the pinned revision it
 observed. The sibling path checkout is no longer used.
 

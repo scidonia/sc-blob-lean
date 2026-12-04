@@ -2,7 +2,6 @@ import Http.Value
 import Blob.Crypto
 import Blob.SigV4
 import Blob.S3
-import Blob.Time
 import Blob.S3.Presign
 
 namespace Blob.Proof.SigV4
@@ -609,15 +608,10 @@ private def presignGetBody (endpoint : Blob.S3.Endpoint) (object : Blob.S3.Objec
     Except Blob.S3.Presign.Error Blob.S3.Presign.PresignedUrl := do
   if expiresSeconds == 0 || expiresSeconds > 604800 then
     throw (.expiryOutOfRange expiresSeconds)
-  let date ←
-    match Blob.Time.dateStamp epochSeconds with
-    | some date => pure date
+  let timestamp ←
+    match Blob.SigV4.Timestamp.ofEpoch? epochSeconds with
+    | some timestamp => pure timestamp
     | none => throw (.timestampOutOfRange epochSeconds)
-  let time ←
-    match Blob.Time.timeStamp epochSeconds with
-    | some time => pure time
-    | none => throw (.timestampOutOfRange epochSeconds)
-  let timestamp : Blob.SigV4.Timestamp := { date, time }
   let selected : Array (String × String) := #[]
   let signerCredentials : Blob.SigV4.Credentials :=
     { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := sessionToken }
@@ -646,13 +640,11 @@ private def presignGetBody (endpoint : Blob.S3.Endpoint) (object : Blob.S3.Objec
 
 theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectRef)
     (accessKey secret : String) (sessionToken : Option String)
-    (epochSeconds expiresSeconds : Nat) (date time : String)
-    (hDate : Blob.Time.dateStamp epochSeconds = some date)
-    (hTime : Blob.Time.timeStamp epochSeconds = some time)
+    (epochSeconds expiresSeconds : Nat) (timestamp : Blob.SigV4.Timestamp)
+    (hTimestamp : Blob.SigV4.Timestamp.ofEpoch? epochSeconds = some timestamp)
     (hExpiry : 1 ≤ expiresSeconds ∧ expiresSeconds ≤ 604800) :
     let credentials : Blob.SigV4.Credentials :=
       { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := sessionToken }
-    let timestamp : Blob.SigV4.Timestamp := { date := date, time := time }
     let baseUrl := Blob.S3.objectUrl endpoint object
     let (headersBlock, signedNames) := Blob.SigV4.canonicalHeaders
       #[("host", Blob.SigV4.authority baseUrl)]
@@ -716,8 +708,8 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       let base : Array (String × String) := #[
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
         ("X-Amz-Credential", accessKey ++ "/" ++
-          Blob.SigV4.scope { date := date, time := time } endpoint.region endpoint.service),
-        ("X-Amz-Date", ({ date := date, time := time } : Blob.SigV4.Timestamp).amzDate),
+          Blob.SigV4.scope timestamp endpoint.region endpoint.service),
+        ("X-Amz-Date", (timestamp : Blob.SigV4.Timestamp).amzDate),
         ("X-Amz-Expires", toString expiresSeconds),
         ("X-Amz-SignedHeaders", (Blob.SigV4.canonicalHeaders
           #[("host", Blob.SigV4.authority (Blob.S3.objectUrl endpoint object))]).2)]
@@ -726,7 +718,7 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
           Blob.SigV4.canonicalQuery base ++ "&X-Amz-Signature=" ++
           Blob.SigV4.signature
             { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := none }
-            { date := date, time := time } endpoint.region endpoint.service
+            timestamp endpoint.region endpoint.service
             (Blob.SigV4.canonicalRequest Http.Method.get.toString
               (if (Blob.S3.objectUrl endpoint object).path.isEmpty then "/"
                else (Blob.S3.objectUrl endpoint object).path)
@@ -739,7 +731,7 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       refine ⟨impl, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [hEq]
         unfold presignGetBody
-        rw [hDate, hTime, hguard]
+        rw [hTimestamp, hguard]
         rfl
       · exact hCanon _
       · rfl
@@ -754,8 +746,8 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       let base : Array (String × String) := #[
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
         ("X-Amz-Credential", accessKey ++ "/" ++
-          Blob.SigV4.scope { date := date, time := time } endpoint.region endpoint.service),
-        ("X-Amz-Date", ({ date := date, time := time } : Blob.SigV4.Timestamp).amzDate),
+          Blob.SigV4.scope timestamp endpoint.region endpoint.service),
+        ("X-Amz-Date", (timestamp : Blob.SigV4.Timestamp).amzDate),
         ("X-Amz-Expires", toString expiresSeconds),
         ("X-Amz-SignedHeaders", (Blob.SigV4.canonicalHeaders
           #[("host", Blob.SigV4.authority (Blob.S3.objectUrl endpoint object))]).2)]
@@ -765,7 +757,7 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
           "&X-Amz-Signature=" ++
           Blob.SigV4.signature
             { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := some token }
-            { date := date, time := time } endpoint.region endpoint.service
+            timestamp endpoint.region endpoint.service
             (Blob.SigV4.canonicalRequest Http.Method.get.toString
               (if (Blob.S3.objectUrl endpoint object).path.isEmpty then "/"
                else (Blob.S3.objectUrl endpoint object).path)
@@ -778,7 +770,7 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       refine ⟨impl, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [hEq]
         unfold presignGetBody
-        rw [hDate, hTime, hguard]
+        rw [hTimestamp, hguard]
         rfl
       · exact hCanon _
       · rfl
@@ -790,15 +782,17 @@ theorem presignGet_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
         simp only [String.append_assoc, base]
         rfl
 
--- The B7C1 published GET vector: instant `1369353600` is `20130524T000000Z`, and the one-day
--- lifetime is inside S3's seven-day presign cap, so `presignGet_exact` applies to the published
--- values rather than only to symbolic ones.
+-- The B7C1 published instant `1369353600` is `20130524T000000Z`: the shared formatter returns
+-- that concrete timestamp by `rfl`, and the one-day lifetime is inside S3's seven-day presign cap.
 example :
-    Blob.Time.dateStamp 1369353600 = some "20130524" ∧
-      Blob.Time.timeStamp 1369353600 = some "000000" ∧
+    Blob.SigV4.Timestamp.ofEpoch? 1369353600 =
+        some { date := "20130524", time := "000000" } ∧
       (1 ≤ 86400 ∧ 86400 ≤ 604800) := by
-  exact ⟨rfl, rfl, by decide⟩
+  exact ⟨rfl, by decide⟩
 
+-- The B7C1 published GET vector: instant `1369353600`, the formatter's concrete `20130524`/
+-- `000000` timestamp, and a one-day lifetime inside S3's seven-day presign cap, so
+-- `presignGet_exact` applies to the published values rather than only to symbolic ones.
 example :
     ∃ result : Blob.S3.Presign.PresignedUrl,
       Blob.S3.Presign.presignGet
@@ -812,18 +806,16 @@ example :
       { host := "s3.amazonaws.com", region := "us-east-1", pathStyle := false }
       { bucket := "examplebucket", key := "test.txt" }
       "AKIAIOSFODNN7EXAMPLE" "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-      none 1369353600 86400 "20130524" "000000" (by rfl) (by rfl) (by decide)
+      none 1369353600 86400 { date := "20130524", time := "000000" } (by rfl) (by decide)
   exact ⟨result, hPresign⟩
 
 theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectRef)
     (accessKey secret : String) (sessionToken : Option String)
-    (epochSeconds expiresSeconds : Nat) (date time : String)
-    (hDate : Blob.Time.dateStamp epochSeconds = some date)
-    (hTime : Blob.Time.timeStamp epochSeconds = some time)
+    (epochSeconds expiresSeconds : Nat) (timestamp : Blob.SigV4.Timestamp)
+    (hTimestamp : Blob.SigV4.Timestamp.ofEpoch? epochSeconds = some timestamp)
     (hExpiry : 1 ≤ expiresSeconds ∧ expiresSeconds ≤ 604800) :
     let credentials : Blob.SigV4.Credentials :=
       { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := sessionToken }
-    let timestamp : Blob.SigV4.Timestamp := { date := date, time := time }
     let baseUrl := Blob.S3.objectUrl endpoint object
     let (headersBlock, signedNames) := Blob.SigV4.canonicalHeaders
       #[("host", Blob.SigV4.authority baseUrl)]
@@ -887,8 +879,8 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       let base : Array (String × String) := #[
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
         ("X-Amz-Credential", accessKey ++ "/" ++
-          Blob.SigV4.scope { date := date, time := time } endpoint.region endpoint.service),
-        ("X-Amz-Date", ({ date := date, time := time } : Blob.SigV4.Timestamp).amzDate),
+          Blob.SigV4.scope timestamp endpoint.region endpoint.service),
+        ("X-Amz-Date", (timestamp : Blob.SigV4.Timestamp).amzDate),
         ("X-Amz-Expires", toString expiresSeconds),
         ("X-Amz-SignedHeaders", (Blob.SigV4.canonicalHeaders
           #[("host", Blob.SigV4.authority (Blob.S3.objectUrl endpoint object))]).2)]
@@ -897,7 +889,7 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
           Blob.SigV4.canonicalQuery base ++ "&X-Amz-Signature=" ++
           Blob.SigV4.signature
             { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := none }
-            { date := date, time := time } endpoint.region endpoint.service
+            timestamp endpoint.region endpoint.service
             (Blob.SigV4.canonicalRequest Http.Method.put.toString
               (if (Blob.S3.objectUrl endpoint object).path.isEmpty then "/"
                else (Blob.S3.objectUrl endpoint object).path)
@@ -910,7 +902,7 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       refine ⟨impl, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [hEq]
         unfold presignGetBody
-        rw [hDate, hTime, hguard]
+        rw [hTimestamp, hguard]
         rfl
       · exact hCanon _
       · rfl
@@ -925,8 +917,8 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       let base : Array (String × String) := #[
         ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
         ("X-Amz-Credential", accessKey ++ "/" ++
-          Blob.SigV4.scope { date := date, time := time } endpoint.region endpoint.service),
-        ("X-Amz-Date", ({ date := date, time := time } : Blob.SigV4.Timestamp).amzDate),
+          Blob.SigV4.scope timestamp endpoint.region endpoint.service),
+        ("X-Amz-Date", (timestamp : Blob.SigV4.Timestamp).amzDate),
         ("X-Amz-Expires", toString expiresSeconds),
         ("X-Amz-SignedHeaders", (Blob.SigV4.canonicalHeaders
           #[("host", Blob.SigV4.authority (Blob.S3.objectUrl endpoint object))]).2)]
@@ -936,7 +928,7 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
           "&X-Amz-Signature=" ++
           Blob.SigV4.signature
             { accessKeyId := accessKey, secretAccessKey := secret, sessionToken := some token }
-            { date := date, time := time } endpoint.region endpoint.service
+            timestamp endpoint.region endpoint.service
             (Blob.SigV4.canonicalRequest Http.Method.put.toString
               (if (Blob.S3.objectUrl endpoint object).path.isEmpty then "/"
                else (Blob.S3.objectUrl endpoint object).path)
@@ -949,7 +941,7 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
       refine ⟨impl, ?_, ?_, ?_, ?_, ?_, ?_⟩
       · rw [hEq]
         unfold presignGetBody
-        rw [hDate, hTime, hguard]
+        rw [hTimestamp, hguard]
         rfl
       · exact hCanon _
       · rfl
@@ -961,9 +953,9 @@ theorem presignPut_exact (endpoint : Blob.S3.Endpoint) (object : Blob.S3.ObjectR
         simp only [String.append_assoc, base]
         rfl
 
--- The B7C1 published PUT example: the same object, credential, and one-day lifetime as the GET
--- vector, signed with method `PUT`, so `presignPut_exact` applies to the published values rather
--- than only to symbolic ones.
+-- The B7C1 published PUT example: the same object, credential, concrete timestamp, and one-day
+-- lifetime as the GET vector, signed with method `PUT`, so `presignPut_exact` applies to the
+-- published values rather than only to symbolic ones.
 example :
     ∃ result : Blob.S3.Presign.PresignedUrl,
       Blob.S3.Presign.presignPut
@@ -977,7 +969,7 @@ example :
       { host := "s3.amazonaws.com", region := "us-east-1", pathStyle := false }
       { bucket := "examplebucket", key := "test.txt" }
       "AKIAIOSFODNN7EXAMPLE" "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
-      none 1369353600 86400 "20130524" "000000" (by rfl) (by rfl) (by decide)
+      none 1369353600 86400 { date := "20130524", time := "000000" } (by rfl) (by decide)
   exact ⟨result, hPresign⟩
 
 /-- One header append, transcribed from the private signer step so this file can reason about the

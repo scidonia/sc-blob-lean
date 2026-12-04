@@ -1,7 +1,7 @@
 # blob-transport-std
 
 The `Blob.Transport` instance over `Std.Async`, backed by the pinned `TransportStd` adapter from
-`sc-http-lean` `v0.2.0`.
+`sc-http-lean` `v0.4.0`.
 
 ## Import and API
 

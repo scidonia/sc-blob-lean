@@ -27,7 +27,6 @@ import Blob.S3.Object
 import Blob.S3.List
 import Blob.S3.Presign
 import Blob.S3.Xml
-import Blob.Time
 import Blob.Xml
 import BlobTransportStd
 
@@ -377,9 +376,9 @@ def presignedRequest (stage : String) (method : Http.Method)
 /-- The instant both the server and this client observe, built from the epoch second the caller
 supplies. -/
 def timestampOf (epochSeconds : Nat) : IO Blob.SigV4.Timestamp :=
-  match Blob.Time.dateStamp epochSeconds, Blob.Time.timeStamp epochSeconds with
-  | some date, some time => pure { date, time }
-  | _, _ => abort "clock" "the supplied instant is outside the four-digit-year range"
+  match Blob.SigV4.Timestamp.ofEpoch? epochSeconds with
+  | some timestamp => pure timestamp
+  | none => abort "clock" "the supplied instant is outside the four-digit-year range"
 
 /-- A required, nonempty environment value. The value is never echoed. -/
 def requireEnv (name : String) : IO String := do

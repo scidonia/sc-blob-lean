@@ -19,7 +19,6 @@
 import Http.Value
 import Blob.S3
 import Blob.SigV4
-import Blob.Time
 
 namespace Blob.S3.Presign
 
@@ -125,15 +124,10 @@ private def presignWith (endpoint : S3.Endpoint) (object : S3.ObjectRef)
     Except Error PresignedUrl := do
   if expiresSeconds == 0 || expiresSeconds > 604800 then
     throw (.expiryOutOfRange expiresSeconds)
-  let date ←
-    match Blob.Time.dateStamp epochSeconds with
-    | some date => pure date
+  let timestamp ←
+    match SigV4.Timestamp.ofEpoch? epochSeconds with
+    | some timestamp => pure timestamp
     | none => throw (.timestampOutOfRange epochSeconds)
-  let time ←
-    match Blob.Time.timeStamp epochSeconds with
-    | some time => pure time
-    | none => throw (.timestampOutOfRange epochSeconds)
-  let timestamp : SigV4.Timestamp := { date, time }
   let selected ← selectedHeaders headers
   let signerCredentials := credentials.toSigV4
   let url := S3.objectUrl endpoint object

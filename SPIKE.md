@@ -9,24 +9,32 @@ and Hetzner Object Storage, with client-side formal verification?
 1. **Signing needs no native crypto.** SigV4 (and Azure SharedKey/SAS) is SHA-256,
    HMAC-SHA256, lowercase hex, and base64. A pure Lean implementation reproduces the published
    AWS vectors exactly, including the S3 presigned-URL example. No OpenSSL bridge is needed.
-2. **`sc-http-lean` is the right base.** The package now pins upstream tag `v0.2.0`, resolved
-   to commit `4dd0a6e1704892fc523855f64c47dae681872a6c`. This revision carries streamed request
-   bodies and connection reuse. `Blob.SigV4.signRequest` refuses a source-backed request without
+2. **`sc-http-lean` is the right base.** The package now pins upstream tag `v0.4.0`, resolved
+   to commit `2124189bc88689db7ae9b40f71579b0c6db29cd8`. This revision carries streamed request
+   bodies, connection reuse, and the shared `Http.Time`, authority/target, header-values, and
+   encoded-pair helpers. `Blob.SigV4.signRequest` refuses a source-backed request without
    explicit `payloadHash` or `UNSIGNED-PAYLOAD`, so it cannot sign the empty whole-body field
-   while a `BodySource` supplies bytes. The signer also uses the upstream authority helper so
-   its canonical Host matches the wire renderer.
+   while a `BodySource` supplies bytes. The signer uses `Http.Wire.requestAuthority` so its
+   canonical Host matches the wire renderer.
 
-**Pinned upstream state.** Tag `v0.2.0` is annotated: tag object
-`b8f4693c7166e91d950b8309472c07f67f158575` resolves to commit
-`4dd0a6e1704892fc523855f64c47dae681872a6c`. At pin time, `origin/main` was
+**Pinned upstream state.** Tag `v0.4.0` is annotated: tag object
+`b843d56fc1be36d369307204cf60d8d8726250ee` resolves to commit
+`2124189bc88689db7ae9b40f71579b0c6db29cd8`. The pinned revision provides `Request.bodySource`,
+replayable `BodySource` and `BodyReader`, `Http.Session`, `Http.Session.Pool`,
+`ConnectionMode`, `Http.Time`, `Http.Wire.requestAuthority` and `requestTarget`,
+`Http.Request.headerValues`, and `Http.Query.encodedPairs`. The local `Blob.Time` formatter is
+retired in favour of `Http.Time`. Still open: deterministic socket release on an abandoned
+`TransportStd` exchange (#14), deadline/cancellation during DNS/connect/TLS write (#15), a LeanIn
+exchange-wide absolute deadline (#29), header construction ergonomics (#30), UTF-8 header text
+(#31), and a `TransportStd` connect timeout (#32); the effect-generic session/pool (#33) and
+pooled streaming (#34) remain unadopted.
+
+**Historical baseline.** The earlier pin was tag `v0.2.0`, annotated tag object
+`b8f4693c7166e91d950b8309472c07f67f158575`, resolving to commit
+`4dd0a6e1704892fc523855f64c47dae681872a6c`. At that pin, `origin/main` was
 `7d461ca64a40ece86d71dc7ed99a910d95154385`, two documentation commits past the tag. The
 previous local baseline was `ba60693`; its 26/26 check result is historical and is not evidence
-for the pin. The pinned revision provides `Request.bodySource`, replayable `BodySource` and
-`BodyReader`, `Http.Session`, `Http.Session.Pool`, and `ConnectionMode`. Still open:
-deterministic socket release on an abandoned `TransportStd` exchange (#14),
-deadline/cancellation during DNS/connect/TLS write (#15), a LeanIn exchange-wide absolute
-deadline (#29), header construction ergonomics (#30), UTF-8 header text (#31), and a
-`TransportStd` connect timeout (#32).
+for the current pin.
 
 The spike also found overlap with in-development Scidonia libraries. The HTTP-value and adapter
 duplication is resolved: `scidonia-cloud-lean` now depends on `sc-http-lean` rather than
@@ -97,7 +105,7 @@ permutation of the input parameters, so sorting neither drops nor invents a para
 - **Request bodies stream, upstream.** `Request.bodySource` carries a replayable
   `BodySource`/`BodyReader`; the adapters pull one piece at a time. A declared length becomes
   `Content-Length`, and an absent length is framed with chunked coding. This is the large-upload
-  path; the spike's own builders still use the whole-body form.
+  path, and the object PUT and multipart part-upload builders accept both forms.
 - **A session and a pool exist, upstream.** `Http.Session` applies the retry and redirect
   decisions; `Http.Session.Pool` reuses a connection by origin once the prior response is
   complete. `TransportStd` and `TransportLeanin` expose pooled routes, and
@@ -113,7 +121,7 @@ permutation of the input parameters, so sorting neither drops nor invents a para
 
 | Status | Consequence for `sc-blob` | Action |
 | --- | --- | --- |
-| Delivered upstream: `Request.bodySource` with `BodySource`/`BodyReader` (#18) | The pinned API can carry replayable request bytes, while this spike's `putObject` and `uploadPart` builders remain whole-body only. | Add source-backed builders in later operation work; `signRequest` already refuses a source without explicit `payloadHash` or `UNSIGNED-PAYLOAD`. |
+| Delivered upstream: `Request.bodySource` with `BodySource`/`BodyReader` (#18) | The S3 object PUT (`PutBody.source`) and multipart part upload (`PartBody.source`) accept a replayable source; other S3 operations remain whole-body only. A source is never opened or hashed here, so it is signed as `UNSIGNED-PAYLOAD` and its declared length supplies `Content-Length`. | `signRequest` refuses a source without explicit `payloadHash` or `UNSIGNED-PAYLOAD`, so a source-taking operation must select the policy explicitly. |
 | Delivered upstream: `Http.Session` applies retry and redirect (#11); `Http.Session.Pool` reuses connections (#12); `ConnectionMode.keepAlive` exists | These APIs are present in the pinned dependency; this spike retains the generic `Blob.Transport` seam and does not yet integrate the session or pool. | Use the session/pool for buffered operations when those operation and adapter paths land. |
 | The renderer still refuses a caller-supplied `Transfer-Encoding` | AWS SigV4 streaming (`aws-chunked`) is unavailable; a source without a declared length uses ordinary chunked framing, not signed chunks. | Use a declared length and `UNSIGNED-PAYLOAD` (or a two-pass hash); do not use `aws-chunked`. |
 | XML parsing | S3 listings, multipart completion responses, and errors are XML. | Use pinned `lexpat`; `sc-blob` keeps only the S3 schema mapping and a bounded completion writer. |
@@ -285,17 +293,18 @@ The **HTTP/transport consolidation is delivered**: `scidonia-cloud-lean` depends
 client-to-client edge. Every later fix (streaming request bodies, redirect handling, TLS
 behavior, deadline semantics) has one owner.
 
-Filed upstream, so the client does not carry a private workaround for each:
+Filed upstream, so the client does not carry a private workaround for each; the `v0.4.0` pin now
+supplies #36-#39:
 
 | Issue | Gap |
 | --- | --- |
 | #33 | Effect-generic session/pool driver |
 | #34 | Streamed response over a pooled carrier |
 | #35 | Early final response during a request-body write |
-| #36 | Pure UTC date/time formatting |
-| #37 | Public authority and origin-form target helpers. `Url.authorityHost` is available in the pin, and SigV4 uses it to match the rendered Host; the signer still derives its canonical URI from the already-encoded path. |
-| #38 | All header values and a combine rule |
-| #39 | Encoded pairs from a raw query |
+| #36 | Pure UTC date/time formatting. Landed as `Http.Time`; the local formatter is retired. |
+| #37 | Public authority and origin-form target helpers. Landed; SigV4 signs `Http.Wire.requestAuthority`, the Azure client validates `Http.Wire.requestTarget`, and the canonical URI stays the already-encoded path. |
+| #38 | All header values and a combine rule. Landed as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so it has no callsite. |
+| #39 | Encoded pairs from a raw query. Landed as `Http.Query.encodedPairs`; used for received-query field inspection, while signing still refuses raw query text. |
 | #40 | Buffered response body bound |
 
 Already open and not duplicated: #14 (abandoned `TransportStd` socket), #15 (deadline during
@@ -306,7 +315,7 @@ header text), #32 (`TransportStd` connect timeout).
 
 | Milestone | Outcome | Evidence |
 | --- | --- | --- |
-| **M0 (this spike)** | Crypto, SigV4, S3 request builders, transport shape, design and provider matrix. | 33/33 vector, signing and render checks on pinned `sc-http-lean` revision `4dd0a6e1704892fc523855f64c47dae681872a6c`; one kernel-checked invariant. |
+| **M0 (this spike)** | Crypto, SigV4, S3 request builders, transport shape, design and provider matrix. | Historical: 33/33 vector, signing and render checks on the earlier `v0.2.0` pin, revision `4dd0a6e1704892fc523855f64c47dae681872a6c`; one kernel-checked invariant. |
 | **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, S3 XML decoding over `lexpat`, typed error mapping, `Http.Session`/pool over both adapters, and object-body streaming. | Scripted peer contracts per operation; AWS vectors; buffered operations through the session and object bodies through the streaming route. |
 | **M2** | Multipart: plan, part upload, completion document, ETag chaining, abort, list-parts; S3 region discovery and re-signing above `Http.Session`. | Plan theorems; peer scenarios for each part failure and completion; redirect scenario. |
 | **M3** | Presigning: GET and PUT, expiry bounds, signed headers, exact rendering; a URL-only surface for stat/get/put. | Vector and theorem evidence; round-trip render/parse checks. |
@@ -316,11 +325,15 @@ header text), #32 (`TransportStd` connect timeout).
 
 ## Open decisions
 
-1. **Streaming uploads.** `sc-http-lean` v0.2.0 provides `Request.bodySource`
-   with replayable `BodySource`/`BodyReader`; the package is pinned at
-   `4dd0a6e1704892fc523855f64c47dae681872a6c`. Keep the existing whole-body S3 builders for
-   now and add source-backed builders in later operation work. `signRequest` refuses a
-   source-backed request unless an explicit payload hash or `UNSIGNED-PAYLOAD` is selected.
+1. **Streaming uploads. Resolved for the object PUT and multipart part upload.**
+   `sc-http-lean` v0.4.0 provides `Request.bodySource` with replayable
+   `BodySource`/`BodyReader`; the package is pinned at
+   `2124189bc88689db7ae9b40f71579b0c6db29cd8`. Those two operations accept either a whole
+   `ByteArray` or a source, while other S3 operations remain whole-body only. A source request
+   is signed as `UNSIGNED-PAYLOAD` because the builders never open or hash it, its declared
+   length supplies `Content-Length`, and an undeclared length uses ordinary chunked framing
+   rather than `aws-chunked`. `signRequest` refuses a source-backed request unless an explicit
+   payload hash or `UNSIGNED-PAYLOAD` is selected.
 2. **XML reader and writer. Resolved: use `scidonia/lexpat`.** A hand-written parser was
    rejected; common format parsers are dependencies, not this library's code. `lexpat` is pinned
    at the `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the
@@ -333,11 +346,13 @@ header text), #32 (`TransportStd` connect timeout).
 4. **Credential providers.** Static keys first; then environment/file; then instance roles,
    workload identity, and Entra. Presigned URLs need no credential at use time, which is a good
    first public surface.
-5. **`sc-http-lean` pin.** `lakefile.lean` requires tag `v0.2.0`; the
-   Lake-generated manifest records `inputRev: v0.2.0` and peeled revision
-   `4dd0a6e1704892fc523855f64c47dae681872a6c`. The prior path baseline was `ba60693`.
-   The vectors, request checks, source-refusal guard, authority parity, and axiom audit have
-   now been re-run against the pinned revision.
+5. **`sc-http-lean` pin.** `lakefile.lean` requires tag `v0.4.0`; the annotated tag object is
+   `b843d56fc1be36d369307204cf60d8d8726250ee`, and the Lake-generated manifest records
+   `inputRev: v0.4.0` and peeled revision `2124189bc88689db7ae9b40f71579b0c6db29cd8`. The
+   earlier `v0.2.0` pin (`b8f4693c7166e91d950b8309472c07f67f158575` →
+   `4dd0a6e1704892fc523855f64c47dae681872a6c`) and the prior path baseline `ba60693` are
+   historical. The vectors, request checks, source-refusal guard, authority parity, and axiom
+   audit are run against the revision a result names.
 6. **Checksums.** AWS SDKs increasingly add `x-amz-checksum-*` by default; not every
    S3-compatible provider accepts them. Recommendation: send none unless requested, and add
    CRC32C/SHA-256 as an opt-in capability.

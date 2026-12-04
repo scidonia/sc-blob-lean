@@ -13,7 +13,6 @@
 -/
 import Blob.S3.Presign
 import Blob.SigV4
-import Blob.Time
 
 open Http
 
@@ -48,9 +47,7 @@ private def expiresSeconds : Nat := 86400
 private def selectedRange : String × String := ("Range", "bytes=0-9")
 
 private def timestamp? : Option Blob.SigV4.Timestamp :=
-  match Blob.Time.dateStamp epochSeconds, Blob.Time.timeStamp epochSeconds with
-  | some date, some time => some { date, time }
-  | _, _ => none
+  Blob.SigV4.Timestamp.ofEpoch? epochSeconds
 
 /-- The returned link's query fields as encoded name/value pairs, in link order. -/
 private def queryPairs (url : Url) : Array (String × String) :=

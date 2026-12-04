@@ -13,7 +13,7 @@ uses the published Azurite emulator key `devstoreaccount1` as a local HMAC-SHA25
 the base64 result of `Blob.Crypto` over the same string. That key is test material, never a live
 credential, and is never printed.
 
-The fixed date is epoch second `1435361952`, whose `Blob.Time.rfc1123` spelling is
+The fixed date is epoch second `1435361952`, whose `Http.Time.rfc1123` spelling is
 `Fri, 26 Jun 2015 23:39:12 GMT`.
 
 ## Focused opacity gate

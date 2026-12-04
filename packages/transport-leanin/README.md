@@ -1,7 +1,7 @@
 # blob-transport-leanin
 
 The `Blob.Transport` instance over LeanIn's `Task.EAsync`, backed by the pinned
-`TransportLeanin` adapter from `sc-http-lean` `v0.2.0`.
+`TransportLeanin` adapter from `sc-http-lean` `v0.4.0`.
 
 ## Import and API
 

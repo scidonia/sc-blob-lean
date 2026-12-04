@@ -90,15 +90,15 @@ nix develop path:$PWD -c tests/s3-smoke/run.sh
 
 ## Dependency
 
-The package pins `sc-http-lean` at tag `v0.2.0`:
+The package pins `sc-http-lean` at tag `v0.4.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.2.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0"
 ```
 
 `lake-manifest.json` records the peeled commit
-`4dd0a6e1704892fc523855f64c47dae681872a6c`; the annotated tag object is
-`b8f4693c7166e91d950b8309472c07f67f158575`.
+`2124189bc88689db7ae9b40f71579b0c6db29cd8`; the annotated tag object is
+`b843d56fc1be36d369307204cf60d8d8726250ee`.
 
 XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
 `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is
@@ -117,11 +117,13 @@ range semantics. It also does not depend on `scidonia-cloud-lean`; both clients 
 - Operations produce `Http.Request` values; signing and decoding are pure transformations.
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities, so
   `Std.Async` and LeanIn adapters live outside the core.
-- `sc-http-lean` v0.2.0 carries request bodies either as a whole `ByteArray` or as a replayable
-  `BodySource` with a declared length. The `Blob.S3` request builders still construct whole-body
-  requests; source-backed builders land with the object and multipart work. A source-backed
-  request must not silently sign the empty body: `signRequest` needs an explicit payload hash or
-  `UNSIGNED-PAYLOAD` for that form.
+- `sc-http-lean` v0.4.0 carries request bodies either as a whole `ByteArray` or as a replayable
+  `BodySource` with a declared length. The S3 object PUT (`PutBody`) and multipart part upload
+  (`PartBody`) accept either form; other S3 operations remain whole-body only. A whole body is
+  digested by the signer, while a source is left unopened and unhashed: its declared length
+  supplies `Content-Length` and the request is signed as `UNSIGNED-PAYLOAD`. A source-taking
+  operation must select that policy explicitly, because `signRequest` refuses a source without an
+  explicit payload hash or `UNSIGNED-PAYLOAD` and must not silently sign the empty body.
 - Common-format parsers are dependencies, not in-tree code. XML uses `lexpat`; JSON uses Lean's
   `Json` or a dedicated library. A minimal bounded serializer for one fixed protocol document is
   the only exception when no maintained writer exists.

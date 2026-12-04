@@ -22,7 +22,7 @@
 -/
 import Blob.Azure.Client
 import Blob.Azure.Auth
-import Blob.Time
+import Http.Time
 import BlobTransportStd
 
 namespace BlobAzureContract
@@ -63,10 +63,10 @@ end Reporter
 
 /-! ## Fixed test inputs -/
 
-/-- The signer instant. `Blob.Time.rfc1123` derives the `x-ms-date` the peer must observe. -/
+/-- The signer instant. `Http.Time.rfc1123` derives the `x-ms-date` the peer must observe. -/
 private def fixedEpoch : Nat := 1435361952
 
-private def expectedHttpDate : String := (Blob.Time.rfc1123 fixedEpoch).getD ""
+private def expectedHttpDate : String := (Http.Time.rfc1123 fixedEpoch).getD ""
 
 private def accountName : String := "contractaccount"
 

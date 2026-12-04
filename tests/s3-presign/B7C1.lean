@@ -18,7 +18,6 @@
 -/
 import Blob.S3.Presign
 import Blob.SigV4
-import Blob.Time
 
 open Http
 
@@ -50,12 +49,11 @@ private def signerCredentials : Blob.SigV4.Credentials :=
   { accessKeyId := "AKIAIOSFODNN7EXAMPLE"
     secretAccessKey := "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
 
-/-- The signer's timestamp derived from the one explicit instant this case supplies, so the
-recomputation cannot disagree with the URL's signing date by a retyped value. -/
+/-- The signer's timestamp derived from the one explicit instant this case supplies through the
+shared conversion, so the recomputation cannot disagree with the URL's signing date by a retyped
+value. -/
 private def timestamp? : Option Blob.SigV4.Timestamp :=
-  match Blob.Time.dateStamp epochSeconds, Blob.Time.timeStamp epochSeconds with
-  | some date, some time => some { date, time }
-  | _, _ => none
+  Blob.SigV4.Timestamp.ofEpoch? epochSeconds
 
 /-- The published AWS SigV4 example presigned GET link: virtual-host object URL for the example
 bucket, the example credential, the 20130524 instant, an 86400-second lifetime, and only `host`
