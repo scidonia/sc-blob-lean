@@ -2,7 +2,7 @@ import Lake
 open Lake DSL
 
 /-!
-The B15 downstream package for the Azure client facade.
+The downstream package for the Azure client facade.
 
 `FacadeConformance` imports the public `Blob.Azure.Facade` only and checks at compile time that
 every facade operation is definitionally its landed `Blob.Azure.Client` operation with the same
