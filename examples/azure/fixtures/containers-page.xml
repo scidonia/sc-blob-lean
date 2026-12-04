@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EnumerationResults ServiceEndpoint="https://contractaccount.blob.core.windows.net/">
+  <Prefix>media</Prefix>
+  <MaxResults>1</MaxResults>
+  <Containers>
+    <Container>
+      <Name>media</Name>
+      <Properties>
+        <Last-Modified>2030-01-01T00:00:00Z</Last-Modified>
+        <Etag>"0x8DCONTRACT"</Etag>
+      </Properties>
+    </Container>
+  </Containers>
+  <NextMarker>cursor-A</NextMarker>
+</EnumerationResults>

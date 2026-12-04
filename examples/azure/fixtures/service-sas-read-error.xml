@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Error>
+  <Code>AZF11-provider-marker</Code>
+  <Message>The error body could not be read; this provider detail must not be re-exposed.</Message>
+  <RequestId>contract-body-read</RequestId>
+</Error>

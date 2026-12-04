@@ -19,12 +19,13 @@
   * A `GET` streams. It uses `Blob.Transport.streaming` and hands the caller the live body, so an
     object's bytes are never assembled by this module. A non-success status is the exception:
     the small error document is read from the stream and decoded. A Shared Key failure keeps the
-    decoded document or its parse diagnostic. A service-SAS failure never does: every non-success
-    withholds the provider's Code and Message and returns the status alone, even when an
-    `<Error>` document parses successfully. Scrubbing the document of the signature's wire and
-    percent-encoded spellings, and of any mix of literal octets and `%HH` escapes spelling its
-    decoded value, before decoding, then scrubbing the decoded fields again so a
-    character-reference spelling cannot survive parsing, is defense-in-depth beside that
+    decoded document or its parse diagnostic. A completed service-SAS non-success response
+    withholds the provider's Code and Message and returns status alone after any applicable
+    error-body read succeeds, even if the body parses as an `<Error>` document; an exchange or
+    body-read failure returns the fixed redacted `transport` error. Scrubbing the document
+    of the signature's wire and percent-encoded spellings, and of any mix of literal octets and
+    `%HH` escapes spelling its decoded value, before decoding, then scrubbing decoded fields again
+    so a character-reference spelling cannot survive parsing. This is defense-in-depth beside that
     status-only answer. A signature the URL does not establish (none, empty, or more than one
     `sig`) stays fail-closed, so a failure carries no bearer material.
   * Every body-bearing request carries its exact `Content-Length`, and a block upload stages its
@@ -148,23 +149,24 @@ structure Client (m : Type → Type) where
 /-- Why an Azure operation did not return a result. Each constructor preserves the layer that
 refused; none of them rewrites a failure into a successful value. -/
 inductive Failure where
-  /-- The carrier did not complete the exchange. -/
+  /-- The carrier failed during the exchange or while reading a response body. -/
   | transport (cause : Blob.TransportError)
   /-- The operation produced a request this module refused to build. -/
   | build (detail : String)
   /-- The Shared Key signer refused the request. -/
   | sign (detail : String)
-  /-- A non-success response yielded no provider details. This is the whole answer for every
-  service-SAS failure, even when the body parses as an Azure `<Error>` document, and it is the
-  answer for a Shared Key body that carried no error document, as a `HEAD` answer often does. -/
+  /-- A completed HTTP non-success response with no decoded provider error. For service-SAS this
+  is the whole answer once any applicable response body has been read successfully, even if it
+  parses as an Azure `<Error>`; for Shared Key it covers a response without an error document (as
+  a `HEAD` answer often does). Exchange or body-read failures use `transport`. -/
   | status (status : Http.Status)
-  /-- A Shared Key non-success response carried a decoded Azure `<Error>` document, whose
-  provider Code and Message `response` holds. A service-SAS response never reaches this
-  constructor, because it answers with the status alone. -/
+  /-- A completed Shared Key non-success response whose body decoded as an Azure `<Error>`
+  document; its provider Code and Message are in `response`. A completed service-SAS non-success
+  response uses `status` after applicable body handling. -/
   | service (status : Http.Status) (response : Blob.Azure.Xml.ErrorResponse)
-  /-- A Shared Key non-success response's body did not parse as an Azure `<Error>` document;
-  `error` is the parse diagnostic. A service-SAS response never reaches this constructor,
-  because it answers with the status alone. -/
+  /-- A completed Shared Key non-success response whose body did not parse as an Azure `<Error>`
+  document; `error` is the parse diagnostic. A completed service-SAS non-success response uses
+  `status` after applicable body handling; exchange or body-read failures use `transport`. -/
   | responseDecode (status : Http.Status) (error : Blob.Azure.Xml.Error)
   /-- A successful status's body was not the expected Azure document. -/
   | xml (status : Http.Status) (error : Blob.Azure.Xml.Error)
