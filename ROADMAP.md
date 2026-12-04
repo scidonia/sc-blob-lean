@@ -130,8 +130,10 @@ accessors, so the signer and the head read one definition. The B0–B16 work is 
 - **C1** moves the pin from `v0.4.0` to `v0.5.0`, adapts the Azure SAS reader to
   `Http.Query.encodedPairs`' option values (a bare `sig` carries no value; `sig=` carries an
   explicit empty one) without changing which SAS URLs are accepted, and records the pin in the
-  repository docs. A dependency revision requires the build, the check executable, both axiom
-  audits, and the automatic loopback suites to be re-run. Upstream #14 and #15 remain open,
+  repository docs. The adapter packages, the example packages, and the test packages pin the
+  same revision independently, so C1 updates their Lakefiles and manifests as well; the root
+  build and the gate then resolve one revision. A dependency revision requires the build, the
+  check executable, both axiom audits, and the automatic loopback suites to be re-run. Upstream #14 and #15 remain open,
   need core Lean and `sc-tls` changes, and are not on this path.
 - **C2** surfaces a final response that arrives during an upload before the request body is
   complete, through both runtime adapters (upstream #35), so an error does not wait for the
@@ -146,6 +148,54 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "The adapter, example and test packages pin sc-http-lean independently; the v0.5.0 workspace pin cannot build the gate without updating those manifests, so C1 owns the workspace pin surfaces.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "AGENTS.md",
+            "README.md",
+            "ROADMAP.md",
+            "SPIKE.md",
+            "Blob/Azure/Client.lean"
+          ],
+          "to": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "AGENTS.md",
+            "README.md",
+            "ROADMAP.md",
+            "SPIKE.md",
+            "Blob/Azure/Client.lean",
+            "packages/transport-std/lakefile.lean",
+            "packages/transport-std/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "examples/azure/lake-manifest.json",
+            "examples/s3/lake-manifest.json",
+            "tests/azure-auth/lake-manifest.json",
+            "tests/azure/lake-manifest.json",
+            "tests/driver/lake-manifest.json",
+            "tests/provider/lake-manifest.json",
+            "tests/s3-list/lake-manifest.json",
+            "tests/s3-multipart/lake-manifest.json",
+            "tests/s3-object/lake-manifest.json",
+            "tests/s3-smoke/lake-manifest.json",
+            "tests/transport/lake-manifest.json"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/v05-adoption",
   "base": "origin/main",
   "merge": "merge",
@@ -165,7 +215,22 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
         "README.md",
         "ROADMAP.md",
         "SPIKE.md",
-        "Blob/Azure/Client.lean"
+        "Blob/Azure/Client.lean",
+        "packages/transport-std/lakefile.lean",
+        "packages/transport-std/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "examples/azure/lake-manifest.json",
+        "examples/s3/lake-manifest.json",
+        "tests/azure-auth/lake-manifest.json",
+        "tests/azure/lake-manifest.json",
+        "tests/driver/lake-manifest.json",
+        "tests/provider/lake-manifest.json",
+        "tests/s3-list/lake-manifest.json",
+        "tests/s3-multipart/lake-manifest.json",
+        "tests/s3-object/lake-manifest.json",
+        "tests/s3-smoke/lake-manifest.json",
+        "tests/transport/lake-manifest.json"
       ],
       "profile": "Focused",
       "workflow": "build-first",
@@ -184,7 +249,9 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
       "id": "C2",
       "title": "Surface an early final response during an upload",
       "outcome": "An upload over either runtime adapter stops writing and surfaces a final response that arrives before the request body is complete, instead of writing the remaining body first or reporting a connection failure.",
-      "dependsOn": ["C1"],
+      "dependsOn": [
+        "C1"
+      ],
       "ownedPaths": [
         "packages/transport-std/",
         "packages/transport-leanin/",
@@ -206,7 +273,9 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
       "id": "C3",
       "title": "Bound a buffered response body",
       "outcome": "A buffered response whose body exceeds the configured bound fails with a typed bound error and is not assembled without limit, through both runtime adapters.",
-      "dependsOn": ["C1"],
+      "dependsOn": [
+        "C1"
+      ],
       "ownedPaths": [
         "packages/transport-std/",
         "packages/transport-leanin/",
