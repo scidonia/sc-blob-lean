@@ -132,7 +132,10 @@ accessors, so the signer and the head read one definition. The B0–B16 work is 
   explicit empty one) without changing which SAS URLs are accepted, and records the pin in the
   repository docs. The adapter packages, the example packages, and the test packages pin the
   same revision independently, so C1 updates their Lakefiles and manifests as well; the root
-  build and the gate then resolve one revision. A dependency revision requires the build, the
+  build and the gate then resolve one revision. The focused raw-form regression in
+  `tests/azure/ClientContract.lean` covers a bare `sig`, an explicit `sig=`, and the duplicate
+  first-match admission, so the unchanged-acceptance claim is behaviorally witnessed. A
+  dependency revision requires the build, the
   check executable, both axiom audits, and the automatic loopback suites to be re-run. Upstream #14 and #15 remain open,
   need core Lean and `sc-tls` changes, and are not on this path.
 - **C2** surfaces a final response that arrives during an upload before the request body is
@@ -194,6 +197,91 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "The user authorized the focused raw-form SAS regression to establish the admission-preservation claim; the planner withheld sign-off for that gap.",
+      "changes": [
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "AGENTS.md",
+            "README.md",
+            "ROADMAP.md",
+            "SPIKE.md",
+            "Blob/Azure/Client.lean",
+            "packages/transport-std/lakefile.lean",
+            "packages/transport-std/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "examples/azure/lake-manifest.json",
+            "examples/s3/lake-manifest.json",
+            "tests/azure-auth/lake-manifest.json",
+            "tests/azure/lake-manifest.json",
+            "tests/driver/lake-manifest.json",
+            "tests/provider/lake-manifest.json",
+            "tests/s3-list/lake-manifest.json",
+            "tests/s3-multipart/lake-manifest.json",
+            "tests/s3-object/lake-manifest.json",
+            "tests/s3-smoke/lake-manifest.json",
+            "tests/transport/lake-manifest.json"
+          ],
+          "to": [
+            "lakefile.lean",
+            "lake-manifest.json",
+            "AGENTS.md",
+            "README.md",
+            "ROADMAP.md",
+            "SPIKE.md",
+            "Blob/Azure/Client.lean",
+            "packages/transport-std/lakefile.lean",
+            "packages/transport-std/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "examples/azure/lake-manifest.json",
+            "examples/s3/lake-manifest.json",
+            "tests/azure-auth/lake-manifest.json",
+            "tests/azure/lake-manifest.json",
+            "tests/driver/lake-manifest.json",
+            "tests/provider/lake-manifest.json",
+            "tests/s3-list/lake-manifest.json",
+            "tests/s3-multipart/lake-manifest.json",
+            "tests/s3-object/lake-manifest.json",
+            "tests/s3-smoke/lake-manifest.json",
+            "tests/transport/lake-manifest.json",
+            "tests/azure/ClientContract.lean"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "lake build",
+            "blob-spike-check",
+            "tests/proof-plan/run-axiom-audit.sh",
+            "tests/proof-sigv4/AxiomAudit.lean",
+            "tests/proof-sigv4/IAMVector.lean",
+            "the automatic loopback suites",
+            "lake-manifest.json records inputRev v0.5.0 and revision ef92459"
+          ],
+          "to": [
+            "lake build",
+            "blob-spike-check",
+            "tests/proof-plan/run-axiom-audit.sh",
+            "tests/proof-sigv4/AxiomAudit.lean",
+            "tests/proof-sigv4/IAMVector.lean",
+            "the automatic loopback suites",
+            "lake-manifest.json records inputRev v0.5.0 and revision ef92459",
+            "a planner-approved focused raw-query SAS regression covering a bare sig, sig= and the duplicate first-match admission"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/v05-adoption",
@@ -230,7 +318,8 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
         "tests/s3-multipart/lake-manifest.json",
         "tests/s3-object/lake-manifest.json",
         "tests/s3-smoke/lake-manifest.json",
-        "tests/transport/lake-manifest.json"
+        "tests/transport/lake-manifest.json",
+        "tests/azure/ClientContract.lean"
       ],
       "profile": "Focused",
       "workflow": "build-first",
@@ -241,7 +330,8 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
         "tests/proof-sigv4/AxiomAudit.lean",
         "tests/proof-sigv4/IAMVector.lean",
         "the automatic loopback suites",
-        "lake-manifest.json records inputRev v0.5.0 and revision ef92459"
+        "lake-manifest.json records inputRev v0.5.0 and revision ef92459",
+        "a planner-approved focused raw-query SAS regression covering a bare sig, sig= and the duplicate first-match admission"
       ],
       "commit": "deps: pin sc-http-lean v0.5.0"
     },
