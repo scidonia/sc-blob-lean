@@ -33,8 +33,8 @@ deriving Repr
 /-- A live response body. The head is already available; `next` yields body chunks and the
 trailer section in engine order, then `none` after completion. `close` asks the runtime to
 release the carrier and is idempotent; it is best effort, so a runtime that cannot eagerly close
-a live carrier may leave release to completion or finalization. This is the shape both adapters
-can present: `TransportStd.Exchange` and `TransportLeanin.Stream`. -/
+a live carrier may leave release to completion or finalization. Both adapters map their pull handles to this shape:
+`TransportStd.Exchange` for Std and `TransportLeanin.Exchange` for LeanIn. -/
 structure Stream (m : Type → Type) where
   response : Http.StreamResponse
   next : m (Except TransportError (Option Http.StreamPiece))

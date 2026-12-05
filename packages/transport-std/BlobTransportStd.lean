@@ -1,13 +1,23 @@
 /-
   The configured `Blob.Transport` effect over `Std.Async`.
 
-  The adapter is `TransportStd`: it resolves and connects the request's authority, writes the
-  request head and any body source, and delivers response increments through
-  `TransportStd.nextEvent`. This module maps that shape onto the runtime-free `Blob.Transport`
-  capability. An exchange has an exchange-wide deadline, a cancellation handle, read geometry,
-  bounds, and TLS trust, so the effect is `ReaderT TransportStd.Config IO` rather than a bare
-  `IO` instance that would have to drop them. `runStd` supplies the configuration; the class
-  itself is unchanged.
+  The adapter is `TransportStd`: `TransportStd.openExchange` resolves and connects the request's
+  authority and writes the request head before a source-backed body is first pulled, and
+  `TransportStd.nextEventWhileSending` delivers response increments while advancing that
+  source beside the response read. This module maps that shape onto the runtime-free
+  `Blob.Transport` capability. An exchange has an exchange-wide deadline, a cancellation handle,
+  read geometry, bounds, and TLS trust, so the effect is `ReaderT TransportStd.Config IO` rather
+  than a bare `IO` instance that would have to drop them. `runStd` supplies the configuration;
+  the class itself is unchanged.
+
+  For a source-backed upload sent through `buffered`, a final response that arrives before the
+  request body source is exhausted ends the source: no later source pull or transport write starts,
+  though a pull already running may finish with its result discarded. The buffered drain stops at
+  the response terminal event without making the later pull that would report the abandoned
+  source's typed `sendFailed`, so it returns the response. `streaming` exposes the live response
+  body: `response` is the final head, and `next` yields body pieces and trailers in engine order
+  before returning `none` at the terminal event. This describes response-body observation only; it
+  makes no claim about early-response handling of a source-backed upload through `streaming`.
 
   A buffered exchange assembles the body because the caller asked for a whole `Http.Response`, and
   it does so under the configured `limits.maxBodyBytes` bound (1 MiB by default). A piece that
@@ -65,7 +75,7 @@ def errorOf : TransportStd.Error → TransportError
 
 private def startExchange (config : TransportStd.Config) (request : Http.Request) :
     IO (Except TransportError TransportStd.Exchange) := do
-  match ← TransportStd.exchange config request with
+  match ← TransportStd.openExchange config request with
   | .error error => pure (.error (errorOf error))
   | .ok exchange => pure (.ok exchange)
 
@@ -76,16 +86,21 @@ private def streamResponseOf (head : Http.Wire.ResponseHead) : Http.StreamRespon
   { version := head.version, status := head.status, headers := head.headers }
 
 /-- Accumulate a buffered exchange under the configured whole-response body bound. Only this path
-joins body chunks; the streaming path does not call it. A piece that would take the assembled body
-past `limits.maxBodyBytes` is refused with the wire's typed `bodyTooLarge limit` before it is
-retained, so an over-limit exchange returns no partial response. The refusal ends the exchange
-before the carrier's own completion, so that path also closes the live exchange best-effort; a
-close failure is discarded and cannot replace the typed refusal. A second head is an engine
-invariant violation and is reported as a failed exchange rather than dropped. -/
+joins body chunks; the streaming path does not call it. Each pull advances a deferred
+source-backed request body beside the response read, so a final response that arrives mid-upload
+is returned without consuming the rest of the source. The drain ends at that response's terminal
+event and does not issue the later pull that would report the abandoned source's `sendFailed`.
+
+A piece that would take the assembled body past `limits.maxBodyBytes` is refused with the wire's
+typed `bodyTooLarge limit` before it is retained, so an over-limit exchange returns no partial
+response. The refusal ends the exchange before the carrier's own completion, so that path also
+closes the live exchange best-effort; a close failure is discarded and cannot replace the typed
+refusal. A second head is an engine invariant violation and is reported as a failed exchange
+rather than dropped. -/
 private partial def drainBuffered (exchange : TransportStd.Exchange)
     (head? : Option Http.StreamResponse) (accumulator : Http.Wire.BodyAccumulator) :
     IO (Except TransportError Http.Response) := do
-  match ← TransportStd.nextEvent exchange with
+  match ← TransportStd.nextEventWhileSending exchange with
   | .error error => pure (.error (errorOf error))
   | .ok none =>
       match head? with
@@ -115,7 +130,7 @@ private partial def drainBuffered (exchange : TransportStd.Exchange)
 /-- One response increment after the head, translated to the seam's piece type. -/
 private partial def nextPiece (exchange : TransportStd.Exchange) :
     IO (Except TransportError (Option Http.StreamPiece)) := do
-  match ← TransportStd.nextEvent exchange with
+  match ← TransportStd.nextEventWhileSending exchange with
   | .error error => pure (.error (errorOf error))
   | .ok none => pure (.ok none)
   | .ok (some (.head _)) =>
@@ -136,16 +151,20 @@ private def bufferedConfigured (config : TransportStd.Config) (request : Http.Re
         (Http.Wire.BodyAccumulator.bounded config.limits.maxBodyBytes)
 
 /-- A streaming exchange under the configuration supplied by `runStd`. The returned stream's
-`response` is the final head, delivered before any body piece; `next` yields body data and the
-trailer section in engine order, then `none`. `close` is the identity here: draining the stream to
-its terminal event releases the carrier, so `Blob.Stream.close` makes no promise that an abandoned
-streaming exchange's socket or TLS session is released eagerly. -/
+`response` is the response head, delivered before any body piece; `next` yields body pieces and
+the trailer section in engine order and returns `none` at the terminal event. This describes
+response-body observation only; it makes no claim about early-response handling of a source-backed
+upload through `streaming`.
+
+`close` is the identity here: draining the stream to its terminal event releases the carrier, so
+`Blob.Stream.close` makes no promise that an abandoned streaming exchange's socket or TLS session
+is released eagerly. -/
 private def streamingConfigured (config : TransportStd.Config) (request : Http.Request) :
     IO (Except TransportError (Blob.Stream StdM)) := do
   match ← startExchange config request with
   | .error error => pure (.error error)
   | .ok exchange =>
-      match ← TransportStd.nextEvent exchange with
+      match ← TransportStd.nextEventWhileSending exchange with
       | .error error => pure (.error (errorOf error))
       | .ok (some (.head head)) =>
           pure (.ok

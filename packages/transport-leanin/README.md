@@ -27,8 +27,19 @@ and the caller's runtime seams:
 | `errorOf : TransportLeanin.Error → Blob.TransportError` | The adapter-to-seam error classification used at the class boundary. |
 
 The effect's error channel stays the adapter's `EA`. `buffered` and `streaming` catch an expected
-adapter failure and return it as `Except Blob.TransportError`; `Stream.close` keeps the effect
-channel because releasing the carrier is an adapter operation.
+adapter failure and return it as `Except Blob.TransportError`; the stream's `close` keeps the
+effect channel because releasing the carrier is an adapter operation.
+
+A source-backed upload through `buffered` opens the exchange with `TransportLeanin.openExchange`,
+which writes the request head before a source-backed body is first pulled, then advances that
+source beside the response read with `Exchange.nextEventWhileSending`. A final response that
+arrives before the body source is exhausted ends the source: no later pull or transport write
+starts, a step already admitted may finish with its result discarded, and the response is returned
+as it is. The rest of the source is not consumed, and a write already issued to the carrier cannot
+be retracted. The abandoned source is owed one typed `sendFailed` on a pull after the response
+completed; `buffered` stops at the terminal event and never issues that pull, so the valid response
+is not masked. `Blob.Transport.streaming` is the live response-body route, and no early-response
+upload guarantee is stated for it.
 
 ## Configuration, deadline, and cancellation
 
@@ -65,8 +76,13 @@ body and applies no body bound.
   of scope.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
-- `Stream.close` awaits the carrier release and is idempotent. A second close is a no-op; a close
-  failure is raised through the effect's own error channel.
+- `Blob.Stream.close` closes the early exchange handle and awaits the carrier release; it is
+  idempotent. A second close finds the exchange terminal and reports success; a close failure is
+  raised through the effect's own error channel.
+- A final response that wins against an in-flight source step leaves that step running; its
+  result is discarded and never written. An admitted step and a native write already issued
+  cannot be preempted, so a peer may observe at most the octets of a write that was already on
+  its way when the response arrived.
 - One stream has one consumer. Pull pieces sequentially.
 
 ## Build and check
@@ -90,6 +106,7 @@ Run that command from the repository root.
 
 The LeanIn check prints one `PASS` or `FAIL` line per case and exits nonzero on a mismatch. It
 exercises a buffered response, a buffered response over the configured body bound, a chunked
-stream with a trailer, a source-backed `PUT` with a declared length, a per-read deadline, a stop
-on a parked read, idempotent close, and failure-detail handling. The peer binds only `127.0.0.1`;
-no case resolves a name or contacts the public network.
+stream with a trailer, a source-backed `PUT` with a declared length, a final response that
+arrives while a source-backed upload is being written, a per-read deadline, a stop on a parked
+read, idempotent close, and failure-detail handling. The peer binds only `127.0.0.1`; no case
+resolves a name or contacts the public network.
