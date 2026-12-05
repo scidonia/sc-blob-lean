@@ -1,19 +1,29 @@
 /-
   The configured `Blob.Transport` effect over LeanIn's `Task.EAsync`.
 
-  The adapter is `TransportLeanin`: `openStream` resolves and connects the request's authority,
-  writes the request head and any body source, and returns after the final response head;
-  `Stream.read?` delivers body pieces and trailers, and `Stream.close` releases the carrier.
+  The adapter is `TransportLeanin`: `openExchange` resolves and connects the request's authority
+  and writes the request head before a source-backed body is first pulled;
+  `Exchange.nextEventWhileSending` advances that source beside the response read and delivers the
+  final head followed by body pieces and trailers, and `Exchange.close` releases the carrier.
   This module maps that shape onto the runtime-free `Blob.Transport` capability without
   inventing a second HTTP model.
+
+  For a source-backed upload sent through `buffered`, a final response that arrives before the
+  request body source is exhausted ends the source: no later source pull or transport write starts,
+  though a step already admitted may finish with its result discarded. The buffered drain stops at
+  the response terminal event without making the later pull that would report the abandoned
+  source's typed `sendFailed`, so it returns the response. `streaming` exposes the live response
+  body: `response` is the final head, and `next` yields body pieces and trailers in engine order
+  before returning `none` at the terminal event. This describes response-body observation only; it
+  makes no claim about early-response handling of a source-backed upload through `streaming`.
 
   A LeanIn exchange is configured by both its `Config` (bounds, connect timeout, TLS trust and
   ALPN, read geometry) and the caller's `Controls` (hooks, clock, stop token, relative per-read
   bound), so the effect is `ReaderT (Config × Controls) EA`, where `EA` is the adapter's own
   `Task.EAsync Error`. The class does not change: an adapter failure is caught at the class
-  boundary and returned as `Except TransportError` with the seam's error value. `Stream.close`
-  keeps the effect's error channel, because releasing the carrier is an adapter operation rather
-  than a response mapping.
+  boundary and returned as `Except TransportError` with the seam's error value. The stream's
+  `close` keeps the effect's error channel, because releasing the carrier is an adapter operation
+  rather than a response mapping.
 
   The deadline and stop outcomes stay distinct: the adapter's `.protocolFailed .deadlineExpired`
   and `.protocolFailed .cancelled` become `TransportError.protocol` with those same engine
@@ -75,41 +85,73 @@ private def captured {α : Type} (action : EA α) : EA (Except TransportError α
 
 private def openConfigured (config : TransportLeanin.Config)
     (controls : TransportLeanin.Controls) (request : Http.Request) :
-    EA (Except TransportError TransportLeanin.Stream) :=
-  captured (TransportLeanin.openStream config request controls)
+    EA (Except TransportError TransportLeanin.Exchange) :=
+  captured (TransportLeanin.openExchange config request controls)
 
-private def readPiece (stream : TransportLeanin.Stream) :
-    EA (Except TransportError (Option Http.StreamPiece)) :=
-  captured (TransportLeanin.Stream.read? stream)
+/-- One increment of an early exchange, with its deferred request body advanced beside the
+response read. -/
+private def pullEvent (exchange : TransportLeanin.Exchange) :
+    EA (Except TransportError (Option TransportLeanin.ExchangeEvent)) :=
+  captured (TransportLeanin.Exchange.nextEventWhileSending exchange)
 
-private def responseOf (stream : TransportLeanin.Stream) (body : ByteArray) : Http.Response :=
-  { version := stream.response.version
-    status := stream.response.status
-    headers := stream.response.headers
+/-- Release an early exchange's claim on its carrier. Idempotent: a completed or already-closed
+exchange reports success. A release failure stays in the adapter's error channel so a caller
+still sees it. -/
+private def closeExchange (exchange : TransportLeanin.Exchange) : EA Unit := do
+  match ← TransportLeanin.Exchange.close exchange with
+  | .ok () => pure ()
+  | .error (.exchange error) => throw error
+  | .error other => throw (.cleanupFailed (toString other))
+
+private def responseOf (head : Http.StreamResponse) (body : ByteArray) : Http.Response :=
+  { version := head.version
+    status := head.status
+    headers := head.headers
     body }
 
-/-- Accumulate one buffered exchange under the configured whole-response body bound. Only this
-path joins pieces; the streaming path does not. A piece that would take the assembled body past
-`limits.maxBodyBytes` is refused with the wire's typed `bodyTooLarge limit` before it is retained,
-so an over-limit exchange returns no partial response. Reading to the end completes the one-shot
-carrier by itself, so that path issues no extra release. A refusal ends the exchange early, leaving
-the carrier open; it is released best-effort there, and a cleanup failure is discarded so it cannot
-replace the typed over-limit refusal. -/
-private partial def drainBuffered (stream : TransportLeanin.Stream)
-    (accumulator : Http.Wire.BodyAccumulator) :
-    EA (Except TransportError Http.Response) := do
-  match ← readPiece stream with
+/-- One response increment after the head, translated to the seam's piece type. -/
+private def pullPiece (exchange : TransportLeanin.Exchange) :
+    EA (Except TransportError (Option Http.StreamPiece)) := do
+  match ← pullEvent exchange with
   | .error error => pure (.error error)
-  | .ok none => pure (.ok (responseOf stream accumulator.body))
-  | .ok (some (.data bytes)) =>
+  | .ok none => pure (.ok none)
+  | .ok (some (.head _)) =>
+      pure (.error (.failed "the exchange delivered a second response head"))
+  | .ok (some (.piece piece)) => pure (.ok (some piece))
+
+/-- Accumulate one buffered exchange under the configured whole-response body bound. Only this
+path joins pieces; the streaming path does not. Each pull advances a deferred source-backed request
+body beside the response read, so a final response that arrives mid-upload is returned without
+consuming the rest of the source. The drain ends at that response's terminal event and does not
+issue the later pull that would report the abandoned source's `sendFailed`.
+
+A piece that would take the assembled body past `limits.maxBodyBytes` is refused with the wire's
+typed `bodyTooLarge limit` before it is retained, so an over-limit exchange returns no partial
+response. Reading to the end completes the exchange by itself, so that path issues no extra
+release. A refusal ends the exchange early, leaving the carrier open; it is released best-effort
+there, and a cleanup failure is discarded so it cannot replace the typed over-limit refusal. -/
+private partial def drainBuffered (exchange : TransportLeanin.Exchange)
+    (head? : Option Http.StreamResponse) (accumulator : Http.Wire.BodyAccumulator) :
+    EA (Except TransportError Http.Response) := do
+  match ← pullEvent exchange with
+  | .error error => pure (.error error)
+  | .ok none =>
+      match head? with
+      | some head => pure (.ok (responseOf head accumulator.body))
+      | none => pure (.error (.failed "the exchange completed without a response head"))
+  | .ok (some (.head head)) =>
+      match head? with
+      | none => drainBuffered exchange (some head) accumulator
+      | some _ => pure (.error (.failed "the exchange delivered a second response head"))
+  | .ok (some (.piece (.data bytes))) =>
       match accumulator.add bytes with
-      | .ok next => drainBuffered stream next
+      | .ok next => drainBuffered exchange head? next
       | .error error => do
           -- The refusal ends the exchange before the carrier's own completion, so release it
           -- best-effort and keep the typed over-limit refusal even when the release fails.
-          let _ ← captured (TransportLeanin.Stream.close stream)
+          let _ ← captured (closeExchange exchange)
           pure (.error (.protocol (.wire error)))
-  | .ok (some (.trailers _)) => drainBuffered stream accumulator
+  | .ok (some (.piece (.trailers _))) => drainBuffered exchange head? accumulator
 
 /-- A buffered exchange under the configuration supplied by `runLeanin`. Its whole-response body is
 assembled under `config.limits.maxBodyBytes`, so a listing, an error body, and every other buffered
@@ -119,24 +161,32 @@ private def bufferedConfigured (config : TransportLeanin.Config)
     EA (Except TransportError Http.Response) := do
   match ← openConfigured config controls request with
   | .error error => pure (.error error)
-  | .ok stream =>
-      drainBuffered stream
+  | .ok exchange =>
+      drainBuffered exchange none
         (Http.Wire.BodyAccumulator.bounded config.limits.maxBodyBytes)
 
-/-- A streaming exchange under the configuration supplied by `runLeanin`. `response` is the final
-head, delivered before any body piece. `next` returns body data and the trailer section in engine
-order, then `none`; `close` awaits the carrier release in the effect's own error channel and is
+/-- A streaming exchange under the configuration supplied by `runLeanin`. `response` is the
+response head, delivered before any body piece. `next` yields body pieces and the trailer section
+in engine order and returns `none` at the terminal event. This describes response-body observation
+only; it makes no claim about early-response handling of a source-backed upload through
+`streaming`. `close` awaits the carrier release in the effect's own error channel and is
 idempotent. -/
 private def streamingConfigured (config : TransportLeanin.Config)
     (controls : TransportLeanin.Controls) (request : Http.Request) :
     EA (Except TransportError (Blob.Stream LeaninM)) := do
   match ← openConfigured config controls request with
   | .error error => pure (.error error)
-  | .ok stream =>
-      pure (.ok
-        { response := stream.response
-          next := fun _ => readPiece stream
-          close := fun _ => TransportLeanin.Stream.close stream })
+  | .ok exchange =>
+      match ← pullEvent exchange with
+      | .error error => pure (.error error)
+      | .ok (some (.head head)) =>
+          pure (.ok
+            { response := head
+              next := fun _ => pullPiece exchange
+              close := fun _ => closeExchange exchange })
+      | .ok (some (.piece _)) =>
+          pure (.error (.failed "the exchange delivered a body before its response head"))
+      | .ok none => pure (.error (.failed "the exchange ended without a response head"))
 
 /-- The configured capability. The class is unchanged; the reader supplies the adapter
 configuration and the caller's hooks, clock, stop token, and per-read bound. -/

@@ -4,8 +4,9 @@
   Every case goes through the application path: `Blob.Transport.buffered` or
   `Blob.Transport.streaming` in `Blob.Transport.Std.StdM`, run by `runStd` with an explicit
   `TransportStd.Config`. The existing cases use the shared `tests/peer/peer.c`; the bounded
-  buffered-body case uses the package-local `check/bounded-peer.c`. Each peer is started by path,
-  binds only 127.0.0.1, and serves one connection.
+  buffered-body case uses the package-local `check/bounded-peer.c`, and the early-response upload
+  case uses `check/early-response-peer.c`, which takes its commands on standard input. Each peer
+  is started by path, binds only 127.0.0.1, and serves one connection.
 -/
 import Blob.S3
 import BlobTransportStd
@@ -49,9 +50,11 @@ end Reporter
 
 structure Peer where
   port : Nat
-  child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .inherit }
+  child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit }
+  stopped : IO.Ref Bool
 
-private def readLineFrom (handle : IO.FS.Handle) (limit : Nat) : IO String := do
+/-- Read one newline-terminated line from `handle`, capped at `limit` octets. -/
+private def readLine (handle : IO.FS.Handle) (limit : Nat) : IO String := do
   let mut bytes : Array UInt8 := #[]
   let mut go := true
   while go && bytes.size < limit do
@@ -64,27 +67,66 @@ private def readLineFrom (handle : IO.FS.Handle) (limit : Nat) : IO String := do
       bytes := bytes.push (chunk.get! 0)
   pure (String.fromUTF8? (ByteArray.mk bytes) |>.getD "")
 
-private def stopPeer (peer : Peer) : IO Unit := do
-  try peer.child.kill catch _ => pure ()
-  try let _ ← peer.child.wait catch _ => pure ()
+/-- Read one line, giving up after `timeoutMs`. A peer that prints nothing yields `none` instead
+of a read that never returns. -/
+private def readLineFrom (handle : IO.FS.Handle) (limit : Nat) (timeoutMs : Nat := 5000) :
+    IO (Option String) := do
+  let reader ← IO.asTask (readLine handle limit) _root_.Task.Priority.dedicated
+  let mut finished := false
+  let mut waited : Nat := 0
+  while !finished && waited < timeoutMs do
+    finished ← IO.hasFinished reader
+    if !finished then
+      IO.sleep 10
+      waited := waited + 10
+  if finished then do
+    match ← IO.wait reader with
+    | .error _ => pure none
+    | .ok line => pure (some line)
+  else pure none
+
+/-- Wait up to `timeoutMs` for the peer process to exit, reaping it when it has exited. -/
+private def awaitPeerExit (peer : Peer) (timeoutMs : Nat) : IO (Option UInt32) := do
+  let mut status ← (try peer.child.tryWait catch _ => pure none)
+  let mut waited : Nat := 0
+  while status.isNone && waited < timeoutMs do
+    IO.sleep 10
+    waited := waited + 10
+    status ← (try peer.child.tryWait catch _ => pure none)
+  pure status
+
+/-- Terminate and reap the peer within `timeoutMs`, returning whether it exited. Once the child
+has been reaped a later call is a no-op, so a stopped peer is never signalled again. -/
+private def stopPeer (peer : Peer) (timeoutMs : Nat := 5000) : IO Bool := do
+  if ← peer.stopped.get then pure true
+  else do
+    let mut status ← awaitPeerExit peer 0
+    if status.isNone then
+      try peer.child.kill catch _ => pure ()
+      status ← awaitPeerExit peer timeoutMs
+    if status.isSome then peer.stopped.set true
+    pure status.isSome
 
 private def startPeer (executable mode : String) : IO Peer := do
-  let child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .inherit } ←
+  let child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit } ←
     IO.Process.spawn {
       cmd := executable
       args := #[mode]
-      stdin := .null
+      stdin := .piped
       stdout := .piped
       stderr := .inherit }
-  let line ← readLineFrom child.stdout 128
-  let text := line.trimAscii.toString
+  let line ← readLineFrom child.stdout 128 5000
+  let text := (line.getD "").trimAscii.toString
   let port? : Option Nat :=
     if text.startsWith "PORT " then (text.drop 5).toString.toNat? else none
   match port? with
-  | some port => pure { port, child }
+  | some port => do
+      let stopped ← IO.mkRef false
+      pure { port, child, stopped }
   | none => do
       try child.kill catch _ => pure ()
-      throw (IO.userError s!"the peer printed {reprStr text} instead of a port line")
+      throw (IO.userError
+        s!"the peer printed {reprStr text} instead of a port line within 5000 ms")
 
 private def withPeer (reporter : Reporter) (executable mode : String)
     (body : Peer → IO Unit) : IO Unit := do
@@ -95,7 +137,9 @@ private def withPeer (reporter : Reporter) (executable mode : String)
         body peer
         pure none
       catch error => pure (some error)
-    stopPeer peer
+    let stopped ← stopPeer peer
+    if !stopped then
+      reporter.fail s!"peer {mode} stops" "the peer did not exit within 5000 ms of shutdown"
     match outcome with
     | none => pure ()
     | some error => reporter.fail s!"peer {mode}" (toString error)
@@ -114,6 +158,22 @@ private def compileBoundedPeer (sharedPeer : String) : IO String := do
     args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-o", output, "check/bounded-peer.c"] }
   if build.exitCode != 0 then
     throw (IO.userError s!"the bounded peer did not compile: {build.stderr}")
+  pure output
+
+/-- Compile this package's `check/early-response-peer.c` into the artifact directory the runner
+derives from the shared peer path it passes, so the source tree stays untouched. -/
+private def compileEarlyResponsePeer (sharedPeer : String) : IO String := do
+  let artifacts :=
+    match (System.FilePath.mk sharedPeer).parent with
+    | some directory => directory.toString
+    | none => "."
+  let output := s!"{artifacts}/blob-transport-std-early-response-peer"
+  let build ← IO.Process.output {
+    cmd := "cc"
+    args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-o", output,
+      "check/early-response-peer.c"] }
+  if build.exitCode != 0 then
+    throw (IO.userError s!"the early-response peer did not compile: {build.stderr}")
   pure output
 
 /-! ## Requests and values -/
@@ -147,6 +207,92 @@ private def putSourceRequest (port : Nat) : Http.Request :=
   { method := .put
     url := S3.objectUrl (endpoint port) objectRef
     bodySource := some (bytesSource #[ "hello".toUTF8 ]) }
+
+/-- Three four-octet-thousand pieces: the first is written before the peer answers, the second
+announces itself and then waits for `release`, and the third follows it. The declared length is
+the exact sum of the pieces, as a known-length upload requires. -/
+private def earlyResponsePieces : Array ByteArray :=
+  #[ ByteArray.mk (Array.replicate 4096 (97 : UInt8)),
+     ByteArray.mk (Array.replicate 4096 (98 : UInt8)),
+     ByteArray.mk (Array.replicate 4096 (99 : UInt8)) ]
+
+/-- The upload's body source together with the observations the case needs. Its second `next`
+resolves `secondEntered` and blocks on `release`; `secondFinished` resolves once that pull has
+returned its piece. `pulls` counts every `next` invocation and `supplied` counts the pieces handed
+back, so a route that reads the source to its end is distinguishable from one that abandons it at
+the second pull. -/
+private structure GatedSource where
+  source : Http.BodySource
+  pulls : IO.Ref Nat
+  supplied : IO.Ref Nat
+  secondEntered : IO.Promise Unit
+  secondFinished : IO.Promise Unit
+  release : IO.Promise Unit
+
+private def gatedSource (pieces : Array ByteArray) : IO GatedSource := do
+  let pulls ← IO.mkRef (0 : Nat)
+  let supplied ← IO.mkRef (0 : Nat)
+  let secondEntered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let secondFinished ← (IO.Promise.new : IO (IO.Promise Unit))
+  let release ← (IO.Promise.new : IO (IO.Promise Unit))
+  let source : Http.BodySource :=
+    { length := some (pieces.foldl (fun total piece => total + piece.size) 0)
+      openReader := do
+        let cursor ← IO.mkRef (0 : Nat)
+        pure { next := do
+          let index ← cursor.get
+          cursor.set (index + 1)
+          pulls.modify (· + 1)
+          if index == 1 then
+            secondEntered.resolve ()
+            let _ ← IO.wait release.result?
+          let read : Http.BodyRead ←
+            match pieces[index]? with
+            | some piece => do
+                supplied.modify (· + 1)
+                pure (.piece piece)
+            | none => pure .end
+          if index == 1 then
+            secondFinished.resolve ()
+          pure read } }
+  pure { source, pulls, supplied, secondEntered, secondFinished, release }
+
+/-- Write one control command to the peer's standard input and flush it. -/
+private def writeControlLine (peer : Peer) (line : String) : IO Unit := do
+  peer.child.stdin.putStr (line ++ "\n")
+  peer.child.stdin.flush
+
+/-- Wait up to `timeoutMs` for a promise to resolve. -/
+private def awaitResolved (promise : IO.Promise Unit) (timeoutMs : Nat) : IO Bool := do
+  let mut resolved := false
+  let mut waited : Nat := 0
+  while !resolved && waited < timeoutMs do
+    resolved ← promise.isResolved
+    if !resolved then
+      IO.sleep 10
+      waited := waited + 10
+  pure resolved
+
+/-- Wait up to `timeoutMs` for a task to finish. -/
+private def awaitTask {α : Type} (task : Task α) (timeoutMs : Nat) : IO Bool := do
+  let mut done := false
+  let mut waited : Nat := 0
+  while !done && waited < timeoutMs do
+    done ← IO.hasFinished task
+    if !done then
+      IO.sleep 10
+      waited := waited + 10
+  pure done
+
+/-- Join a buffered call task, recording a task-level failure as one of the case's failures. -/
+private def joinBuffered (reporter : Reporter) (label : String)
+    (task : Task (Except IO.Error (Except TransportError Http.Response))) :
+    IO (Option (Except TransportError Http.Response)) := do
+  match ← IO.wait task with
+  | .error ioError => do
+      reporter.fail label (toString ioError)
+      pure none
+  | .ok outcome => pure (some outcome)
 
 private def textOf (bytes : ByteArray) : String :=
   String.fromUTF8? bytes |>.getD s!"<{bytes.size} octets>"
@@ -241,6 +387,119 @@ private def checkPut (reporter : Reporter) (executable : String) : IO Unit :=
         reporter.checkEq "std source PUT: peer-observed declared length and body"
           "CL=5 BODY=68656c6c6f" (textOf response.body)
 
+/-- An application caller of `Blob.Transport.buffered` in `Blob.Transport.Std.StdM`: a
+source-backed upload whose peer consumes the first piece. The source's second pull is admitted
+and entered, so the deferred source callback is in flight, and the peer answers only while that
+callback is active and before it returns or the source is exhausted. That is the active v0.6.0
+source-pump phase; it is not a claim that a native socket write is blocked. The buffered call must
+return the peer's final `403` before that callback returns, while its gate is still held. An
+admitted callback may finish with its result discarded, so once the pull is released the call must
+complete without a third pull or a later request write, and after the final response is observed
+there must be no later source pull or write. The peer must have no unread request bytes. -/
+private def checkEarlyResponse (reporter : Reporter) (executable : String) : IO Unit :=
+  withPeer reporter executable
+      s!"early-response:{earlyResponsePieces[0]!.size}" fun peer => do
+    let source ← gatedSource earlyResponsePieces
+    let request : Http.Request :=
+      { method := .put
+        url := S3.objectUrl (endpoint peer.port) objectRef
+        bodySource := some source.source }
+    let callTask ← IO.asTask (Blob.Transport.Std.runStd (stdConfig)
+        (Blob.Transport.buffered request)) _root_.Task.Priority.dedicated
+    let settled ← IO.mkRef
+      (none : Option (Option (Except TransportError Http.Response)))
+    try
+      if !(← awaitResolved source.secondEntered 5000) then
+        reporter.fail "std buffered early response: the second source pull is in flight"
+          "the transport did not request the source's second piece within 5000 ms"
+        let _ ← stopPeer peer
+      else do
+        -- The peer answers only now: the deferred source callback is admitted and entered (the
+        -- active v0.6.0 source-pump phase) but has not returned and the source is not exhausted.
+        -- This is not a claim that a native socket write is blocked.
+        writeControlLine peer "RESPOND"
+        let returned ← awaitTask callTask 5000
+        reporter.check "std buffered early response: response returned before source release"
+          returned
+        -- Read the outcome before releasing the pull when the call has already returned.
+        let earlyOutcome ←
+          if returned then
+            let outcome ← joinBuffered reporter
+              "std buffered early response: response returned" callTask
+            settled.set (some outcome)
+            pure outcome
+          else pure none
+        source.release.resolve ()
+        reporter.check "std buffered early response: the released second pull completes"
+          (← awaitResolved source.secondFinished 5000)
+        let outcome ←
+          match earlyOutcome with
+          | some result => pure (some result)
+          | none => do
+              if ← awaitTask callTask 5000 then
+                let outcome ← joinBuffered reporter
+                  "std buffered early response: response returned after source release" callTask
+                settled.set (some outcome)
+                pure outcome
+              else do
+                reporter.fail "std buffered early response: response returned after source release"
+                  "the call was still running 5000 ms after the second pull was released"
+                pure none
+        match outcome with
+        | none => pure ()
+        | some (.error error) =>
+            reporter.fail "std buffered early response: status" (reprStr error)
+        | some (.ok response) => do
+            reporter.checkEq "std buffered early response: status" 403 response.status.code
+            reporter.checkEq "std buffered early response: body" "denied" (textOf response.body)
+        let pulls ← source.pulls.get
+        reporter.checkEq "std buffered early response: exactly two source pulls" 2 pulls
+        let supplied ← source.supplied.get
+        reporter.checkEq "std buffered early response: no source end is adopted" 2 supplied
+        writeControlLine peer "SNAPSHOT"
+        match ← readLineFrom peer.child.stdout 128 5000 with
+        | none =>
+            reporter.fail "std buffered early response: the peer received exactly the first piece"
+              "the peer reported no consumed prefix within 5000 ms"
+        | some prefixLine => do
+            reporter.checkEq
+              "std buffered early response: the peer received exactly the first piece"
+              s!"early-response prefix={earlyResponsePieces[0]!.size}"
+              (prefixLine.trimAscii.toString)
+            match ← readLineFrom peer.child.stdout 128 5000 with
+            | none =>
+                reporter.fail "std buffered early response: zero unread request bytes"
+                  "the peer reported no queued snapshot within 5000 ms"
+            | some queuedLine => do
+                let queuedText := queuedLine.trimAscii.toString
+                let queuedLabel := "early-response queued="
+                let queued : Option Nat :=
+                  if queuedText.startsWith queuedLabel then
+                    (queuedText.drop queuedLabel.length).toString.toNat?
+                  else none
+                reporter.checkEq "std buffered early response: zero unread request bytes"
+                  (some 0) queued
+    finally
+      -- The gate is released and the peer stopped under a bound on every path; the call's
+      -- completion is then checked only under a bound, so a call that outlives the cleanup is
+      -- reported instead of awaited forever.
+      source.release.resolve ()
+      let stopped ← stopPeer peer 5000
+      if !stopped then
+        reporter.fail "std buffered early response: the peer shuts down"
+          "the peer did not exit within 5000 ms of the cleanup"
+      match ← settled.get with
+      | some _ => pure ()
+      | none => do
+          if ← awaitTask callTask 5000 then
+            let _ ← joinBuffered reporter
+              "std buffered early response: the call terminates during cleanup" callTask
+            pure ()
+          else
+            reporter.fail
+              "std buffered early response: the call terminates during cleanup"
+              "the call was still running 5000 ms after the source gate was released and the peer was stopped"
+
 private def checkDeadline (reporter : Reporter) (executable : String) : IO Unit :=
   withPeer reporter executable "hold" fun peer => do
     let request ← getRequest peer.port
@@ -321,10 +580,12 @@ def run (args : List String) : IO UInt32 := do
     | none => throw (IO.userError "usage: blob-transport-std-check <path to tests/peer peer>")
   let reporter ← Reporter.new
   let boundedPeer ← compileBoundedPeer executable
+  let earlyResponsePeer ← compileEarlyResponsePeer executable
   checkBuffered reporter executable
   checkBounded reporter boundedPeer
   checkChunked reporter executable
   checkPut reporter executable
+  checkEarlyResponse reporter earlyResponsePeer
   checkDeadline reporter executable
   checkCancellation reporter executable
   checkCloseLive reporter executable
