@@ -18,10 +18,14 @@
   The deadline and stop outcomes stay distinct: the adapter's `.protocolFailed .deadlineExpired`
   and `.protocolFailed .cancelled` become `TransportError.protocol` with those same engine
   failures. The read bound is relative to one carrier read, not an exchange-wide budget; the
-  module does not claim otherwise. A buffered exchange assembles the body; a streaming exchange
-  passes each `StreamPiece` through unchanged.
+  module does not claim otherwise. A buffered exchange assembles the body under the configured
+  `limits.maxBodyBytes` bound (1 MiB by default) and refuses a piece that would exceed it with the
+  wire's typed `WireError.bodyTooLarge limit` before it is retained, so an over-limit exchange
+  returns no partial response. A streaming exchange passes each `StreamPiece` through unchanged and
+  applies no assembled-body bound.
 -/
 import Blob.Transport
+import Http.Wire.BodyAccumulator
 import TransportLeanin
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Leaf
@@ -84,23 +88,40 @@ private def responseOf (stream : TransportLeanin.Stream) (body : ByteArray) : Ht
     headers := stream.response.headers
     body }
 
-/-- Accumulate one buffered exchange. Only this path joins pieces; the streaming path does not.
-Completion has already closed the carrier of a one-shot `openStream` exchange, so no second
-release is issued here. -/
-private partial def drainBuffered (stream : TransportLeanin.Stream) (body : ByteArray) :
+/-- Accumulate one buffered exchange under the configured whole-response body bound. Only this
+path joins pieces; the streaming path does not. A piece that would take the assembled body past
+`limits.maxBodyBytes` is refused with the wire's typed `bodyTooLarge limit` before it is retained,
+so an over-limit exchange returns no partial response. Reading to the end completes the one-shot
+carrier by itself, so that path issues no extra release. A refusal ends the exchange early, leaving
+the carrier open; it is released best-effort there, and a cleanup failure is discarded so it cannot
+replace the typed over-limit refusal. -/
+private partial def drainBuffered (stream : TransportLeanin.Stream)
+    (accumulator : Http.Wire.BodyAccumulator) :
     EA (Except TransportError Http.Response) := do
   match ← readPiece stream with
   | .error error => pure (.error error)
-  | .ok none => pure (.ok (responseOf stream body))
-  | .ok (some (.data bytes)) => drainBuffered stream (body ++ bytes)
-  | .ok (some (.trailers _)) => drainBuffered stream body
+  | .ok none => pure (.ok (responseOf stream accumulator.body))
+  | .ok (some (.data bytes)) =>
+      match accumulator.add bytes with
+      | .ok next => drainBuffered stream next
+      | .error error => do
+          -- The refusal ends the exchange before the carrier's own completion, so release it
+          -- best-effort and keep the typed over-limit refusal even when the release fails.
+          let _ ← captured (TransportLeanin.Stream.close stream)
+          pure (.error (.protocol (.wire error)))
+  | .ok (some (.trailers _)) => drainBuffered stream accumulator
 
+/-- A buffered exchange under the configuration supplied by `runLeanin`. Its whole-response body is
+assembled under `config.limits.maxBodyBytes`, so a listing, an error body, and every other buffered
+response share the same configured bound. -/
 private def bufferedConfigured (config : TransportLeanin.Config)
     (controls : TransportLeanin.Controls) (request : Http.Request) :
     EA (Except TransportError Http.Response) := do
   match ← openConfigured config controls request with
   | .error error => pure (.error error)
-  | .ok stream => drainBuffered stream .empty
+  | .ok stream =>
+      drainBuffered stream
+        (Http.Wire.BodyAccumulator.bounded config.limits.maxBodyBytes)
 
 /-- A streaming exchange under the configuration supplied by `runLeanin`. `response` is the final
 head, delivered before any body piece. `next` returns body data and the trailer section in engine

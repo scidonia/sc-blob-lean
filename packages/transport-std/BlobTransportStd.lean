@@ -9,20 +9,27 @@
   `IO` instance that would have to drop them. `runStd` supplies the configuration; the class
   itself is unchanged.
 
-  A buffered exchange assembles the body because the caller asked for a whole `Http.Response`; a
-  streaming exchange hands every `Event.body` through as one `Http.StreamPiece.data` and never
-  joins pieces. Failure classes are preserved: an adapter protocol failure, a deadline, and a
-  cancellation all arrive as `TransportError.protocol` with the distinct engine failure value,
-  while resolution, connection, write, read, TLS, URL and scheme refusals are `failed` or
-  `unsupported`.
+  A buffered exchange assembles the body because the caller asked for a whole `Http.Response`, and
+  it does so under the configured `limits.maxBodyBytes` bound (1 MiB by default). A piece that
+  would take the assembled body past that bound is refused with the wire's typed
+  `WireError.bodyTooLarge limit` before it is retained, so an over-limit exchange returns no
+  partial response. A streaming exchange hands every `Event.body` through as one
+  `Http.StreamPiece.data` and never joins pieces, so it applies no assembled-body bound. Failure
+  classes are preserved: an adapter protocol failure, a deadline, and a cancellation all arrive as
+  `TransportError.protocol` with the distinct engine failure value, while resolution, connection,
+  write, read, TLS, URL and scheme refusals are `failed` or `unsupported`.
 
-  Release is best effort. `Std.Async` exposes no close for a client socket and no abort for a
-  live `TransportStd.Exchange`, so `Stream.close` is the identity: it is idempotent and it makes
-  no promise that an abandoned exchange's socket or TLS session is released. Pulling a stream or
-  a buffered exchange to completion is what releases the carrier; a TLS session is released at a
-  terminal event and a plain socket is finalized rather than eagerly closed.
+  Release is best effort. A buffered exchange that is refused for crossing its body bound ends
+  before the carrier's own completion, so `drainBuffered` closes that live exchange with
+  `TransportStd.Exchange.close`, which releases the exchange claim and closes the carrier through
+  `Connection.close`; a close failure is discarded so it cannot replace the typed `WireError`
+  refusal. Pulling a stream or a buffered exchange to completion still releases the carrier: a
+  TLS session is released at a terminal event and a plain socket is finalized rather than eagerly
+  closed. `Blob.Stream.close` is the identity for this adapter: it is idempotent, and it makes no
+  promise that an abandoned streaming exchange's socket or TLS session is released eagerly.
 -/
 import Blob.Transport
+import Http.Wire.BodyAccumulator
 import TransportStd
 
 namespace Blob.Transport.Std
@@ -68,27 +75,41 @@ private def responseOf (head : Http.StreamResponse) (body : ByteArray) : Http.Re
 private def streamResponseOf (head : Http.Wire.ResponseHead) : Http.StreamResponse :=
   { version := head.version, status := head.status, headers := head.headers }
 
-/-- Accumulate a buffered exchange. Only this path joins body chunks; the streaming path does not
-call it. A second head is an engine invariant violation and is reported as a failed exchange
-rather than dropped. -/
+/-- Accumulate a buffered exchange under the configured whole-response body bound. Only this path
+joins body chunks; the streaming path does not call it. A piece that would take the assembled body
+past `limits.maxBodyBytes` is refused with the wire's typed `bodyTooLarge limit` before it is
+retained, so an over-limit exchange returns no partial response. The refusal ends the exchange
+before the carrier's own completion, so that path also closes the live exchange best-effort; a
+close failure is discarded and cannot replace the typed refusal. A second head is an engine
+invariant violation and is reported as a failed exchange rather than dropped. -/
 private partial def drainBuffered (exchange : TransportStd.Exchange)
-    (head? : Option Http.StreamResponse) (body : ByteArray) :
+    (head? : Option Http.StreamResponse) (accumulator : Http.Wire.BodyAccumulator) :
     IO (Except TransportError Http.Response) := do
   match ← TransportStd.nextEvent exchange with
   | .error error => pure (.error (errorOf error))
   | .ok none =>
       match head? with
-      | some head => pure (.ok (responseOf head body))
+      | some head => pure (.ok (responseOf head accumulator.body))
       | none => pure (.error (.failed "the exchange completed without a response head"))
   | .ok (some (.head head)) =>
       match head? with
-      | none => drainBuffered exchange (some (streamResponseOf head)) body
+      | none => drainBuffered exchange (some (streamResponseOf head)) accumulator
       | some _ => pure (.error (.failed "the exchange delivered a second response head"))
-  | .ok (some (.body bytes)) => drainBuffered exchange head? (body ++ bytes)
-  | .ok (some (.trailers _)) => drainBuffered exchange head? body
+  | .ok (some (.body bytes)) =>
+      match accumulator.add bytes with
+      | .ok next => drainBuffered exchange head? next
+      | .error error => do
+          -- The refusal ends the exchange before the carrier's own completion, so release it
+          -- best-effort and keep the typed over-limit refusal even when the release fails.
+          let _ ←
+            try
+              TransportStd.Exchange.close exchange
+            catch _ => pure (.ok none)
+          pure (.error (.protocol (.wire error)))
+  | .ok (some (.trailers _)) => drainBuffered exchange head? accumulator
   | .ok (some .complete) =>
       match head? with
-      | some head => pure (.ok (responseOf head body))
+      | some head => pure (.ok (responseOf head accumulator.body))
       | none => pure (.error (.failed "the exchange completed without a response head"))
 
 /-- One response increment after the head, translated to the seam's piece type. -/
@@ -103,17 +124,22 @@ private partial def nextPiece (exchange : TransportStd.Exchange) :
   | .ok (some (.trailers fields)) => pure (.ok (some (.trailers fields)))
   | .ok (some .complete) => pure (.ok none)
 
-/-- A buffered exchange under the configuration supplied by `runStd`. -/
+/-- A buffered exchange under the configuration supplied by `runStd`. Its whole-response body is
+assembled under `config.limits.maxBodyBytes`, so a listing, an error body, and every other buffered
+response share the same configured bound. -/
 private def bufferedConfigured (config : TransportStd.Config) (request : Http.Request) :
     IO (Except TransportError Http.Response) := do
   match ← startExchange config request with
   | .error error => pure (.error error)
-  | .ok exchange => drainBuffered exchange none .empty
+  | .ok exchange =>
+      drainBuffered exchange none
+        (Http.Wire.BodyAccumulator.bounded config.limits.maxBodyBytes)
 
 /-- A streaming exchange under the configuration supplied by `runStd`. The returned stream's
 `response` is the final head, delivered before any body piece; `next` yields body data and the
-trailer section in engine order, then `none`. `close` is the identity here, because the adapter
-offers no close or abort for a live exchange. -/
+trailer section in engine order, then `none`. `close` is the identity here: draining the stream to
+its terminal event releases the carrier, so `Blob.Stream.close` makes no promise that an abandoned
+streaming exchange's socket or TLS session is released eagerly. -/
 private def streamingConfigured (config : TransportStd.Config) (request : Http.Request) :
     IO (Except TransportError (Blob.Stream StdM)) := do
   match ← startExchange config request with

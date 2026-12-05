@@ -3,8 +3,9 @@
 
   Every case goes through the application path: `Blob.Transport.buffered` or
   `Blob.Transport.streaming` in `Blob.Transport.Leanin.LeaninM`, run by `runLeanin` on the
-  caller's executor. The peer is the shared `tests/peer/peer.c`, started by path; it binds only
-  127.0.0.1 and serves one connection.
+  caller's executor. The existing cases use the shared `tests/peer/peer.c`; the bounded
+  buffered-body case uses the package-local `check/bounded-peer.c`. Each peer is started by path,
+  binds only 127.0.0.1, and serves one connection.
 -/
 import Blob.S3
 import BlobTransportLeanin
@@ -103,6 +104,21 @@ private def withPeer (reporter : Reporter) (executable mode : String)
     | none => pure ()
     | some error => reporter.fail s!"peer {mode}" (toString error)
   catch error => reporter.fail s!"peer {mode} starts" (toString error)
+
+/-- Compile this package's `check/bounded-peer.c` into the artifact directory the runner derives
+from the shared peer path it passes, so the source tree stays untouched. -/
+private def compileBoundedPeer (sharedPeer : String) : IO String := do
+  let artifacts :=
+    match (System.FilePath.mk sharedPeer).parent with
+    | some directory => directory.toString
+    | none => "."
+  let output := s!"{artifacts}/blob-transport-leanin-bounded-peer"
+  let build ← IO.Process.output {
+    cmd := "cc"
+    args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-o", output, "check/bounded-peer.c"] }
+  if build.exitCode != 0 then
+    throw (IO.userError s!"the bounded peer did not compile: {build.stderr}")
+  pure output
 
 /-! ## Requests and values -/
 
@@ -209,6 +225,74 @@ private def checkBuffered (reporter : Reporter) (executor : CheckExecutor)
         reporter.checkEq "leanin buffered normal: content-type" (some "text/plain")
           (header? response.headers "content-type")
         reporter.checkEq "leanin buffered normal: body" "hello" (textOf response.body)
+
+/-- An application caller of `Blob.Transport.buffered` in `Blob.Transport.Leanin.LeaninM`: under
+a four-octet body bound, a peer that announces and delivers five octets must be refused with the
+typed bound and never assembled into a response. -/
+private def checkBounded (reporter : Reporter) (executor : CheckExecutor)
+    (executable : String) : IO Unit :=
+  withPeer reporter executable "bounded" fun peer => do
+    let request ← getRequest peer.port
+    let controls ← liveControls (← newStop)
+    let bounded : TransportLeanin.Config := { limits := { maxBodyBytes := 4 } }
+    let action : Blob.Transport.Leanin.LeaninM (Except TransportError Http.Response) :=
+      Blob.Transport.buffered request
+    match ← LeanIn.Runtime.run executor
+        (Blob.Transport.Leanin.runLeanin bounded controls action) with
+    | .error error =>
+        reporter.fail "leanin buffered bound: over-limit body is refused"
+          s!"expected .bodyTooLarge 4, got effect failure {reprStr (Blob.Transport.Leanin.errorOf error)}"
+    | .ok (.ok _) =>
+        reporter.fail "leanin buffered bound: over-limit body is refused"
+          "the buffered route returned a response for a 5-octet body under a 4-octet bound"
+    | .ok (.error (.protocol (.wire (.bodyTooLarge limit)))) =>
+        reporter.checkEq "leanin buffered bound: over-limit body is refused" 4 limit
+    | .ok (.error (.protocol (.wire other))) =>
+        reporter.fail "leanin buffered bound: over-limit body is refused"
+          s!"expected .bodyTooLarge 4, got wire {reprStr other}"
+    | .ok (.error error) =>
+        reporter.fail "leanin buffered bound: over-limit body is refused"
+          s!"expected .bodyTooLarge 4, got {reprStr error}"
+
+/-- An application caller of `Blob.Transport.buffered` in `Blob.Transport.Leanin.LeaninM`: under
+a four-octet body bound, a peer announces six octets, delivers the first five `hello`, and holds
+the connection open. The call must return the typed over-limit refusal and nothing else, and the
+peer must observe the caller releasing the carrier before the sixth completion octet arrived: an
+effect failure, a response, any other failure, and a close the peer forced by sending the
+completion octet all fail the case. -/
+private def checkEarlyRelease (reporter : Reporter) (executor : CheckExecutor)
+    (executable : String) : IO Unit :=
+  withPeer reporter executable "early-release" fun peer => do
+    let request ← getRequest peer.port
+    let controls ← liveControls (← newStop)
+    let bounded : TransportLeanin.Config := { limits := { maxBodyBytes := 4 } }
+    let action : Blob.Transport.Leanin.LeaninM (Except TransportError Http.Response) :=
+      Blob.Transport.buffered request
+    let outcome ← LeanIn.Runtime.run executor
+      (Blob.Transport.Leanin.runLeanin bounded controls action)
+    match outcome with
+    | .ok (.error (.protocol (.wire (.bodyTooLarge 4)))) =>
+        reporter.pass "leanin buffered early release: exact typed outcome"
+    | .error error =>
+        reporter.fail "leanin buffered early release: exact typed outcome"
+          s!"expected .ok (.error (.protocol (.wire (.bodyTooLarge 4)))), got effect failure {reprStr (Blob.Transport.Leanin.errorOf error)}"
+    | .ok (.ok response) =>
+        reporter.fail "leanin buffered early release: exact typed outcome"
+          s!"expected .ok (.error (.protocol (.wire (.bodyTooLarge 4)))), got a response with status {response.status.code}"
+    | .ok (.error (.protocol (.wire other))) =>
+        reporter.fail "leanin buffered early release: exact typed outcome"
+          s!"expected .bodyTooLarge 4, got wire {reprStr other}"
+    | .ok (.error error) =>
+        reporter.fail "leanin buffered early release: exact typed outcome"
+          s!"expected .bodyTooLarge 4, got {reprStr error}"
+    let observation ← readLineFrom peer.child.stdout 128
+    let report := observation.trimAscii.toString
+    let expected := "closed-before-completion=true"
+    if report == expected then
+      reporter.pass "leanin buffered early release: peer observes close before completion"
+    else
+      reporter.fail "leanin buffered early release: peer observes close before completion"
+        s!"expected {expected}, got {report}"
 
 private partial def drain (executor : CheckExecutor) (controls : TransportLeanin.Controls)
     (stream : Blob.Stream Blob.Transport.Leanin.LeaninM) (pieces : Array String) :
@@ -339,7 +423,10 @@ def run (args : List String) : IO UInt32 := do
     | none => throw (IO.userError "usage: blob-transport-leanin-check <path to tests/peer peer>")
   let reporter ← Reporter.new
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let boundedPeer ← compileBoundedPeer executable
   checkBuffered reporter executor executable
+  checkBounded reporter executor boundedPeer
+  checkEarlyRelease reporter executor boundedPeer
   checkChunked reporter executor executable
   checkPut reporter executor executable
   checkDeadline reporter executor executable

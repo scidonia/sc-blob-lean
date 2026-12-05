@@ -1,7 +1,7 @@
 # blob-transport-std
 
 The `Blob.Transport` instance over `Std.Async`, backed by the pinned `TransportStd` adapter from
-`sc-http-lean` `v0.4.0`.
+`sc-http-lean`.
 
 ## Import and API
 
@@ -36,6 +36,14 @@ the remaining time, so the deadline is not restarted per read. `TransportStd.Con
 one-shot `Cancel` handle that a caller may signal from another thread or task. Both are passed
 through unchanged.
 
+`TransportStd.Config.limits.maxBodyBytes` bounds the body a `buffered` exchange assembles; its
+default is 1 MiB (1,048,576 octets). A piece that would take the assembled body past that bound is
+refused with the wire's typed `Http.Wire.WireError.bodyTooLarge limit`, surfaced as
+`Blob.TransportError.protocol (.wire (.bodyTooLarge limit))`, before the piece is retained. The
+call returns that failure rather than a partial `Http.Response`, and the bound covers every
+buffered response, including a listing and an error body. The streaming route does not assemble a
+body and applies no body bound.
+
 A deadline and a cancellation remain distinct at the seam: they map to
 `Blob.TransportError.protocol .deadlineExpired` and `.protocol .cancelled`. Protocol failures
 keep the engine's typed value. Resolution, connection, write, read, TLS, URL, and scheme refusals
@@ -48,11 +56,11 @@ credential.
   TCP connect, and socket writes use APIs with no selector for those signals, so an operation
   already in flight can outlast either signal and the signal is observed at the next phase
   boundary.
-- `Std.Async` exposes no close for a client socket and the adapter exposes no abort for a live
-  exchange. `Stream.close` is therefore the identity: it is idempotent and makes no promise that
-  an abandoned exchange's socket or TLS session is released. Pull a buffered exchange or a stream
-  to completion to release the carrier; a TLS session is released at a terminal event and a plain
-  socket is finalized rather than eagerly closed.
+- A buffered body that exceeds `maxBodyBytes` closes the live `TransportStd.Exchange`
+  best-effort before returning the typed `bodyTooLarge` failure; a close failure does not replace
+  that failure. Normal buffered and streaming completion release their carrier at the terminal
+  event. The streaming `Blob.Stream.close` remains best-effort; it does not promise to release an
+  abandoned live exchange.
 - A close failure after a completed buffered response is the upstream exchange's own note
   (`Exchange.closeError?`); this seam returns the completed `Http.Response` and has no field for
   that note.
@@ -81,7 +89,7 @@ nix develop path:$PWD -c tests/transport/run.sh
 Run that command from the repository root.
 
 The check prints one `PASS` or `FAIL` line per case and exits nonzero on a mismatch. It exercises
-a buffered response, a chunked stream with a trailer, a source-backed `PUT` with a declared
-length, a parked-read deadline, a parked-read cancellation, idempotent close, and failure-detail
-handling. The peer binds only `127.0.0.1`; no case resolves a name or contacts the public
-network.
+a buffered response, a buffered response over the configured body bound, a chunked stream with a
+trailer, a source-backed `PUT` with a declared length, a parked-read deadline, a parked-read
+cancellation, idempotent close, and failure-detail handling. The peer binds only `127.0.0.1`; no
+case resolves a name or contacts the public network.

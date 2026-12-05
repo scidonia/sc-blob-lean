@@ -423,12 +423,13 @@ private def rawSignatureSpellings (value : String) : Option (Array ByteArray) :=
     | some decoded =>
         some #[String.toUTF8 (Http.percentEncode value), String.toUTF8 value, decoded]
 
-/-- The spellings a service-SAS signature takes in a request target. Exactly one nonempty `sig`
-field must be present: none, an empty one, or more than one is ambiguous, so its spellings are
-unknown and no set is returned. A decoded pair is scrubbed in its plain form, its wire form, and
-the form in which an echoed URL encodes the wire value again; a raw query is scrubbed in its wire
-form, that form's percent encoding, and the decoded text. The decoded value is appended last, so
-the same array also names the octets whose literal and `%HH` mixes the scrubber matches. -/
+/-- The spellings a service-SAS signature takes in a request target. Exactly one `sig` field
+carrying a value must be present: none, a bare or empty one, or more than one field is ambiguous,
+so its spellings are unknown and no set is returned. A decoded pair is scrubbed in its plain
+form, its wire form, and the form in which an echoed URL encodes the wire value again; a raw
+query is scrubbed in its wire form, that form's percent encoding, and the decoded text. The
+decoded value is appended last, so the same array also names the octets whose literal and `%HH`
+mixes the scrubber matches. -/
 private def serviceSasSignatureSpellings (url : Url) : Option (Array ByteArray) :=
   match url.query with
   | .empty => none
@@ -443,10 +444,8 @@ private def serviceSasSignatureSpellings (url : Url) : Option (Array ByteArray) 
                    String.toUTF8 value]
       | _ => none
   | .raw _ =>
-      let values := (Http.Query.encodedPairs url.query).filterMap fun pair =>
-        if pair.1 == "sig" then some pair.2 else none
-      match values.toList with
-      | [value] => rawSignatureSpellings value
+      match (Http.Query.encodedPairs url.query).filter (fun pair => pair.1 == "sig") |>.toList with
+      | [(_, some value)] => rawSignatureSpellings value
       | _ => none
 
 /-- The decoded signature octets the spellings denote. `serviceSasSignatureSpellings` appends the
@@ -800,16 +799,17 @@ private structure BlobPlan where
 
 /-- The query value of `name`, in either the constructing form's decoded pairs or the received
 form's encoded text. The received form is read through the shared `Http.Query.encodedPairs`,
-which keeps the wire spelling, order, duplicates, and a value's first `=`. The service-SAS fields
-this client inspects (`sv`, `sr`, `sig`) keep their plain spelling through either
-representation. -/
+which keeps the wire spelling, order, duplicates, and a value's first `=`. The first matching
+pair is the one read, so a bare field has no value here even when a later duplicate carries one.
+The service-SAS fields this client inspects (`sv`, `sr`, `sig`) keep their plain spelling through
+either representation. -/
 private def queryField? (url : Url) (name : String) : Option String :=
   match url.query with
   | .empty => none
   | .params pairs => (pairs.find? (fun pair => pair.1 == name)).map (fun pair => pair.2)
   | .raw _ =>
-      (Http.Query.encodedPairs url.query).findSome? fun pair =>
-        if pair.1 == name then some pair.2 else none
+      ((Http.Query.encodedPairs url.query).find? fun pair => pair.1 == name).bind
+        (fun pair => pair.2)
 
 /-- Whether the URL renders to an origin-form request target `Http.Wire` will accept: one
 starting with `/`, with no literal `#`, and made only of characters in `0x21` through `0x7E`.
