@@ -247,6 +247,36 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   | .error other => reporter.fail "azure delete missing" s!"{repr other}"
   | .ok () => reporter.note "azure delete missing 204"
 
+  -- container lifecycle (temporary)
+  let tempContainer := "live-interop-temp"
+  match ← Blob.Azure.Client.createContainer client tempContainer with
+  | .ok () => reporter.pass "azure container create"
+  | .error error => reporter.fail "azure container create" s!"{repr error}"
+  match ← Blob.Azure.Client.deleteContainer client tempContainer with
+  | .ok () => reporter.pass "azure container delete"
+  | .error error => reporter.fail "azure container delete" s!"{repr error}"
+
+  -- list containers prefix
+  match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
+  | .ok page => reporter.check "azure list prefix" (page.containers.any fun c => c.name == "interop")
+  | .error error => reporter.fail "azure list prefix" s!"{repr error}"
+
+  -- service SAS actually honoured (render, parse, GET)
+  let epoch ← wallSeconds
+  let expiry := toString (epoch + 600)
+  match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
+      { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
+  | .error error => reporter.fail "azure sas live sign" s!"{repr error}"
+  | .ok sas =>
+      match Http.Url.parse? (Blob.Azure.Client.SasUrl.render sas) with
+      | none => reporter.fail "azure sas live parse" "unparseable URL"
+      | some parsed =>
+          let request : Http.Request := { method := .get, url := parsed, headers := #[], body := ByteArray.empty }
+          match ← Blob.Transport.buffered request with
+          | .ok response => reporter.check "azure sas live get" (response.status.code == 200)
+          | .error cause => reporter.fail "azure sas live get" s!"{repr cause}"
+
+
 /-- Semantic edges the happy-path matrix does not reach: absent objects, conditionals, range
 reads, metadata, and listing boundaries. -/
 private def s3Edges (reporter : Reporter) (provider host region access secret bucket : String) :
@@ -345,6 +375,67 @@ private def s3Edges (reporter : Reporter) (provider host region access secret bu
       | .ok page => reporter.note s!"{provider} startAfter returns {page.objects.size} object(s)"
       | .error error => reporter.fail s!"{provider} startAfter" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client special
+
+  -- missing bucket: resource-level 404 must stay distinct from object-level
+  let ghost : Blob.S3.ObjectRef := { bucket := "live-interop-missing-bucket", key := "probe" }
+  match ← Blob.S3.Object.getObject client ghost with
+  | .error (.service response) => reporter.check s!"{provider} missing bucket" (response.code == "NoSuchBucket")
+  | .error other => reporter.fail s!"{provider} missing bucket" s!"{repr other}"
+  | .ok _ => reporter.fail s!"{provider} missing bucket" "unexpected success"
+
+  -- delimiter must report a common prefix, not objects
+  match ← Blob.S3.List.listObjectsV2 client bucket
+      { keyPrefix := some "live-interop/", delimiter := some "/" } with
+  | .ok page => reporter.check s!"{provider} delimiter common prefixes" (page.commonPrefixes.size >= 1)
+  | .error error => reporter.fail s!"{provider} delimiter" s!"{repr error}"
+
+  -- the page boundary contract: maxKeys=1 is truncated with a continuation token
+  match ← Blob.S3.List.listObjectsV2 client bucket
+      { keyPrefix := some "live-interop/", maxKeys := some 1 } with
+  | .ok page =>
+      reporter.check s!"{provider} maxKeys truncated flag" page.isTruncated
+      reporter.check s!"{provider} maxKeys continuation token" page.nextContinuationToken.isSome
+  | .error error => reporter.fail s!"{provider} maxKeys boundary" s!"{repr error}"
+
+  -- date conditionals
+  let cond2 : Blob.S3.ObjectRef := { bucket, key := "live-interop/dates.txt" }
+  match ← Blob.S3.Object.putObject client cond2 (.bytes edgeBody) with
+  | .error error => reporter.fail s!"{provider} dates put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.getObject client cond2 { ifModifiedSince := some 0 } with
+      | .ok result =>
+          match ← drain result.stream with
+          | .ok _ => reporter.check s!"{provider} if-modified-since 200" (result.status.code == 200)
+          | .error error => reporter.fail s!"{provider} if-modified read" s!"{repr error}"
+      | .error error => reporter.fail s!"{provider} if-modified-since" s!"{repr error}"
+      match ← Blob.S3.Object.getObject client cond2 { ifUnmodifiedSince := some 0 } with
+      | .error (.service response) => reporter.check s!"{provider} if-unmodified-since 412" (response.code == "PreconditionFailed")
+      | .error other => reporter.fail s!"{provider} if-unmodified-since" s!"{repr other}"
+      | .ok _ => reporter.fail s!"{provider} if-unmodified-since" "unexpected success"
+  let _ ← Blob.S3.Object.deleteObject client cond2
+
+  -- empty object
+  let emptyObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/empty.bin" }
+  match ← Blob.S3.Object.putObject client emptyObj (.bytes ByteArray.empty) with
+  | .error error => reporter.fail s!"{provider} empty put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client emptyObj with
+      | .ok metadata => reporter.check s!"{provider} empty length" (metadata.contentLength == some 0)
+      | .error error => reporter.fail s!"{provider} empty head" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client emptyObj
+
+  -- metadata header case
+  let caseObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/case.txt" }
+  match ← Blob.S3.Object.putObject client caseObj (.bytes edgeBody)
+      { metadata := #[("Probe", "One")] } with
+  | .error error => reporter.fail s!"{provider} metadata case put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client caseObj with
+      | .ok metadata =>
+          reporter.check s!"{provider} metadata case normalized"
+            (metadata.userMetadata.any fun pair => pair.1 == "probe" && pair.2 == "One")
+      | .error error => reporter.fail s!"{provider} metadata case head" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client caseObj
 
 /-! ## Entry -/
 
