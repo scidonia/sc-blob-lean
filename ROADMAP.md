@@ -7,7 +7,7 @@ at the end is the plan of record.
 ## Start now
 
 Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
-current pin is `v0.5.0`. The upstream issues that remain open do not block the first usable
+current pin is `v0.6.0`. The upstream issues that remain open do not block the first usable
 client; each has a local fallback, and several are throughput or robustness improvements rather
 than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
 are byte-for-byte equivalent; #35 and #40 close in `v0.5.0` and are adopted by C2 and C3; #33
@@ -23,7 +23,8 @@ and #34 remain unadopted.
 | #38 all header values and a combine rule | No | Landed in `v0.4.0` as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so no production callsite adopts it and that refusal is unchanged |
 | #39 encoded pairs from a raw query | No | Landed in `v0.4.0` as `Http.Query.encodedPairs`; the Azure client reads received-query fields through it while signing still refuses raw query text |
 | #40 buffered response body bound | No | C3 adopts the upstream bound; until then the blob layer caps the bodies it collects |
-| #50 LeanIn `v0.7.0` migration | No | Pending upstream and postponed there; the pinned `sc-http-lean` `v0.5.0` keeps LeanIn `v0.6.1` |
+| #53 early response during a source-backed body write | No | Closes in `v0.6.0`; C2 resumes the early-response item on this base |
+| #50 LeanIn `v0.7.0` migration | No | Pending upstream and postponed there; the pinned `sc-http-lean` `v0.6.0` keeps LeanIn `v0.6.1` |
 | #14, #15, #29, #30, #31, #32 | No | Completion, an outer deadline, ASCII metadata, and documented limits cover the first client |
 
 The smallest useful client is B0, B2, B3, B4, B5, and B7: object get/put/head/delete, listing,
@@ -155,6 +156,26 @@ and the automatic loopback suites. The RustFS smoke stays a manual exercise.
 Upstream #50, the migration of `sc-http-lean` to LeanIn `v0.7.0`, is pending and the upstream
 project has postponed it. C1 therefore does not move LeanIn: the pinned revision resolves
 LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
+
+## v0.6.0 early response
+
+`sc-http-lean` `v0.6.0` (annotated tag object
+`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, peeled commit
+`d3648cf651880d97af92c22ba94886f9bd43c6f9`) closes #53: the exchange
+observes a final response while a source-backed request body is being written. It includes the
+v0.5.1 `sc_tls` v0.3.0 change, so the TLS-only bump needs no separate step.
+
+- **P1** moves the pin from `v0.5.0` to `v0.6.0` across the workspace and re-runs the build, the
+  check executable, both axiom audits and the automatic loopback suites; existing behavior is
+  preserved.
+- **C2** resumes the parked early-response item on that base: a peer reads part of a source-backed
+  upload body, sends the final response while the write is active, and stops; each adapter
+  surfaces the response and stops the remaining source, instead of writing it all or deadlocking.
+  The v0.6.0 exchange is available upstream; C2 will use it on this base, and the blob adapters do
+  not expose early-response behavior yet.
+
+Upstream #14 and #15 remain open behind core Lean and `sc-tls` changes; #50 (LeanIn 0.7.0) and
+#19 (HTTP/2) are unrelated to this path.
 
 ```json
 {
@@ -292,7 +313,7 @@ LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
       ]
     }
   ],
-  "collector": "dag/v05-adoption",
+  "collector": "dag/v06-c2",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
@@ -346,9 +367,11 @@ LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
     {
       "id": "C2",
       "title": "Surface an early final response during an upload",
-      "outcome": "An upload over either runtime adapter stops writing and surfaces a final response that arrives before the request body is complete, instead of writing the remaining body first or reporting a connection failure.",
+      "outcome": "An upload over either runtime adapter surfaces a final response that arrives while a source-backed request body is being written and stops the remaining source, instead of writing it all first or deadlocking.",
       "dependsOn": [
-        "C1"
+        "C1",
+        "C3",
+        "P1"
       ],
       "ownedPaths": [
         "packages/transport-std/",
@@ -357,11 +380,11 @@ LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
       ],
       "overlap": "serialize",
       "order": 2,
-      "overlapNote": "the two adapter packages and the transport seam are shared with C3",
+      "overlapNote": "the adapter packages and the transport seam are shared with P1",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "a scripted loopback peer that sends a final response before reading the upload body",
+        "a scripted loopback peer that reads part of the source-backed upload body, sends the final response while the write is active, and stops reading",
         "a red-before-green contract for TransportStd and TransportLeanin",
         "tests/transport/run.sh"
       ],
@@ -390,6 +413,56 @@ LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
         "a typed bound error and no partial success"
       ],
       "commit": "transport: bound a buffered response body"
+    },
+    {
+      "id": "P1",
+      "title": "Pin sc-http-lean v0.6.0",
+      "outcome": "The workspace resolves sc-http-lean at tag v0.6.0 (commit d3648cf), including the v0.5.1 TLS change; existing behavior is preserved, and the build, check executable, both axiom audits and the automatic loopback suites are green on the pinned revision.",
+      "dependsOn": [
+        "C1",
+        "C3"
+      ],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "AGENTS.md",
+        "README.md",
+        "ROADMAP.md",
+        "SPIKE.md",
+        "Blob/Azure/Client.lean",
+        "packages/transport-std/lakefile.lean",
+        "packages/transport-std/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "examples/azure/lake-manifest.json",
+        "examples/s3/lake-manifest.json",
+        "tests/azure-auth/lake-manifest.json",
+        "tests/azure/lake-manifest.json",
+        "tests/driver/lake-manifest.json",
+        "tests/provider/lake-manifest.json",
+        "tests/s3-list/lake-manifest.json",
+        "tests/s3-multipart/lake-manifest.json",
+        "tests/s3-object/lake-manifest.json",
+        "tests/s3-smoke/lake-manifest.json",
+        "tests/transport/lake-manifest.json",
+        "tests/azure/ClientContract.lean",
+        "packages/transport-std/BlobTransportStd.lean",
+        "packages/transport-leanin/BlobTransportLeanin.lean",
+        "Blob/Transport.lean"
+      ],
+      "order": 1,
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "lake build",
+        "blob-spike-check",
+        "tests/proof-plan/run-axiom-audit.sh",
+        "tests/proof-sigv4/AxiomAudit.lean",
+        "tests/proof-sigv4/IAMVector.lean",
+        "the automatic loopback suites",
+        "lake-manifest.json records inputRev v0.6.0 and revision d3648cf651880d97af92c22ba94886f9bd43c6f9"
+      ],
+      "commit": "deps: pin sc-http-lean v0.6.0"
     }
   ]
 }
