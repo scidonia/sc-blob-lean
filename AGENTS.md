@@ -53,11 +53,13 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.5.0`, whose manifest revision is
-`ef92459f3da8972b062351fa286b85f9a1a5b0f4` (annotated tag object
-`8611f026e4fbac3f0a372322662f8e62bf1a7956`). A tag or revision change requires re-running the
-build, the check executable, and the axiom probe; a result belongs to the pinned revision it
-observed. The sibling path checkout is no longer used.
+The package pins `sc-http-lean` at tag `v0.6.0`, whose manifest revision is
+`d3648cf651880d97af92c22ba94886f9bd43c6f9` (annotated tag object
+`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`). The tag includes the v0.5.1 `sc_tls` v0.3.0 TLS
+change and closes upstream #53, the early response received while a source-backed request body is
+written. A tag or revision change requires re-running the build, the check executable, and the
+axiom probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
+longer used.
 
 The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
 `5f9a8fb9b622670c67392866a3089c26f16edf3c`; the `v0.1.0` tag is not yet published because of

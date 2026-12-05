@@ -9,29 +9,32 @@ and Hetzner Object Storage, with client-side formal verification?
 1. **Signing needs no native crypto.** SigV4 (and Azure SharedKey/SAS) is SHA-256,
    HMAC-SHA256, lowercase hex, and base64. A pure Lean implementation reproduces the published
    AWS vectors exactly, including the S3 presigned-URL example. No OpenSSL bridge is needed.
-2. **`sc-http-lean` is the right base.** The package now pins upstream tag `v0.5.0`, resolved
-   to commit `ef92459f3da8972b062351fa286b85f9a1a5b0f4`. This revision carries streamed request
+2. **`sc-http-lean` is the right base.** The package now pins upstream tag `v0.6.0`, resolved
+   to commit `d3648cf651880d97af92c22ba94886f9bd43c6f9`. This revision carries streamed request
    bodies, connection reuse, and the shared `Http.Time`, authority/target, header-values, and
-   encoded-pair helpers, plus the upstream #35 early-response exchange and #40 buffered body
-   bound. `Blob.SigV4.signRequest` refuses a source-backed request without
+   encoded-pair helpers, plus the upstream #35 early-response exchange, #40 buffered body
+   bound, and #53 early response while a source-backed body is written.
+   `Blob.SigV4.signRequest` refuses a source-backed request without
    explicit `payloadHash` or `UNSIGNED-PAYLOAD`, so it cannot sign the empty whole-body field
    while a `BodySource` supplies bytes. The signer uses `Http.Wire.requestAuthority` so its
    canonical Host matches the wire renderer.
 
-**Pinned upstream state.** Tag `v0.5.0` is annotated: tag object
-`8611f026e4fbac3f0a372322662f8e62bf1a7956` resolves to commit
-`ef92459f3da8972b062351fa286b85f9a1a5b0f4`. The pinned revision provides `Request.bodySource`,
+**Pinned upstream state.** Tag `v0.6.0` is annotated: tag object
+`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3` resolves to commit
+`d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pinned revision provides `Request.bodySource`,
 replayable `BodySource` and `BodyReader`, `Http.Session`, `Http.Session.Pool`,
 `ConnectionMode`, `Http.Time`, `Http.Wire.requestAuthority` and `requestTarget`,
 `Http.Request.headerValues`, `Http.Query.encodedPairs`, the early final-response exchange
-(#35), and the buffered response body bound (#40). The local `Blob.Time` formatter is
-retired in favour of `Http.Time`. Still open: deterministic socket release on an abandoned
-`TransportStd` exchange (#14), deadline/cancellation during DNS/connect/TLS write (#15), a LeanIn
-exchange-wide absolute deadline (#29), header construction ergonomics (#30), UTF-8 header text
-(#31), and a `TransportStd` connect timeout (#32); the effect-generic session/pool (#33) and
-pooled streaming (#34) remain unadopted. Upstream #50, the migration to LeanIn `v0.7.0`, is
-pending and postponed upstream, so the pinned revision keeps LeanIn `v0.6.1` and the adapter
-packages build against that.
+(#35), the buffered response body bound (#40), and the early response while a source-backed
+request body is written (#53); it includes the v0.5.1 `sc_tls` v0.3.0 TLS change. The local
+`Blob.Time` formatter is retired in favour of `Http.Time`. Still open: deterministic socket
+release on an abandoned `TransportStd` exchange (#14), deadline/cancellation during
+DNS/connect/TLS write (#15), a LeanIn exchange-wide absolute deadline (#29), header construction
+ergonomics (#30), UTF-8 header text (#31), and a `TransportStd` connect timeout (#32); the
+effect-generic session/pool (#33) and pooled streaming (#34) remain unadopted. Upstream #50, the
+migration to LeanIn `v0.7.0`, is pending and postponed upstream, so the pinned revision keeps
+LeanIn `v0.6.1` and the adapter packages build against that; #19 (HTTP/2) is unrelated to this
+path.
 
 **Historical baseline.** The earlier pin was tag `v0.2.0`, annotated tag object
 `b8f4693c7166e91d950b8309472c07f67f158575`, resolving to commit
@@ -297,19 +300,20 @@ The **HTTP/transport consolidation is delivered**: `scidonia-cloud-lean` depends
 client-to-client edge. Every later fix (streaming request bodies, redirect handling, TLS
 behavior, deadline semantics) has one owner.
 
-Filed upstream, so the client does not carry a private workaround for each; the `v0.5.0` pin now
-supplies #35-#40:
+Filed upstream, so the client does not carry a private workaround for each; the `v0.6.0` pin now
+supplies #35-#40 and #53:
 
 | Issue | Gap |
 | --- | --- |
 | #33 | Effect-generic session/pool driver |
 | #34 | Streamed response over a pooled carrier |
-| #35 | Early final response during a request-body write. Landed upstream; roadmap C2 adopts it. |
+| #35 | Early final response during a request-body write. Landed in `v0.5.0`; roadmap C2 adopts it on the `v0.6.0` base. |
 | #36 | Pure UTC date/time formatting. Landed as `Http.Time`; the local formatter is retired. |
 | #37 | Public authority and origin-form target helpers. Landed; SigV4 signs `Http.Wire.requestAuthority`, the Azure client validates `Http.Wire.requestTarget`, and the canonical URI stays the already-encoded path. |
 | #38 | All header values and a combine rule. Landed as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so it has no callsite. |
 | #39 | Encoded pairs from a raw query. Landed as `Http.Query.encodedPairs`; used for received-query field inspection, while signing still refuses raw query text. |
 | #40 | Buffered response body bound. Landed upstream; roadmap C3 adopts it. |
+| #53 | Early final response while a source-backed request body is written. Landed in `v0.6.0`; roadmap C2 resumes it on this pin. |
 | #50 | LeanIn `v0.7.0` migration. Pending: postponed upstream, so the pin keeps LeanIn `v0.6.1`. |
 
 Already open and not duplicated: #14 (abandoned `TransportStd` socket), #15 (deadline during
@@ -331,9 +335,9 @@ header text), #32 (`TransportStd` connect timeout).
 ## Open decisions
 
 1. **Streaming uploads. Resolved for the object PUT and multipart part upload.**
-   `sc-http-lean` v0.5.0 provides `Request.bodySource` with replayable
+   `sc-http-lean` v0.6.0 provides `Request.bodySource` with replayable
    `BodySource`/`BodyReader`; the package is pinned at
-   `ef92459f3da8972b062351fa286b85f9a1a5b0f4`. Those two operations accept either a whole
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. Those two operations accept either a whole
    `ByteArray` or a source, while other S3 operations remain whole-body only. A source request
    is signed as `UNSIGNED-PAYLOAD` because the builders never open or hash it, its declared
    length supplies `Content-Length`, and an undeclared length uses ordinary chunked framing
@@ -351,10 +355,12 @@ header text), #32 (`TransportStd` connect timeout).
 4. **Credential providers.** Static keys first; then environment/file; then instance roles,
    workload identity, and Entra. Presigned URLs need no credential at use time, which is a good
    first public surface.
-5. **`sc-http-lean` pin.** `lakefile.lean` requires tag `v0.5.0`; the annotated tag object is
-   `8611f026e4fbac3f0a372322662f8e62bf1a7956`, and the Lake-generated manifest records
-   `inputRev: v0.5.0` and peeled revision `ef92459f3da8972b062351fa286b85f9a1a5b0f4`. The
-   earlier `v0.4.0` pin (`b843d56fc1be36d369307204cf60d8d8726250ee` →
+5. **`sc-http-lean` pin.** `lakefile.lean` requires tag `v0.6.0`; the annotated tag object is
+   `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, and the Lake-generated manifest records
+   `inputRev: v0.6.0` and peeled revision `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The
+   earlier `v0.5.0` pin (`8611f026e4fbac3f0a372322662f8e62bf1a7956` →
+   `ef92459f3da8972b062351fa286b85f9a1a5b0f4`), the `v0.4.0` pin
+   (`b843d56fc1be36d369307204cf60d8d8726250ee` →
    `2124189bc88689db7ae9b40f71579b0c6db29cd8`), the `v0.2.0` pin
    (`b8f4693c7166e91d950b8309472c07f67f158575` →
    `4dd0a6e1704892fc523855f64c47dae681872a6c`), and the prior path baseline `ba60693` are

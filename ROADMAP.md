@@ -7,7 +7,7 @@ at the end is the plan of record.
 ## Start now
 
 Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
-current pin is `v0.5.0`. The upstream issues that remain open do not block the first usable
+current pin is `v0.6.0`. The upstream issues that remain open do not block the first usable
 client; each has a local fallback, and several are throughput or robustness improvements rather
 than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
 are byte-for-byte equivalent; #35 and #40 close in `v0.5.0` and are adopted by C2 and C3; #33
@@ -23,7 +23,8 @@ and #34 remain unadopted.
 | #38 all header values and a combine rule | No | Landed in `v0.4.0` as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so no production callsite adopts it and that refusal is unchanged |
 | #39 encoded pairs from a raw query | No | Landed in `v0.4.0` as `Http.Query.encodedPairs`; the Azure client reads received-query fields through it while signing still refuses raw query text |
 | #40 buffered response body bound | No | C3 adopts the upstream bound; until then the blob layer caps the bodies it collects |
-| #50 LeanIn `v0.7.0` migration | No | Pending upstream and postponed there; the pinned `sc-http-lean` `v0.5.0` keeps LeanIn `v0.6.1` |
+| #53 early response during a source-backed body write | No | Closes in `v0.6.0`; C2 resumes the early-response item on this base |
+| #50 LeanIn `v0.7.0` migration | No | Pending upstream and postponed there; the pinned `sc-http-lean` `v0.6.0` keeps LeanIn `v0.6.1` |
 | #14, #15, #29, #30, #31, #32 | No | Completion, an outer deadline, ASCII metadata, and documented limits cover the first client |
 
 The smallest useful client is B0, B2, B3, B4, B5, and B7: object get/put/head/delete, listing,
@@ -158,7 +159,9 @@ LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
 
 ## v0.6.0 early response
 
-`sc-http-lean` `v0.6.0` (annotated tag `e4fd76b`, commit `d3648cf`) closes #53: the exchange
+`sc-http-lean` `v0.6.0` (annotated tag object
+`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, peeled commit
+`d3648cf651880d97af92c22ba94886f9bd43c6f9`) closes #53: the exchange
 observes a final response while a source-backed request body is being written. It includes the
 v0.5.1 `sc_tls` v0.3.0 change, so the TLS-only bump needs no separate step.
 
@@ -168,7 +171,8 @@ v0.5.1 `sc_tls` v0.3.0 change, so the TLS-only bump needs no separate step.
 - **C2** resumes the parked early-response item on that base: a peer reads part of a source-backed
   upload body, sends the final response while the write is active, and stops; each adapter
   surfaces the response and stops the remaining source, instead of writing it all or deadlocking.
-  The v0.6.0 exchange is the supported route.
+  The v0.6.0 exchange is available upstream; C2 will use it on this base, and the blob adapters do
+  not expose early-response behavior yet.
 
 Upstream #14 and #15 remain open behind core Lean and `sc-tls` changes; #50 (LeanIn 0.7.0) and
 #19 (HTTP/2) are unrelated to this path.
