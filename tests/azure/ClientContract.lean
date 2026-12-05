@@ -1519,6 +1519,55 @@ private def checkInvalidSasTarget (reporter : Reporter) (executable captureDir f
     let captures ← readCaptures (captureDir ++ "/sas-invalid.txt")
     reporter.checkEq "AZC5b: only the direct-transport probe was recorded" 1 captures.size
 
+/-- The raw received-query `sig` spellings the Azure reader admits and refuses. A bare `sig` and
+an explicit `sig=` name no signature, so the plan is refused before any request; a duplicate
+pair admits the first nonempty value, so the delete proceeds. The direct-transport probe proves
+the peer records and answers, which makes each zero count an affirmative observation. -/
+private def checkRawQuerySasPresence (reporter : Reporter)
+    (executable captureDir fixtures : String) : IO Unit :=
+  withPeer reporter executable "sas-invalid"
+      (captureDir ++ "/raw-sas-presence.txt") fixtures fun peer => do
+    runProbe reporter peer "AZC5j"
+    let blob := blobRef "photos" "cover.png"
+    let callerBase := s!"http://127.0.0.1:{peer.port}/photos/cover.png" ++
+      "?sv=2012-02-12&sr=b&sp=r&se=2030-01-02T00%3A00%3A00Z"
+    let bare ← parseCallerUrl (callerBase ++ "&sig")
+    expectUnsupported reporter "AZC5j: a bare sig carries no value"
+      (.serviceSasMissingField "sig")
+      (← runStd (Blob.Azure.Client.deleteBlob
+        (clientFor peer.port (.serviceSas bare)) blob))
+    expectNoRequest reporter "AZC5j: a bare sig" peer
+    let explicitEmpty ← parseCallerUrl (callerBase ++ "&sig=")
+    expectUnsupported reporter "AZC5j: an explicit sig= is an empty value"
+      (.serviceSasMissingField "sig")
+      (← runStd (Blob.Azure.Client.deleteBlob
+        (clientFor peer.port (.serviceSas explicitEmpty)) blob))
+    expectNoRequest reporter "AZC5j: an explicit sig=" peer
+    let bareThenValid ← parseCallerUrl (callerBase ++ "&sig&sig=" ++ sasEncodedOne)
+    expectUnsupported reporter "AZC5j: a bare first sig refuses despite a later valid sig"
+      (.serviceSasMissingField "sig")
+      (← runStd (Blob.Azure.Client.deleteBlob
+        (clientFor peer.port (.serviceSas bareThenValid)) blob))
+    expectNoRequest reporter "AZC5j: a bare first sig before a valid duplicate" peer
+    let duplicate ← parseCallerUrl (callerBase ++ "&sig=" ++ sasEncodedOne ++ "&sig=")
+    match ← runStd (Blob.Azure.Client.deleteBlob
+        (clientFor peer.port (.serviceSas duplicate)) blob) with
+    | .error _ =>
+        reporter.fail "AZC5j: a duplicate sig admits the first value"
+          "the delete returned a failure"
+    | .ok () => reporter.pass "AZC5j: a duplicate sig admits the first value"
+    let issued ← countRequests peer
+    reporter.checkEq "AZC5j: the admitted duplicate issues one operation request" 1 issued
+    resetCount peer
+    finishPeer peer
+    let captures ← readCaptures (captureDir ++ "/raw-sas-presence.txt")
+    reporter.checkEq "AZC5j: the probe and the one delete were recorded" 2 captures.size
+    match captures[1]? with
+    | none =>
+        reporter.fail "AZC5j: delete request record" "the peer recorded no delete request"
+    | some capture => do
+        reporter.checkEq "AZC5j: method" "DELETE" capture.method
+        reporter.checkEq "AZC5j: path" "/photos/cover.png" (targetPath capture.target)
 
 private def checkGatedGet (reporter : Reporter) (executable captureDir fixtures : String) :
     IO Unit :=
@@ -1713,6 +1762,7 @@ def run (args : List String) : IO UInt32 := do
   checkSasTransport reporter executable captureDir fixtures
   checkBoundedDrain reporter executable captureDir fixtures
   checkInvalidSasTarget reporter executable captureDir fixtures
+  checkRawQuerySasPresence reporter executable captureDir fixtures
   checkUtf16SasError reporter executable captureDir fixtures
   checkCapabilities reporter
   let failures ← reporter.failures.get
