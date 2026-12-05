@@ -7,21 +7,23 @@ at the end is the plan of record.
 ## Start now
 
 Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
-current pin is `v0.4.0`. The upstream issues that remain open do not block the first usable
+current pin is `v0.5.0`. The upstream issues that remain open do not block the first usable
 client; each has a local fallback, and several are throughput or robustness improvements rather
 than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
-are byte-for-byte equivalent; #33 and #34 remain unadopted.
+are byte-for-byte equivalent; #35 and #40 close in `v0.5.0` and are adopted by C2 and C3; #33
+and #34 remain unadopted.
 
 | Upstream issue | Blocks? | Local plan |
 | --- | --- | --- |
 | #33 effect-generic session/pool | No | `Blob.Transport m` plus a driver generic over the caller's effect; adopt the upstream session when its effect fits |
 | #34 pooled streaming response | No | Stream object GET over the one-shot adapter route; use the pool for buffered operations only |
-| #35 early response during a body write | No | Uploads still complete; an early error may waste a body until the adapter observes it |
+| #35 early response during a body write | No | C2 adopts the upstream early-response exchange; until then uploads still complete, and an early error may waste a body |
 | #36 pure UTC date/time formatting | No | Landed in `v0.4.0` as `Http.Time`; the B1 local formatter is retired and callers use the shared module directly |
 | #37 public authority/target helpers | No | Landed in `v0.4.0`; the SigV4 signer uses `Http.Wire.requestAuthority` and the Azure client validates with `Http.Wire.requestTarget`; the canonical URI stays the already-encoded path |
 | #38 all header values and a combine rule | No | Landed in `v0.4.0` as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so no production callsite adopts it and that refusal is unchanged |
 | #39 encoded pairs from a raw query | No | Landed in `v0.4.0` as `Http.Query.encodedPairs`; the Azure client reads received-query fields through it while signing still refuses raw query text |
-| #40 buffered response body bound | No | The blob layer caps the bodies it collects; adopt the shared limit when it lands |
+| #40 buffered response body bound | No | C3 adopts the upstream bound; until then the blob layer caps the bodies it collects |
+| #50 LeanIn `v0.7.0` migration | No | Pending upstream and postponed there; the pinned `sc-http-lean` `v0.5.0` keeps LeanIn `v0.6.1` |
 | #14, #15, #29, #30, #31, #32 | No | Completion, an outer deadline, ASCII metadata, and documented limits cover the first client |
 
 The smallest useful client is B0, B2, B3, B4, B5, and B7: object get/put/head/delete, listing,
@@ -36,8 +38,8 @@ time, and B1's local formatter has since been retired in favour of the pinned up
 ## Format codecs
 
 Parsers for common formats are dependencies, not this library's code. XML uses `lexpat`, pinned
-at the release-candidate commit `4b3c6ed68342e577df441a698a178644a0fdb1d5` (the `v0.1.0` tag is
-pending). JSON, if a provider path needs it, uses Lean's `Json` or a dedicated library. B2 is
+at the `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0`
+tag is pending). JSON, if a provider path needs it, uses Lean's `Json` or a dedicated library. B2 is
 re-scoped to the S3 schema/event layer over `lexpat` plus a bounded completion writer; its JSON
 item outcome is amended when the item lands.
 
@@ -122,7 +124,9 @@ item once the core S3 and Azure paths are delivered.
 
 ## v0.5.0 adoption
 
-`sc-http-lean` `v0.5.0` (annotated tag `8611f02` resolving to `ef92459`) closes upstream #35
+`sc-http-lean` `v0.5.0` (annotated tag object
+`8611f026e4fbac3f0a372322662f8e62bf1a7956` resolving to commit
+`ef92459f3da8972b062351fa286b85f9a1a5b0f4`) closes upstream #35
 and #40 and wires the request renderer to the public `requestAuthority`/`requestTarget`
 accessors, so the signer and the head read one definition. The B0–B16 work is delivered on
 `main`; the current plan is three items:
@@ -147,6 +151,10 @@ accessors, so the signer and the head read one definition. The B0–B16 work is 
 C2 and C3 both touch the adapter packages and the `Blob.Transport` seam, so they land serialized
 after C1. The gate is `tests/gate/run.sh`: the build, the check executable, both axiom audits,
 and the automatic loopback suites. The RustFS smoke stays a manual exercise.
+
+Upstream #50, the migration of `sc-http-lean` to LeanIn `v0.7.0`, is pending and the upstream
+project has postponed it. C1 therefore does not move LeanIn: the pinned revision resolves
+LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
 
 ```json
 {

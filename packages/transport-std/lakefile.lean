@@ -20,15 +20,15 @@ package «blob-transport-std» where
 /-- The root library: the transport capability this package implements. -/
 require blob from "../.."
 
-/-- The shared HTTP package, pinned by the same `v0.4.0` tag the root `blob` package pins. Naming
+/-- The shared HTTP package, pinned by the same `v0.5.0` tag the root `blob` package pins. Naming
 it directly keeps this package's lock portable: a consumer inherits this git pin rather than a
 path into this package's own build directory. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.5.0"
 
-/-- The shared `Std.Async` adapter, pinned by the same `v0.4.0` tag the root package pins. The
+/-- The shared `Std.Async` adapter, pinned by the same `v0.5.0` tag the root package pins. The
 adapter's own `require http from "../.."` resolves to the `http` package pinned above, so both
 share the one HTTP source tree. -/
-require «transport-std» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0" / "packages/transport-std"
+require «transport-std» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.5.0" / "packages/transport-std"
 
 /-- The adapter library. Its import root is `BlobTransportStd`; the implementation uses the
 `Blob.Transport.Std` namespace. The root `Blob` package's `submodules Blob` glob makes a
