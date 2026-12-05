@@ -115,6 +115,22 @@ def putObject (endpoint : Endpoint) (object : ObjectRef) (body : ByteArray)
 def deleteObject (endpoint : Endpoint) (object : ObjectRef) : Except String Request :=
   buildRequest .delete (objectUrl endpoint object) #[] .empty
 
+/-- `HEAD /<bucket>`: whether the bucket exists and the caller may access it. -/
+def headBucket (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .head (bucketUrl endpoint bucket) #[] .empty
+
+/-- `GET /<bucket>?location`: the bucket's region constraint. -/
+def getBucketLocation (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .get (withParams (bucketUrl endpoint bucket) #[("location", "")]) #[] .empty
+
+/-- `PUT /<bucket>`: create a bucket. -/
+def createBucket (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .put (bucketUrl endpoint bucket) #[] .empty
+
+/-- `DELETE /<bucket>`: delete an empty bucket. -/
+def deleteBucket (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .delete (bucketUrl endpoint bucket) #[] .empty
+
 /-- `PUT` a copy from `source` to `target` in the same bucket. S3 names the source by
 `x-amz-copy-source` and copies synchronously. -/
 def copyObject (endpoint : Endpoint) (source target : ObjectRef) : Except String Request :=
@@ -149,6 +165,24 @@ def listObjectsV2 (endpoint : Endpoint) (bucket : String)
   pairs := pushSome pairs "start-after" options.startAfter
   pairs := pushSome pairs "max-keys" (options.maxKeys.map toString)
   if options.fetchOwner then pairs := pairs.push ("fetch-owner", "true")
+  buildRequest .get (withParams (bucketUrl endpoint bucket) pairs) #[] .empty
+
+/-- The V1 listing request (no `list-type`), for providers that still answer it. -/
+def listObjectsV1 (endpoint : Endpoint) (bucket : String)
+    (options : ListOptions := {}) : Except String Request := do
+  let mut pairs : Array (String × String) := #[]
+  match options.keyPrefix with
+  | some value => pairs := pairs.push ("prefix", value)
+  | none => pure ()
+  match options.delimiter with
+  | some value => pairs := pairs.push ("delimiter", value)
+  | none => pure ()
+  match options.continuationToken with
+  | some value => pairs := pairs.push ("marker", value)
+  | none => pure ()
+  match options.maxKeys with
+  | some value => pairs := pairs.push ("max-keys", toString value)
+  | none => pure ()
   buildRequest .get (withParams (bucketUrl endpoint bucket) pairs) #[] .empty
 
 /-- List the buckets the credential can see. AWS S3 and the S3-compatible providers that

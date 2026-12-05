@@ -170,6 +170,31 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client copyTarget
 
+  -- bucket head, location, V1 listing, and temporary bucket lifecycle
+  match ← Blob.S3.Object.headBucket client bucket with
+  | .ok () => reporter.pass s!"{provider} head bucket"
+  | .error error => reporter.fail s!"{provider} head bucket" s!"{repr error}"
+  match ← Blob.S3.Object.getBucketLocation client bucket with
+  | .ok body =>
+      let text := (String.fromUTF8? body).getD ""
+      reporter.check s!"{provider} bucket location document" (text.contains "LocationConstraint")
+  | .error error => reporter.fail s!"{provider} bucket location" s!"{repr error}"
+  match ← Blob.S3.Object.listObjectsV1 client bucket { keyPrefix := some "live-interop/" } with
+  | .ok body =>
+      let text := (String.fromUTF8? body).getD ""
+      reporter.check s!"{provider} list V1 document" (text.contains "ListBucketResult")
+  | .error error => reporter.fail s!"{provider} list V1" s!"{repr error}"
+  let tempBucket := "live-interop-temp-" ++ provider
+  match ← Blob.S3.Object.createBucket client tempBucket with
+  | .ok () =>
+      match ← Blob.S3.Object.headBucket client tempBucket with
+      | .ok () => reporter.pass s!"{provider} create bucket"
+      | .error error => reporter.fail s!"{provider} create bucket head" s!"{repr error}"
+      match ← Blob.S3.Object.deleteBucket client tempBucket with
+      | .ok () => reporter.pass s!"{provider} delete bucket"
+      | .error error => reporter.fail s!"{provider} delete bucket" s!"{repr error}"
+  | .error error => reporter.fail s!"{provider} create bucket" s!"{repr error}"
+
   -- object tags
   let tagObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/tags.txt" }
   match ← Blob.S3.Object.putObject client tagObj (.bytes probeBody) with

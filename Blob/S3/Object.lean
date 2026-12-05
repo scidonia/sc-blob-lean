@@ -282,6 +282,91 @@ def putObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : Ob
         | .error failure => pure (.error failure)
         | .ok _ => pure (.ok ())
 
+/-- `HEAD` a bucket: a 2xx answer is the whole outcome. -/
+def headBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.headBucket client.endpoint bucket with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
+
+/-- `GET` the bucket location document verbatim. -/
+def getBucketLocation (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) : m (Except Failure ByteArray) := do
+  let timestamp ← client.clock
+  match Blob.S3.getBucketLocation client.endpoint bucket with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok response.body)
+
+/-- `PUT` an empty bucket. -/
+def createBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.createBucket client.endpoint bucket with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
+
+/-- `DELETE` an empty bucket. -/
+def deleteBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.deleteBucket client.endpoint bucket with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
+
+/-- The V1 listing document verbatim. -/
+def listObjectsV1 (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) (options : ListOptions := {}) : m (Except Failure ByteArray) := do
+  let timestamp ← client.clock
+  match Blob.S3.listObjectsV1 client.endpoint bucket options with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok response.body)
+
 /-- `PUT ?tagging`: replace an object's tag set. A 2xx answer is the whole outcome. -/
 def putObjectTagging (client : Blob.Client m) [Monad m] [Blob.Transport m]
     (object : ObjectRef) (tags : Array (String × String)) : m (Except Failure Unit) := do
