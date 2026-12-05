@@ -1,0 +1,285 @@
+/-
+  Live provider interop.
+
+  Drives the ordinary S3 and Azure operations against real provider endpoints whose credentials
+  arrive through the environment. This is a manual, gated exercise: it is built and run by name,
+  never by `lake build` and never in CI.
+
+  - GCS: the XML/S3 API at storage.googleapis.com, SigV4 with an interoperability HMAC pair.
+  - R2: the S3 API at the account endpoint, SigV4 with an R2 access key.
+  - Azure: Blob Storage with Shared Key, and a blob service SAS rendered for the same blob.
+
+  Every operation prints PASS or FAIL. No credential, access key, secret, or signed URL text is
+  printed; the SAS check prints only whether the rendered link carries a signature.
+-/
+
+import Blob.S3
+import Blob.S3.Object
+import Blob.S3.List
+import Blob.S3.Multipart
+import Blob.S3.Presign
+import Blob.Azure.Client
+import Blob.Azure.Auth
+import BlobTransportStd
+import Http.Time
+
+open Blob (TransportError)
+open Blob.Transport.Std (StdM runStd)
+
+namespace LiveInterop
+
+/-- A small non-production probe payload. -/
+private def probeBody : ByteArray := "live-interop probe\n".toUTF8
+
+/-- One 5 MiB part for the multipart exercise (S3's minimum non-final part size). -/
+private def fiveMiB (ch : UInt8) : ByteArray :=
+  ByteArray.mk (Array.replicate (5 * 1024 * 1024) ch)
+
+/-! ## Reporting -/
+
+structure Reporter where
+  failures : IO.Ref Nat
+  total : IO.Ref Nat
+
+private def Reporter.pass (reporter : Reporter) (label : String) : StdM Unit := do
+  liftM (n := StdM) (reporter.total.modify (· + 1) : IO Unit)
+  liftM (n := StdM) (IO.println s!"PASS {label}")
+
+private def Reporter.fail (reporter : Reporter) (label detail : String) : StdM Unit := do
+  liftM (n := StdM) (reporter.total.modify (· + 1) : IO Unit)
+  liftM (n := StdM) (reporter.failures.modify (· + 1) : IO Unit)
+  liftM (n := StdM) (IO.println s!"FAIL {label}: {detail}")
+
+private def Reporter.check (reporter : Reporter) (label : String) (condition : Bool) : StdM Unit :=
+  if condition then reporter.pass label else reporter.fail label "the condition was false"
+
+private def Reporter.note (_reporter : Reporter) (text : String) : StdM Unit :=
+  liftM (n := StdM) (IO.println s!"NOTE {text}")
+
+/-! ## Environment -/
+
+private def getEnv (name : String) : StdM String := do
+  match ← liftM (IO.getEnv name) with
+  | some value => pure value
+  | none => liftM (IO.println s!"FAIL env {name}: missing"); pure ""
+
+private def wallSeconds : StdM Nat := do
+  let ts ← liftM Std.Time.Timestamp.now
+  pure (Int.toNat ts.toSecondsSinceUnixEpoch.toInt)
+
+private def nowTs : StdM Blob.SigV4.Timestamp := do
+  let secs ← wallSeconds
+  match Blob.SigV4.Timestamp.ofEpoch? secs with
+  | some ts => pure ts
+  | none => pure { date := "19700101", time := "000000" }
+
+/-- Read a body stream to completion. -/
+private partial def drain (stream : Blob.Stream StdM) : StdM (Except TransportError ByteArray) := do
+  let rec loop (acc : ByteArray) : StdM (Except TransportError ByteArray) := do
+    match ← stream.next with
+    | .error error => pure (.error error)
+    | .ok none => pure (.ok acc)
+    | .ok (some piece) =>
+        match piece with
+        | .data chunk => loop (acc ++ chunk)
+        | _ => loop acc
+  loop ByteArray.empty
+
+/-! ## S3 providers (GCS XML, R2) -/
+
+private def s3Endpoint (host region : String) : Blob.S3.Endpoint :=
+  { scheme := "https", host, port := none, region, pathStyle := true, service := "s3" }
+
+private def s3Run (reporter : Reporter) (provider host region access secret bucket : String) :
+    StdM Unit := do
+  let endpoint := s3Endpoint host region
+  let credentials : Blob.SigV4.Credentials := { accessKeyId := access, secretAccessKey := secret }
+  let presignCredentials : Blob.S3.Presign.Credentials :=
+    Blob.S3.Presign.Credentials.of access secret
+  let client : Blob.Client StdM := { endpoint, credentials, clock := nowTs }
+  let obj : Blob.S3.ObjectRef := { bucket, key := "live-interop/probe.txt" }
+  let prefixOpts : Blob.S3.ListOptions := { keyPrefix := some "live-interop/" }
+
+  -- PUT
+  match ← Blob.S3.Object.putObject client obj (.bytes probeBody) with
+  | .ok () => reporter.pass s!"{provider} put"
+  | .error error => reporter.fail s!"{provider} put" s!"{repr error}"
+
+  -- HEAD
+  match ← Blob.S3.Object.headObject client obj with
+  | .ok metadata => reporter.pass s!"{provider} head ({metadata.etag})"
+  | .error error => reporter.fail s!"{provider} head" s!"{repr error}"
+
+  -- GET (read body)
+  match ← Blob.S3.Object.getObject client obj with
+  | .error error => reporter.fail s!"{provider} get" s!"{repr error}"
+  | .ok result =>
+      match ← drain result.stream with
+      | .ok body => reporter.check s!"{provider} get body" (body == probeBody)
+      | .error error => reporter.fail s!"{provider} get body" s!"{repr error}"
+
+  -- List with prefix
+  match ← Blob.S3.List.listObjectsV2 client bucket prefixOpts with
+  | .ok page =>
+      reporter.check s!"{provider} list prefix" (page.objects.any fun o => o.key == obj.key)
+  | .error error => reporter.fail s!"{provider} list prefix" s!"{repr error}"
+
+  -- Multipart: two parts, complete
+  match ← Blob.S3.Multipart.createMultipartUpload client obj with
+  | .error error => reporter.fail s!"{provider} multipart create" s!"{repr error}"
+  | .ok uploadId =>
+      match ← Blob.S3.Multipart.uploadPart client obj uploadId 1 (.bytes (fiveMiB 0x61)) with
+      | .error error => reporter.fail s!"{provider} multipart part1" s!"{repr error}"
+      | .ok etag1 =>
+          match ← Blob.S3.Multipart.uploadPart client obj uploadId 2 (.bytes (fiveMiB 0x62)) with
+          | .error error => reporter.fail s!"{provider} multipart part2" s!"{repr error}"
+          | .ok etag2 =>
+              match ← Blob.S3.Multipart.completeMultipartUpload client obj uploadId
+                  #[(1, etag1), (2, etag2)] with
+              | .ok () => reporter.pass s!"{provider} multipart complete"
+              | .error error => reporter.fail s!"{provider} multipart complete" s!"{repr error}"
+
+  -- Presign GET and PUT (signing only; no signed URL text printed)
+  let epoch ← wallSeconds
+  match Blob.S3.Presign.presignGet endpoint obj presignCredentials epoch 600 #[] with
+  | .ok url => reporter.check s!"{provider} presign get" (url.render.contains "X-Amz-Signature=")
+  | .error error => reporter.fail s!"{provider} presign get" s!"{repr error}"
+  match Blob.S3.Presign.presignPut endpoint obj presignCredentials epoch 600 #[] with
+  | .ok url => reporter.check s!"{provider} presign put" (url.render.contains "X-Amz-Signature=")
+  | .error error => reporter.fail s!"{provider} presign put" s!"{repr error}"
+
+  -- DELETE
+  match ← Blob.S3.Object.deleteObject client obj with
+  | .ok () => reporter.pass s!"{provider} delete"
+  | .error error => reporter.fail s!"{provider} delete" s!"{repr error}"
+
+/-! ## Base64 (test-only) -/
+
+/-- Decode the standard RFC 4648 alphabet. Test scaffolding only: the Azure account key is
+base64 text, and the secret key consumes decoded octets. -/
+private def b64Value (c : Char) : Nat :=
+  if 'A' <= c && c <= 'Z' then c.toNat - 'A'.toNat
+  else if 'a' <= c && c <= 'z' then c.toNat - 'a'.toNat + 26
+  else if '0' <= c && c <= '9' then c.toNat - '0'.toNat + 52
+  else if c == '+' then 62
+  else if c == '/' then 63
+  else 0
+
+private def base64Decode (text : String) : ByteArray :=
+  let chars := text.toList.filter fun c => c != '=' && c != '\n' && c != '\r' && c != ' '
+  let rec go (acc : ByteArray) : List Char → ByteArray
+    | a :: b :: c :: d :: rest =>
+        let n := (b64Value a) <<< 18 ||| (b64Value b) <<< 12 ||| (b64Value c) <<< 6 ||| (b64Value d)
+        go (acc.push (n >>> 16).toUInt8 |>.push ((n >>> 8) &&& 0xff).toUInt8 |>.push (n &&& 0xff).toUInt8) rest
+    | a :: b :: c :: [] =>
+        let n := (b64Value a) <<< 18 ||| (b64Value b) <<< 12 ||| (b64Value c) <<< 6
+        acc.push (n >>> 16).toUInt8 |>.push ((n >>> 8) &&& 0xff).toUInt8
+    | a :: b :: [] =>
+        let n := (b64Value a) <<< 18 ||| (b64Value b) <<< 12
+        acc.push (n >>> 16).toUInt8
+    | _ => acc
+  go ByteArray.empty chars
+
+/-! ## Azure -/
+
+private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
+  let endpoint : Blob.Azure.Client.Endpoint :=
+    { scheme := "https", host := account ++ ".blob.core.windows.net", port := none }
+  let credentials : Blob.Azure.Auth.Credentials :=
+    { accountName := account
+      accountKey := Blob.Azure.Auth.SecretKey.ofBytes (base64Decode key) }
+  let client : Blob.Azure.Client.Client StdM :=
+    { endpoint, auth := .sharedKey credentials, clock := wallSeconds }
+  let blob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/probe.txt" }
+
+  match ← Blob.Azure.Client.putBlob client blob probeBody with
+  | .ok () => reporter.pass "azure put"
+  | .error error => reporter.fail "azure put" s!"{repr error}"
+
+  match ← Blob.Azure.Client.headBlob client blob with
+  | .ok metadata => reporter.pass s!"azure head ({metadata.etag})"
+  | .error error => reporter.fail "azure head" s!"{repr error}"
+
+  match ← Blob.Azure.Client.getBlob client blob with
+  | .error error => reporter.fail "azure get" s!"{repr error}"
+  | .ok result =>
+      match ← drain result.stream with
+      | .ok body => reporter.check "azure get body" (body == probeBody)
+      | .error error => reporter.fail "azure get body" s!"{repr error}"
+
+  match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
+  | .ok page => reporter.check "azure list containers" (page.containers.any fun c => c.name == "interop")
+  | .error error => reporter.fail "azure list containers" s!"{repr error}"
+
+  -- Block upload: two blocks then commit
+  let blocks : Array Blob.Azure.Client.Block :=
+    #[{ id := "YmxvY2sx", data := probeBody }, { id := "YmxvY2sy", data := probeBody }]
+  match ← Blob.Azure.Client.uploadBlocks client { container := "interop", blob := "live-interop/blocks.txt" } blocks with
+  | .ok () => reporter.pass "azure block upload"
+  | .error error => reporter.fail "azure block upload" s!"{repr error}"
+
+  -- Service SAS render (no URL text printed)
+  let epoch ← wallSeconds
+  let expiry := toString (epoch + 600)
+  match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
+      { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
+  | .ok sas => reporter.check "azure service sas" ((Blob.Azure.Client.SasUrl.render sas).contains "sig=")
+  | .error error => reporter.fail "azure service sas" s!"{repr error}"
+
+  match ← Blob.Azure.Client.deleteBlob client blob with
+  | .ok () => reporter.pass "azure delete"
+  | .error error => reporter.fail "azure delete" s!"{repr error}"
+
+/-! ## Entry -/
+
+private def run : StdM UInt32 := do
+  let failures ← liftM (IO.mkRef 0)
+  let total ← liftM (IO.mkRef 0)
+  let reporter : Reporter := { failures, total }
+
+  let r2Endpoint ← getEnv "R2_ENDPOINT"
+  let r2Bucket ← getEnv "R2_BUCKET_NAME"
+  let r2Access ← getEnv "R2_ACCESS_KEY_ID"
+  let r2Secret ← getEnv "R2_SECRET_ACCESS_KEY"
+  let gcsAccess ← getEnv "GOOGLE_ACCESS_KEY_ID"
+  let gcsSecret ← getEnv "GOOGLE_SECRET_ACCESS_KEY"
+  let gcsBucket ← getEnv "GCS_BUCKET"
+  let azAccount ← getEnv "AZURE_STORAGE_ACCOUNT"
+  let azKey ← getEnv "AZURE_STORAGE_KEY"
+
+  let r2Host :=
+    if r2Endpoint.startsWith "https://" then ((r2Endpoint.drop 8).takeWhile (· != '/')).toString
+    else r2Endpoint
+
+  if r2Host.isEmpty || r2Bucket.isEmpty then
+    reporter.fail "r2 env" "R2_ENDPOINT or R2_BUCKET_NAME is missing"
+  else
+    s3Run reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
+
+  if gcsBucket.isEmpty then
+    reporter.fail "gcs env" "GCS_BUCKET is missing"
+  else
+    s3Run reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
+
+  if azAccount.isEmpty || azKey.isEmpty then
+    reporter.fail "azure env" "AZURE_STORAGE_ACCOUNT or AZURE_STORAGE_KEY is missing"
+  else
+    azRun reporter azAccount azKey
+
+  let n ← liftM (failures.get : IO Nat)
+  let t ← liftM (total.get : IO Nat)
+  liftM (IO.println "")
+  liftM (IO.println s!"live interop: {t} checks, {n} failed")
+  pure (if n == 0 then 0 else 1)
+
+end LiveInterop
+
+def main : IO UInt32 := do
+  let caFile ←
+    match ← IO.getEnv "SSL_CERT_FILE" with
+    | some file => pure (some file)
+    | none =>
+      match ← IO.getEnv "NIX_SSL_CERT_FILE" with
+      | some file => pure (some file)
+      | none => pure none
+  Blob.Transport.Std.runStd ({ tlsCaFile := caFile } : TransportStd.Config) LiveInterop.run
