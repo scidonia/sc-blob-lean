@@ -185,6 +185,10 @@ def listObjectsV1 (endpoint : Endpoint) (bucket : String)
   | none => pure ()
   buildRequest .get (withParams (bucketUrl endpoint bucket) pairs) #[] .empty
 
+/-- `GET /<bucket>?versions`: list object versions and delete markers. -/
+def listObjectVersions (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .get (withParams (bucketUrl endpoint bucket) #[("versions", "")]) #[] .empty
+
 /-- List the buckets the credential can see. AWS S3 and the S3-compatible providers that
 implement `ListBuckets` answer this; a provider that does not is a capability, not a failure of
 the request builder. -/

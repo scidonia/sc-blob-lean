@@ -350,6 +350,23 @@ def deleteBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
               | .error failure => pure (.error failure)
               | .ok _ => pure (.ok ())
 
+/-- The versions listing document verbatim. -/
+def listObjectVersions (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) : m (Except Failure ByteArray) := do
+  let timestamp ← client.clock
+  match Blob.S3.listObjectVersions client.endpoint bucket with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok response.body)
+
 /-- The V1 listing document verbatim. -/
 def listObjectsV1 (client : Blob.Client m) [Monad m] [Blob.Transport m]
     (bucket : String) (options : ListOptions := {}) : m (Except Failure ByteArray) := do

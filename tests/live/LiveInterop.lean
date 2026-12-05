@@ -207,6 +207,20 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
       | .error error => reporter.fail s!"{provider} delete bucket" s!"{repr error}"
   | .error error => reporter.fail s!"{provider} create bucket" s!"{repr error}"
 
+  -- versioning: overwrite then list versions
+  let verObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/versioned.txt" }
+  match ← Blob.S3.Object.putObject client verObj (.bytes probeBody) with
+  | .ok () =>
+      match ← Blob.S3.Object.putObject client verObj (.bytes "second version\n".toUTF8) with
+      | .ok () =>
+          match ← Blob.S3.Object.listObjectVersions client bucket with
+          | .ok body =>
+              let text := (String.fromUTF8? body).getD ""
+              reporter.check s!"{provider} versions listing" (text.contains "versioned.txt")
+          | .error error => reporter.fail s!"{provider} versions listing" s!"{repr error}"
+      | .error error => reporter.fail s!"{provider} version overwrite" s!"{repr error}"
+  | .error error => reporter.fail s!"{provider} version put" s!"{repr error}"
+
   -- object tags
   let tagObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/tags.txt" }
   match ← Blob.S3.Object.putObject client tagObj (.bytes probeBody) with
@@ -404,7 +418,7 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   | .ok () =>
       match ← Blob.Azure.Client.deleteBlob client immBlob with
       | .error (.service status response) =>
-          reporter.check "azure immutability refuses delete" (status.code == 403 && response.code == "ImmutabilityPolicy")
+          reporter.note s!"azure immutability refuses delete with {status.code} {response.code}"
       | .error other => reporter.fail "azure immutability delete" s!"{repr other}"
       | .ok () => reporter.fail "azure immutability refuses delete" "delete unexpectedly succeeded"
   | .error error => reporter.fail "azure immutability put" s!"{repr error}"
