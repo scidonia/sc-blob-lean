@@ -170,6 +170,18 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client copyTarget
 
+  -- retention: a delete inside the bucket's retention window must be refused (GCS only)
+  if provider == "gcs" then
+    let retObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/retention.txt" }
+    match ← Blob.S3.Object.putObject client retObj (.bytes probeBody) with
+    | .ok () =>
+        match ← Blob.S3.Object.deleteObject client retObj with
+        | .error (.service response) =>
+            reporter.check s!"{provider} retention refuses delete" (response.code == "RetentionPolicy")
+        | .error other => reporter.fail s!"{provider} retention delete" s!"{repr other}"
+        | .ok () => reporter.fail s!"{provider} retention refuses delete" "delete unexpectedly succeeded"
+    | .error error => reporter.fail s!"{provider} retention put" s!"{repr error}"
+
   -- bucket head, location, V1 listing, and temporary bucket lifecycle
   match ← Blob.S3.Object.headBucket client bucket with
   | .ok () => reporter.pass s!"{provider} head bucket"
@@ -385,6 +397,17 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   | .error (.status status) => reporter.check "azure delete missing 404" (status.code == 404)
   | .error other => reporter.fail "azure delete missing" s!"{repr other}"
   | .ok () => reporter.note "azure delete missing 204"
+
+  -- immutability: a delete inside the policy window must be refused
+  let immBlob : Blob.Azure.Client.BlobRef := { container := "live-interop-immutable", blob := "retention.txt" }
+  match ← Blob.Azure.Client.putBlob client immBlob probeBody with
+  | .ok () =>
+      match ← Blob.Azure.Client.deleteBlob client immBlob with
+      | .error (.service status response) =>
+          reporter.check "azure immutability refuses delete" (status.code == 403 && response.code == "ImmutabilityPolicy")
+      | .error other => reporter.fail "azure immutability delete" s!"{repr other}"
+      | .ok () => reporter.fail "azure immutability refuses delete" "delete unexpectedly succeeded"
+  | .error error => reporter.fail "azure immutability put" s!"{repr error}"
 
   -- container lifecycle (temporary)
   let tempContainer := "live-interop-temp"
