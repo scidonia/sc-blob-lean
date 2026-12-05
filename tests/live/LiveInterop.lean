@@ -532,6 +532,100 @@ private def s3Edges (reporter : Reporter) (provider host region access secret bu
       | .error error => reporter.fail s!"{provider} metadata case head" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client caseObj
 
+/-- Surface differences beyond the object matrix: ListBuckets, addressing style, region scope,
+presigned links end-to-end, and multipart listing/abort. -/
+private def s3Surface (reporter : Reporter) (provider host region access secret bucket : String) :
+    StdM Unit := do
+  let endpoint := s3Endpoint host region
+  let credentials : Blob.SigV4.Credentials := { accessKeyId := access, secretAccessKey := secret }
+  let client : Blob.Client StdM := { endpoint, credentials, clock := nowTs }
+  let presignCredentials : Blob.S3.Presign.Credentials := Blob.S3.Presign.Credentials.of access secret
+
+  -- ListBuckets
+  match Blob.S3.listBuckets endpoint with
+  | .error detail => reporter.fail s!"{provider} list buckets build" detail
+  | .ok request =>
+      match client.sign request (← client.clock) with
+      | .error detail => reporter.fail s!"{provider} list buckets sign" detail
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => reporter.fail s!"{provider} list buckets" s!"{repr cause}"
+          | .ok response =>
+              if 200 ≤ response.status.code && response.status.code < 300 then
+                match Blob.S3.Xml.parseListAllMyBucketsResult response.body with
+                | .ok buckets =>
+                    reporter.check s!"{provider} list buckets contains bucket"
+                      (buckets.any fun b => b.name == bucket)
+                | .error error => reporter.fail s!"{provider} list buckets parse" s!"{repr error}"
+              else
+                reporter.note s!"{provider} list buckets refused ({response.status.code})"
+
+  -- virtual-host addressing
+  let vhostEndpoint : Blob.S3.Endpoint :=
+    { scheme := "https", host, region, pathStyle := false, service := "s3" }
+  let vhostClient : Blob.Client StdM := { endpoint := vhostEndpoint, credentials, clock := nowTs }
+  let vhostObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/vhost.txt" }
+  match ← Blob.S3.Object.putObject vhostClient vhostObj (.bytes probeBody) with
+  | .ok () =>
+      match ← Blob.S3.Object.headObject vhostClient vhostObj with
+      | .ok _ => reporter.pass s!"{provider} virtual-host put/head"
+      | .error error => reporter.fail s!"{provider} virtual-host head" s!"{repr error}"
+      let _ ← Blob.S3.Object.deleteObject vhostClient vhostObj
+  | .error error => reporter.fail s!"{provider} virtual-host put" s!"{repr error}"
+
+  -- wrong-region scope
+  let wrongEndpoint : Blob.S3.Endpoint :=
+    { scheme := "https", host, region := "us-east-1", pathStyle := true, service := "s3" }
+  let wrongClient : Blob.Client StdM := { endpoint := wrongEndpoint, credentials, clock := nowTs }
+  let wrongObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/wrong-region.txt" }
+  match ← Blob.S3.Object.putObject wrongClient wrongObj (.bytes probeBody) with
+  | .ok () =>
+      reporter.note s!"{provider} wrong region accepted"
+      let _ ← Blob.S3.Object.deleteObject wrongClient wrongObj
+  | .error (.service response) => reporter.note s!"{provider} wrong region refused ({response.code})"
+  | .error error => reporter.note s!"{provider} wrong region other ({repr error})"
+
+  -- presigned PUT then GET, end to end
+  let presigned : Blob.S3.ObjectRef := { bucket, key := "live-interop/presigned.txt" }
+  let epoch ← wallSeconds
+  match Blob.S3.Presign.presignPut endpoint presigned presignCredentials epoch 600 #[] with
+  | .error error => reporter.fail s!"{provider} presigned put sign" s!"{repr error}"
+  | .ok url =>
+      match Http.Url.parse? url.render with
+      | none => reporter.fail s!"{provider} presigned put parse" "unparseable URL"
+      | some parsed =>
+          let request : Http.Request := { method := .put, url := parsed, headers := #[], body := probeBody }
+          match ← Blob.Transport.buffered request with
+          | .ok response => reporter.check s!"{provider} presigned put" (response.status.code == 200)
+          | .error cause => reporter.fail s!"{provider} presigned put" s!"{repr cause}"
+  match Blob.S3.Presign.presignGet endpoint presigned presignCredentials epoch 600 #[] with
+  | .error error => reporter.fail s!"{provider} presigned get sign" s!"{repr error}"
+  | .ok url =>
+      match Http.Url.parse? url.render with
+      | none => reporter.fail s!"{provider} presigned get parse" "unparseable URL"
+      | some parsed =>
+          let request : Http.Request := { method := .get, url := parsed, headers := #[], body := ByteArray.empty }
+          match ← Blob.Transport.buffered request with
+          | .ok response =>
+              reporter.check s!"{provider} presigned get" (response.status.code == 200 && response.body == probeBody)
+          | .error cause => reporter.fail s!"{provider} presigned get" s!"{repr cause}"
+  let _ ← Blob.S3.Object.deleteObject client presigned
+
+  -- multipart listing and abort
+  let partObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/parts.txt" }
+  match ← Blob.S3.Multipart.createMultipartUpload client partObj with
+  | .error error => reporter.fail s!"{provider} parts create" s!"{repr error}"
+  | .ok uploadId =>
+      match ← Blob.S3.Multipart.uploadPart client partObj uploadId 1 (.bytes probeBody) with
+      | .error error => reporter.fail s!"{provider} parts upload" s!"{repr error}"
+      | .ok _ =>
+          match ← Blob.S3.Multipart.listParts client partObj uploadId with
+          | .ok page => reporter.check s!"{provider} list parts" (page.parts.size == 1)
+          | .error error => reporter.fail s!"{provider} list parts" s!"{repr error}"
+          match ← Blob.S3.Multipart.abortMultipartUpload client partObj uploadId with
+          | .ok () => reporter.pass s!"{provider} abort multipart"
+          | .error error => reporter.fail s!"{provider} abort multipart" s!"{repr error}"
+
 /-! ## Entry -/
 
 private def run : StdM UInt32 := do
@@ -558,12 +652,14 @@ private def run : StdM UInt32 := do
   else
     s3Run reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
     s3Edges reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
+    s3Surface reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
 
   if gcsBucket.isEmpty then
     reporter.fail "gcs env" "GCS_BUCKET is missing"
   else
     s3Run reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
     s3Edges reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
+    s3Surface reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
 
   if azAccount.isEmpty || azKey.isEmpty then
     reporter.fail "azure env" "AZURE_STORAGE_ACCOUNT or AZURE_STORAGE_KEY is missing"
