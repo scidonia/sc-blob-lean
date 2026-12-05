@@ -3,8 +3,9 @@
 
   Every case goes through the application path: `Blob.Transport.buffered` or
   `Blob.Transport.streaming` in `Blob.Transport.Std.StdM`, run by `runStd` with an explicit
-  `TransportStd.Config`. The peer is the shared `tests/peer/peer.c`, started by path; it binds
-  only 127.0.0.1 and serves one connection.
+  `TransportStd.Config`. The existing cases use the shared `tests/peer/peer.c`; the bounded
+  buffered-body case uses the package-local `check/bounded-peer.c`. Each peer is started by path,
+  binds only 127.0.0.1, and serves one connection.
 -/
 import Blob.S3
 import BlobTransportStd
@@ -100,6 +101,21 @@ private def withPeer (reporter : Reporter) (executable mode : String)
     | some error => reporter.fail s!"peer {mode}" (toString error)
   catch error => reporter.fail s!"peer {mode} starts" (toString error)
 
+/-- Compile this package's `check/bounded-peer.c` into the artifact directory the runner derives
+from the shared peer path it passes, so the source tree stays untouched. -/
+private def compileBoundedPeer (sharedPeer : String) : IO String := do
+  let artifacts :=
+    match (System.FilePath.mk sharedPeer).parent with
+    | some directory => directory.toString
+    | none => "."
+  let output := s!"{artifacts}/blob-transport-std-bounded-peer"
+  let build ← IO.Process.output {
+    cmd := "cc"
+    args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-o", output, "check/bounded-peer.c"] }
+  if build.exitCode != 0 then
+    throw (IO.userError s!"the bounded peer did not compile: {build.stderr}")
+  pure output
+
 /-! ## Requests and values -/
 
 private def endpoint (port : Nat) : S3.Endpoint :=
@@ -170,6 +186,26 @@ private def checkBuffered (reporter : Reporter) (executable : String) : IO Unit 
         reporter.checkEq "std buffered normal: content-type" (some "text/plain")
           (header? response.headers "content-type")
         reporter.checkEq "std buffered normal: body" "hello" (textOf response.body)
+
+/-- An application caller of `Blob.Transport.buffered` in `Blob.Transport.Std.StdM`: under a
+four-octet body bound, a peer that announces and delivers five octets must be refused with the
+typed bound and never assembled into a response. -/
+private def checkBounded (reporter : Reporter) (executable : String) : IO Unit :=
+  withPeer reporter executable "bounded" fun peer => do
+    let request ← getRequest peer.port
+    let config : TransportStd.Config := { limits := { maxBodyBytes := 4 } }
+    match ← Blob.Transport.Std.runStd config (Blob.Transport.buffered request) with
+    | .ok _ =>
+        reporter.fail "std buffered bound: over-limit body is refused"
+          "the buffered route returned a response for a 5-octet body under a 4-octet bound"
+    | .error (.protocol (.wire (.bodyTooLarge limit))) =>
+        reporter.checkEq "std buffered bound: over-limit body is refused" 4 limit
+    | .error (.protocol (.wire other)) =>
+        reporter.fail "std buffered bound: over-limit body is refused"
+          s!"expected .bodyTooLarge 4, got wire {reprStr other}"
+    | .error error =>
+        reporter.fail "std buffered bound: over-limit body is refused"
+          s!"expected .bodyTooLarge 4, got {reprStr error}"
 
 private partial def drain (config : TransportStd.Config)
     (stream : Blob.Stream Blob.Transport.Std.StdM) (pieces : Array String) :
@@ -284,7 +320,9 @@ def run (args : List String) : IO UInt32 := do
     | some path => pure path
     | none => throw (IO.userError "usage: blob-transport-std-check <path to tests/peer peer>")
   let reporter ← Reporter.new
+  let boundedPeer ← compileBoundedPeer executable
   checkBuffered reporter executable
+  checkBounded reporter boundedPeer
   checkChunked reporter executable
   checkPut reporter executable
   checkDeadline reporter executable

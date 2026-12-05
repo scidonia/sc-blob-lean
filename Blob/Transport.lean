@@ -42,10 +42,18 @@ structure Stream (m : Type → Type) where
   close : m Unit
 
 /-- One runtime's ability to carry an HTTP exchange. `buffered` is for operations whose body is
-small enough to assemble (listings, errors, completion responses); `streaming` is for object
-reads and writes whose body must not be. -/
+small enough to assemble (listings, errors, completion responses) and enforces the runtime's
+configured assembled-body bound; `streaming` is for object reads and writes whose body must not
+be. -/
 class Transport (m : Type → Type) [Monad m] where
+  /-- Send the request and assemble the whole response. The runtime's configuration bounds the
+  assembled body at `Http.Wire.Limits.maxBodyBytes`, 1 MiB (1,048,576 octets) by default; a piece
+  that would take the body past the bound is refused as `TransportError.protocol (.wire
+  (.bodyTooLarge limit))` before it is retained, so no partial response is returned. The bound
+  covers every buffered response, including a listing and an error body. -/
   buffered : Http.Request → m (Except TransportError Http.Response)
+  /-- Send the request and return the response head with its body unassembled. No assembled-body
+  bound applies; the caller reads body pieces through `Stream.next`. -/
   streaming : Http.Request → m (Except TransportError (Stream m))
 
 /-- One signing client. It carries the endpoint, the credential, and the clock effect; an

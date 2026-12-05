@@ -36,6 +36,14 @@ channel because releasing the carrier is an adapter operation.
 anchor, and ALPN offer. `TransportLeanin.Controls` carries the caller's hooks and clock, the stop
 handle, and `readDeadline`.
 
+`TransportLeanin.Config.limits.maxBodyBytes` bounds the body a `buffered` exchange assembles; its
+default is 1 MiB (1,048,576 octets). A piece that would take the assembled body past that bound is
+refused with the wire's typed `Http.Wire.WireError.bodyTooLarge limit`, surfaced as
+`Blob.TransportError.protocol (.wire (.bodyTooLarge limit))`, before the piece is retained. The
+call returns that failure rather than a partial `Http.Response`, and the bound covers every
+buffered response, including a listing and an error body. The streaming route does not assemble a
+body and applies no body bound.
+
 - `readDeadline` is a **relative bound on one carrier read**, not an exchange-wide budget. Time
   spent outside a carrier read does not count against the next read.
 - A stop and an expired read bound are separate engine inputs, so they surface as distinct seam
@@ -81,7 +89,7 @@ nix develop path:$PWD -c tests/transport/run.sh
 Run that command from the repository root.
 
 The LeanIn check prints one `PASS` or `FAIL` line per case and exits nonzero on a mismatch. It
-exercises a buffered response, a chunked stream with a trailer, a source-backed `PUT` with a
-declared length, a per-read deadline, a stop on a parked read, idempotent close, and
-failure-detail handling. The peer binds only `127.0.0.1`; no case resolves a name or contacts the
-public network.
+exercises a buffered response, a buffered response over the configured body bound, a chunked
+stream with a trailer, a source-backed `PUT` with a declared length, a per-read deadline, a stop
+on a parked read, idempotent close, and failure-detail handling. The peer binds only `127.0.0.1`;
+no case resolves a name or contacts the public network.
