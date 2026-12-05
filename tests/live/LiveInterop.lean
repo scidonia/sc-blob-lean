@@ -207,6 +207,51 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
       | .ok body => reporter.check "azure get body" (body == probeBody)
       | .error error => reporter.fail "azure get body" s!"{repr error}"
 
+  -- range read
+  match ← Blob.Azure.Client.getBlob client blob { range := some (0, 3) } with
+  | .ok result =>
+      match ← drain result.stream with
+      | .ok body => reporter.check "azure range 206" (result.status.code == 206 && body.size == 4)
+      | .error error => reporter.fail "azure range body" s!"{repr error}"
+  | .error error => reporter.fail "azure range" s!"{repr error}"
+
+  -- conditionals: ETag match -> 304, wrong If-Match -> 412
+  match ← Blob.Azure.Client.getBlob client blob with
+  | .error error => reporter.fail "azure etag" s!"{repr error}"
+  | .ok full =>
+      match ← drain full.stream with
+      | .error error => reporter.fail "azure etag read" s!"{repr error}"
+      | .ok _ =>
+          match full.metadata.etag with
+          | none => reporter.fail "azure etag" "no ETag"
+          | some tag =>
+              match ← Blob.Azure.Client.getBlob client blob { ifNoneMatch := some tag } with
+              | .ok notModified =>
+                  match ← drain notModified.stream with
+                  | .ok body => reporter.check "azure if-none-match 304" (notModified.status.code == 304 && body.size == 0)
+                  | .error error => reporter.fail "azure if-none-match read" s!"{repr error}"
+              | .error error => reporter.fail "azure if-none-match" s!"{repr error}"
+              match ← Blob.Azure.Client.getBlob client blob { ifMatch := some "\"wrong-etag\"" } with
+              | .error (.status status) => reporter.check "azure if-match 412" (status.code == 412)
+              | .error (.service status response) =>
+                  reporter.check "azure if-match 412" (status.code == 412 && response.code == "ConditionNotMet")
+              | .error other => reporter.fail "azure if-match" s!"{repr other}"
+              | .ok _ => reporter.fail "azure if-match" "unexpected success"
+
+  -- metadata round trip
+  let metaBlob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/meta.txt" }
+  match ← Blob.Azure.Client.putBlob client metaBlob probeBody
+      { contentType := some "text/plain", metadata := #[("probe", "one")] } with
+  | .error error => reporter.fail "azure metadata put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.Azure.Client.headBlob client metaBlob with
+      | .ok metadata =>
+          reporter.check "azure metadata round trip"
+            (metadata.userMetadata.any fun pair => pair.1 == "probe" && pair.2 == "one")
+          reporter.check "azure metadata content type" (metadata.contentType == some "text/plain")
+      | .error error => reporter.fail "azure metadata head" s!"{repr error}"
+  let _ ← Blob.Azure.Client.deleteBlob client metaBlob
+
   match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
   | .ok page => reporter.check "azure list containers" (page.containers.any fun c => c.name == "interop")
   | .error error => reporter.fail "azure list containers" s!"{repr error}"

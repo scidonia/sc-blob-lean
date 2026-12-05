@@ -974,20 +974,57 @@ private partial def readStreamBody {m : Type → Type} [Monad m] (serviceSas : B
 
 /-! ## Blob operations -/
 
-/-- `GET` a blob. The head is available on success and the body is a live stream. A non-success
-status is drained, decoded, and returned as a typed service failure. -/
+/-- The optional headers a `GET Blob` carries. The range is inclusive; the conditionals use the
+standard HTTP spellings. -/
+structure GetBlobOptions where
+  range : Option (Nat × Nat) := none
+  ifMatch : Option String := none
+  ifNoneMatch : Option String := none
+  ifModifiedSince : Option Nat := none
+  ifUnmodifiedSince : Option Nat := none
+deriving Repr
+
+/-- The optional headers a `PUT Blob` carries. A metadata name is the suffix after `x-ms-meta-`;
+the prefix is added here. -/
+structure PutBlobOptions where
+  contentType : Option String := none
+  metadata : Array (String × String) := #[]
+deriving Repr
+
+private def getBlobHeaders (options : GetBlobOptions) : Array (String × String) := Id.run do
+  let mut headers : Array (String × String) := #[]
+  match options.range with
+  | some (first, last) => headers := headers.push ("x-ms-range", s!"bytes={first}-{last}")
+  | none => pure ()
+  match options.ifMatch with
+  | some value => headers := headers.push ("If-Match", value)
+  | none => pure ()
+  match options.ifNoneMatch with
+  | some value => headers := headers.push ("If-None-Match", value)
+  | none => pure ()
+  match options.ifModifiedSince with
+  | some epoch => headers := headers.push ("If-Modified-Since", (Http.Time.rfc1123 epoch).getD "")
+  | none => pure ()
+  match options.ifUnmodifiedSince with
+  | some epoch => headers := headers.push ("If-Unmodified-Since", (Http.Time.rfc1123 epoch).getD "")
+  | none => pure ()
+  pure headers
+
+/-- `GET` a blob. The head is available on success and the body is a live stream; a `304` answer
+to a conditional read is also a success, with an empty body. A non-success status is drained,
+decoded, and returned as a typed service failure. -/
 def getBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
-    (blob : BlobRef) : m (Except Failure (GetResult m)) := do
+    (blob : BlobRef) (options : GetBlobOptions := {}) : m (Except Failure (GetResult m)) := do
   match blobPlan client blob with
   | .error failure => pure (.error failure)
   | .ok plan =>
-      match buildRequest .get plan.url #[] with
+      match buildRequest .get plan.url (getBlobHeaders options) with
       | .error failure => pure (.error failure)
       | .ok request =>
           match ← sendStreaming client plan.mode request with
           | .error failure => pure (.error failure)
           | .ok stream =>
-              if isSuccess stream.response.status then
+              if isSuccess stream.response.status || stream.response.status.code == 304 then
                 pure (.ok
                   { status := stream.response.status
                     metadata := metadataOfHeaders stream.response.headers
@@ -1029,12 +1066,19 @@ def headBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m
 /-- `PUT` a blob in one request. The body is carried whole, and `Content-Length` names its exact
 byte count. -/
 def putBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
-    (blob : BlobRef) (body : ByteArray) : m (Except Failure Unit) := do
+    (blob : BlobRef) (body : ByteArray) (options : PutBlobOptions := {}) :
+    m (Except Failure Unit) := do
   match blobPlan client blob with
   | .error failure => pure (.error failure)
   | .ok plan =>
-      match buildRequest .put plan.url
-          #[("x-ms-blob-type", "BlockBlob"), contentLengthHeader body.size] body with
+      let mut headers : Array (String × String) :=
+        #[("x-ms-blob-type", "BlockBlob"), contentLengthHeader body.size]
+      match options.contentType with
+      | some value => headers := headers.push ("Content-Type", value)
+      | none => pure ()
+      for (name, value) in options.metadata do
+        headers := headers.push ("x-ms-meta-" ++ name, value)
+      match buildRequest .put plan.url headers body with
       | .error failure => pure (.error failure)
       | .ok request =>
           match ← sendBuffered client plan.mode request with
