@@ -12,3 +12,4 @@ lake-packages/
 *.swp
 *.swo
 *~
+.env
