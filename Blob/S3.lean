@@ -115,6 +115,14 @@ def putObject (endpoint : Endpoint) (object : ObjectRef) (body : ByteArray)
 def deleteObject (endpoint : Endpoint) (object : ObjectRef) : Except String Request :=
   buildRequest .delete (objectUrl endpoint object) #[] .empty
 
+/-- `PUT` a copy from `source` to `target` in the same bucket. S3 names the source by
+`x-amz-copy-source` and copies synchronously. -/
+def copyObject (endpoint : Endpoint) (source target : ObjectRef) : Except String Request :=
+  buildRequest .put (objectUrl endpoint target)
+    #[("x-amz-copy-source",
+        "/" ++ Http.encodePathSegment source.bucket ++ "/" ++ Http.encodePath source.key)]
+    .empty
+
 /-- `GET /?list-type=2` on the bucket. -/
 structure ListOptions where
   keyPrefix : Option String := none

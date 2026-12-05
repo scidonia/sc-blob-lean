@@ -282,6 +282,24 @@ def putObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : Ob
         | .error failure => pure (.error failure)
         | .ok _ => pure (.ok ())
 
+/-- `PUT` a copy from `source` to `target` in the same bucket. S3 copies synchronously; a 2xx
+answer is the whole outcome. -/
+def copyObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (source target : ObjectRef) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.copyObject client.endpoint source target with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
+
 /-- `DELETE` an object. S3 reports success for an absent key, so a 2xx answer is the whole
 outcome. -/
 def deleteObject (client : Blob.Client m) [Monad m] [Blob.Transport m]

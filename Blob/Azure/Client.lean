@@ -1085,6 +1085,23 @@ def putBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
           | .error failure => pure (.error failure)
           | .ok _ => pure (.ok ())
 
+/-- `PUT` a copy of `source` to `target`. The source is named by `x-ms-copy-source`; the supplied
+SAS query authenticates that read. Azure copies asynchronously: the accepted answer carries a
+copy id, and progress is observed through `HEAD` (`x-ms-copy-status`). -/
+def copyBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
+    (source target : BlobRef) (sourceSas : String) : m (Except Failure Unit) := do
+  match blobPlan client target with
+  | .error failure => pure (.error failure)
+  | .ok plan =>
+      let sourceUrl := (blobUrl client.endpoint source).render
+      let copySource := sourceUrl ++ "?" ++ sourceSas
+      match buildRequest .put plan.url #[("x-ms-copy-source", copySource)] with
+      | .error failure => pure (.error failure)
+      | .ok request =>
+          match ← sendBuffered client plan.mode request with
+          | .error failure => pure (.error failure)
+          | .ok _ => pure (.ok ())
+
 /-- `DELETE` a blob. A 2xx answer is the whole outcome; an absent blob is the provider's typed
 error, not this module's guess. -/
 def deleteBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)

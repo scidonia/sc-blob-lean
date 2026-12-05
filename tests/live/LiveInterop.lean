@@ -148,6 +148,16 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .ok url => reporter.check s!"{provider} presign put" (url.render.contains "X-Amz-Signature=")
   | .error error => reporter.fail s!"{provider} presign put" s!"{repr error}"
 
+  -- copy: synchronous on the S3-compatible surface
+  let copyTarget : Blob.S3.ObjectRef := { bucket, key := "live-interop/copy.txt" }
+  match ← Blob.S3.Object.copyObject client obj copyTarget with
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client copyTarget with
+      | .ok _ => reporter.pass s!"{provider} copy"
+      | .error error => reporter.fail s!"{provider} copy head" s!"{repr error}"
+  | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client copyTarget
+
   -- DELETE
   match ← Blob.S3.Object.deleteObject client obj with
   | .ok () => reporter.pass s!"{provider} delete"
@@ -252,6 +262,26 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
       | .error error => reporter.fail "azure metadata head" s!"{repr error}"
   let _ ← Blob.Azure.Client.deleteBlob client metaBlob
 
+
+  -- copy: asynchronous; source read is authorized by a service SAS
+  let copyTarget : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/copy.txt" }
+  let copyEpoch ← wallSeconds
+  let copyExpiry := toString (copyEpoch + 600)
+  match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
+      { signedPermissions := "r", signedStart := "", signedExpiry := copyExpiry } with
+  | .error error => reporter.fail "azure copy source sas" s!"{repr error}"
+  | .ok sas =>
+      let rendered := Blob.Azure.Client.SasUrl.render sas
+      let query := match rendered.splitOn "?" with
+        | _ :: rest => String.intercalate "?" rest
+        | [] => ""
+      match ← Blob.Azure.Client.copyBlob client blob copyTarget query with
+      | .ok () =>
+          match ← Blob.Azure.Client.headBlob client copyTarget with
+          | .ok _ => reporter.pass "azure copy"
+          | .error error => reporter.fail "azure copy head" s!"{repr error}"
+      | .error error => reporter.fail "azure copy" s!"{repr error}"
+  let _ ← Blob.Azure.Client.deleteBlob client copyTarget
   match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
   | .ok page => reporter.check "azure list containers" (page.containers.any fun c => c.name == "interop")
   | .error error => reporter.fail "azure list containers" s!"{repr error}"
