@@ -282,6 +282,57 @@ def putObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : Ob
         | .error failure => pure (.error failure)
         | .ok _ => pure (.ok ())
 
+/-- `PUT ?tagging`: replace an object's tag set. A 2xx answer is the whole outcome. -/
+def putObjectTagging (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (object : ObjectRef) (tags : Array (String × String)) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.putObjectTagging client.endpoint object tags with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
+
+/-- `GET ?tagging`: read an object's tag document verbatim. -/
+def getObjectTagging (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (object : ObjectRef) : m (Except Failure ByteArray) := do
+  let timestamp ← client.clock
+  match Blob.S3.getObjectTagging client.endpoint object with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok response.body)
+
+/-- `POST ?delete`: delete several keys in one request. -/
+def deleteObjects (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (bucket : String) (keys : Array String) : m (Except Failure Unit) := do
+  let timestamp ← client.clock
+  match Blob.S3.deleteObjects client.endpoint bucket keys with
+  | .error detail => pure (.error (.build detail))
+  | .ok request =>
+      match signRequest client timestamp request false with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
+
 /-- `PUT` a copy from `source` to `target` in the same bucket. S3 copies synchronously; a 2xx
 answer is the whole outcome. -/
 def copyObject (client : Blob.Client m) [Monad m] [Blob.Transport m]

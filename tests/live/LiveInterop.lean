@@ -170,6 +170,33 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client copyTarget
 
+  -- object tags
+  let tagObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/tags.txt" }
+  match ← Blob.S3.Object.putObject client tagObj (.bytes probeBody) with
+  | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.putObjectTagging client tagObj #[("probe", "one")] with
+      | .ok () =>
+          match ← Blob.S3.Object.getObjectTagging client tagObj with
+          | .ok body =>
+              let text := (String.fromUTF8? body).getD ""
+              reporter.check s!"{provider} tags round trip" (text.contains "probe" && text.contains "one")
+          | .error error => reporter.fail s!"{provider} tags get" s!"{repr error}"
+      | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client tagObj
+
+  -- multi-object delete
+  let d1 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/a.txt" }
+  let d2 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/b.txt" }
+  for key in #[d1, d2] do
+    let _ ← Blob.S3.Object.putObject client key (.bytes probeBody)
+  match ← Blob.S3.Object.deleteObjects client bucket #[d1.key, d2.key] with
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client d1 with
+      | .error _ => reporter.pass s!"{provider} delete many"
+      | .ok _ => reporter.fail s!"{provider} delete many" "object still present"
+  | .error error => reporter.fail s!"{provider} delete many" s!"{repr error}"
+
   -- DELETE
   match ← Blob.S3.Object.deleteObject client obj with
   | .ok () => reporter.pass s!"{provider} delete"
