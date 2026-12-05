@@ -115,6 +115,30 @@ def putObject (endpoint : Endpoint) (object : ObjectRef) (body : ByteArray)
 def deleteObject (endpoint : Endpoint) (object : ObjectRef) : Except String Request :=
   buildRequest .delete (objectUrl endpoint object) #[] .empty
 
+/-- `HEAD /<bucket>`: whether the bucket exists and the caller may access it. -/
+def headBucket (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .head (bucketUrl endpoint bucket) #[] .empty
+
+/-- `GET /<bucket>?location`: the bucket's region constraint. -/
+def getBucketLocation (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .get (withParams (bucketUrl endpoint bucket) #[("location", "")]) #[] .empty
+
+/-- `PUT /<bucket>`: create a bucket. -/
+def createBucket (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .put (bucketUrl endpoint bucket) #[] .empty
+
+/-- `DELETE /<bucket>`: delete an empty bucket. -/
+def deleteBucket (endpoint : Endpoint) (bucket : String) : Except String Request :=
+  buildRequest .delete (bucketUrl endpoint bucket) #[] .empty
+
+/-- `PUT` a copy from `source` to `target` in the same bucket. S3 names the source by
+`x-amz-copy-source` and copies synchronously. -/
+def copyObject (endpoint : Endpoint) (source target : ObjectRef) : Except String Request :=
+  buildRequest .put (objectUrl endpoint target)
+    #[("x-amz-copy-source",
+        "/" ++ Http.encodePathSegment source.bucket ++ "/" ++ Http.encodePath source.key)]
+    .empty
+
 /-- `GET /?list-type=2` on the bucket. -/
 structure ListOptions where
   keyPrefix : Option String := none
@@ -141,6 +165,24 @@ def listObjectsV2 (endpoint : Endpoint) (bucket : String)
   pairs := pushSome pairs "start-after" options.startAfter
   pairs := pushSome pairs "max-keys" (options.maxKeys.map toString)
   if options.fetchOwner then pairs := pairs.push ("fetch-owner", "true")
+  buildRequest .get (withParams (bucketUrl endpoint bucket) pairs) #[] .empty
+
+/-- The V1 listing request (no `list-type`), for providers that still answer it. -/
+def listObjectsV1 (endpoint : Endpoint) (bucket : String)
+    (options : ListOptions := {}) : Except String Request := do
+  let mut pairs : Array (String × String) := #[]
+  match options.keyPrefix with
+  | some value => pairs := pairs.push ("prefix", value)
+  | none => pure ()
+  match options.delimiter with
+  | some value => pairs := pairs.push ("delimiter", value)
+  | none => pure ()
+  match options.continuationToken with
+  | some value => pairs := pairs.push ("marker", value)
+  | none => pure ()
+  match options.maxKeys with
+  | some value => pairs := pairs.push ("max-keys", toString value)
+  | none => pure ()
   buildRequest .get (withParams (bucketUrl endpoint bucket) pairs) #[] .empty
 
 /-- List the buckets the credential can see. AWS S3 and the S3-compatible providers that
@@ -183,6 +225,38 @@ def xmlEscape (text : String) : String :=
     | '"' => "&quot;"
     | '\'' => "&apos;"
     | other => String.singleton other)
+
+/-- The `<Tagging>` body for an object. Keys and values are escaped once. -/
+def taggingBody (tags : Array (String × String)) : String := Id.run do
+  let mut body := "<Tagging><TagSet>"
+  for (key, value) in tags do
+    body := body ++ "<Tag><Key>" ++ xmlEscape key ++ "</Key><Value>" ++ xmlEscape value ++ "</Value></Tag>"
+  pure (body ++ "</TagSet></Tagging>")
+
+/-- `PUT ?tagging` on an object. -/
+def putObjectTagging (endpoint : Endpoint) (object : ObjectRef)
+    (tags : Array (String × String)) : Except String Request :=
+  let body := (taggingBody tags).toUTF8
+  buildRequest .put (withParams (objectUrl endpoint object) #[("tagging", "")])
+    #[("Content-Type", "application/xml")] body
+
+/-- `GET ?tagging` on an object. -/
+def getObjectTagging (endpoint : Endpoint) (object : ObjectRef) : Except String Request :=
+  buildRequest .get (withParams (objectUrl endpoint object) #[("tagging", "")]) #[] .empty
+
+/-- The `<Delete>` body for a multi-object delete. -/
+def deleteObjectsBody (keys : Array String) : String := Id.run do
+  let mut body := "<Delete>"
+  for key in keys do
+    body := body ++ "<Object><Key>" ++ xmlEscape key ++ "</Key></Object>"
+  pure (body ++ "</Delete>")
+
+/-- `POST ?delete` on a bucket: delete several objects in one request. -/
+def deleteObjects (endpoint : Endpoint) (bucket : String) (keys : Array String) :
+    Except String Request :=
+  let body := (deleteObjectsBody keys).toUTF8
+  buildRequest .post (withParams (bucketUrl endpoint bucket) #[("delete", "")])
+    #[("Content-Type", "application/xml")] body
 
 /-- The completion document: one `Part` per uploaded part, in the order supplied. S3 requires
 ascending part numbers; callers get that from the upload plan rather than from an accident of

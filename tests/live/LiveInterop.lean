@@ -1,0 +1,737 @@
+/-
+  Live provider interop.
+
+  Drives the ordinary S3 and Azure operations against real provider endpoints whose credentials
+  arrive through the environment. This is a manual, gated exercise: it is built and run by name,
+  never by `lake build` and never in CI.
+
+  - GCS: the XML/S3 API at storage.googleapis.com, SigV4 with an interoperability HMAC pair.
+  - R2: the S3 API at the account endpoint, SigV4 with an R2 access key.
+  - Azure: Blob Storage with Shared Key, and a blob service SAS rendered for the same blob.
+
+  Every operation prints PASS or FAIL. No credential, access key, secret, or signed URL text is
+  printed; the SAS check prints only whether the rendered link carries a signature.
+-/
+
+import Blob.S3
+import Blob.S3.Object
+import Blob.S3.List
+import Blob.S3.Multipart
+import Blob.S3.Presign
+import Blob.Azure.Client
+import Blob.Azure.Auth
+import BlobTransportStd
+import Http.Time
+
+open Blob (TransportError)
+open Blob.Transport.Std (StdM runStd)
+
+namespace LiveInterop
+
+/-- A small non-production probe payload. -/
+private def probeBody : ByteArray := "live-interop probe\n".toUTF8
+
+/-- One 5 MiB part for the multipart exercise (S3's minimum non-final part size). -/
+private def fiveMiB (ch : UInt8) : ByteArray :=
+  ByteArray.mk (Array.replicate (5 * 1024 * 1024) ch)
+
+/-! ## Reporting -/
+
+structure Reporter where
+  failures : IO.Ref Nat
+  total : IO.Ref Nat
+
+private def Reporter.pass (reporter : Reporter) (label : String) : StdM Unit := do
+  liftM (n := StdM) (reporter.total.modify (· + 1) : IO Unit)
+  liftM (n := StdM) (IO.println s!"PASS {label}")
+
+private def Reporter.fail (reporter : Reporter) (label detail : String) : StdM Unit := do
+  liftM (n := StdM) (reporter.total.modify (· + 1) : IO Unit)
+  liftM (n := StdM) (reporter.failures.modify (· + 1) : IO Unit)
+  liftM (n := StdM) (IO.println s!"FAIL {label}: {detail}")
+
+private def Reporter.check (reporter : Reporter) (label : String) (condition : Bool) : StdM Unit :=
+  if condition then reporter.pass label else reporter.fail label "the condition was false"
+
+private def Reporter.note (_reporter : Reporter) (text : String) : StdM Unit :=
+  liftM (n := StdM) (IO.println s!"NOTE {text}")
+
+/-! ## Environment -/
+
+private def getEnv (name : String) : StdM String := do
+  match ← liftM (IO.getEnv name) with
+  | some value => pure value
+  | none => liftM (IO.println s!"FAIL env {name}: missing"); pure ""
+
+private def pad (width : Nat) (n : Nat) : String :=
+  let text := toString n
+  if text.length >= width then text else String.ofList (List.replicate (width - text.length) '0') ++ text
+
+/-- Azure service-SAS expiry spelling: `YYYY-MM-DDTHH:MM:SSZ` at UTC. -/
+private def isoExpiry (epoch : Nat) : String :=
+  let stamp := Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt epoch)
+  let dt := Std.Time.DateTime.ofTimestamp stamp (Std.Time.TimeZone.ZoneRules.ofTimeZone Std.Time.TimeZone.UTC)
+  let pdt := Std.Time.DateTime.toPlainDateTime dt
+  s!"{pad 4 pdt.date.year.toInt.toNat}-{pad 2 pdt.date.month.toNat}-{pad 2 pdt.date.day.toNat}"
+    ++ s!"T{pad 2 pdt.time.hour.toNat}:{pad 2 pdt.time.minute.toNat}:{pad 2 pdt.time.second.toNat}Z"
+
+private def wallSeconds : StdM Nat := do
+  let ts ← liftM Std.Time.Timestamp.now
+  pure (Int.toNat ts.toSecondsSinceUnixEpoch.toInt)
+
+private def nowTs : StdM Blob.SigV4.Timestamp := do
+  let secs ← wallSeconds
+  match Blob.SigV4.Timestamp.ofEpoch? secs with
+  | some ts => pure ts
+  | none => pure { date := "19700101", time := "000000" }
+
+/-- Read a body stream to completion. -/
+private partial def drain (stream : Blob.Stream StdM) : StdM (Except TransportError ByteArray) := do
+  let rec loop (acc : ByteArray) : StdM (Except TransportError ByteArray) := do
+    match ← stream.next with
+    | .error error => pure (.error error)
+    | .ok none => pure (.ok acc)
+    | .ok (some piece) =>
+        match piece with
+        | .data chunk => loop (acc ++ chunk)
+        | _ => loop acc
+  loop ByteArray.empty
+
+/-! ## S3 providers (GCS XML, R2) -/
+
+private def s3Endpoint (host region : String) : Blob.S3.Endpoint :=
+  { scheme := "https", host, port := none, region, pathStyle := true, service := "s3" }
+
+private def s3Run (reporter : Reporter) (provider host region access secret bucket : String) :
+    StdM Unit := do
+  let endpoint := s3Endpoint host region
+  let credentials : Blob.SigV4.Credentials := { accessKeyId := access, secretAccessKey := secret }
+  let presignCredentials : Blob.S3.Presign.Credentials :=
+    Blob.S3.Presign.Credentials.of access secret
+  let client : Blob.Client StdM := { endpoint, credentials, clock := nowTs }
+  let obj : Blob.S3.ObjectRef := { bucket, key := "live-interop/probe.txt" }
+  let prefixOpts : Blob.S3.ListOptions := { keyPrefix := some "live-interop/" }
+
+  -- PUT
+  match ← Blob.S3.Object.putObject client obj (.bytes probeBody) with
+  | .ok () => reporter.pass s!"{provider} put"
+  | .error error => reporter.fail s!"{provider} put" s!"{repr error}"
+
+  -- HEAD
+  match ← Blob.S3.Object.headObject client obj with
+  | .ok metadata => reporter.pass s!"{provider} head ({metadata.etag})"
+  | .error error => reporter.fail s!"{provider} head" s!"{repr error}"
+
+  -- GET (read body)
+  match ← Blob.S3.Object.getObject client obj with
+  | .error error => reporter.fail s!"{provider} get" s!"{repr error}"
+  | .ok result =>
+      match ← drain result.stream with
+      | .ok body => reporter.check s!"{provider} get body" (body == probeBody)
+      | .error error => reporter.fail s!"{provider} get body" s!"{repr error}"
+
+  -- List with prefix
+  match ← Blob.S3.List.listObjectsV2 client bucket prefixOpts with
+  | .ok page =>
+      reporter.check s!"{provider} list prefix" (page.objects.any fun o => o.key == obj.key)
+  | .error error => reporter.fail s!"{provider} list prefix" s!"{repr error}"
+
+  -- Multipart: two parts, complete
+  match ← Blob.S3.Multipart.createMultipartUpload client obj with
+  | .error error => reporter.fail s!"{provider} multipart create" s!"{repr error}"
+  | .ok uploadId =>
+      match ← Blob.S3.Multipart.uploadPart client obj uploadId 1 (.bytes (fiveMiB 0x61)) with
+      | .error error => reporter.fail s!"{provider} multipart part1" s!"{repr error}"
+      | .ok etag1 =>
+          match ← Blob.S3.Multipart.uploadPart client obj uploadId 2 (.bytes (fiveMiB 0x62)) with
+          | .error error => reporter.fail s!"{provider} multipart part2" s!"{repr error}"
+          | .ok etag2 =>
+              match ← Blob.S3.Multipart.completeMultipartUpload client obj uploadId
+                  #[(1, etag1), (2, etag2)] with
+              | .ok () => reporter.pass s!"{provider} multipart complete"
+              | .error error => reporter.fail s!"{provider} multipart complete" s!"{repr error}"
+
+  -- Presign GET and PUT (signing only; no signed URL text printed)
+  let epoch ← wallSeconds
+  match Blob.S3.Presign.presignGet endpoint obj presignCredentials epoch 600 #[] with
+  | .ok url => reporter.check s!"{provider} presign get" (url.render.contains "X-Amz-Signature=")
+  | .error error => reporter.fail s!"{provider} presign get" s!"{repr error}"
+  match Blob.S3.Presign.presignPut endpoint obj presignCredentials epoch 600 #[] with
+  | .ok url => reporter.check s!"{provider} presign put" (url.render.contains "X-Amz-Signature=")
+  | .error error => reporter.fail s!"{provider} presign put" s!"{repr error}"
+
+  -- copy: synchronous on the S3-compatible surface
+  let copyTarget : Blob.S3.ObjectRef := { bucket, key := "live-interop/copy.txt" }
+  match ← Blob.S3.Object.copyObject client obj copyTarget with
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client copyTarget with
+      | .ok _ => reporter.pass s!"{provider} copy"
+      | .error error => reporter.fail s!"{provider} copy head" s!"{repr error}"
+  | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client copyTarget
+
+  -- bucket head, location, V1 listing, and temporary bucket lifecycle
+  match ← Blob.S3.Object.headBucket client bucket with
+  | .ok () => reporter.pass s!"{provider} head bucket"
+  | .error error => reporter.fail s!"{provider} head bucket" s!"{repr error}"
+  match ← Blob.S3.Object.getBucketLocation client bucket with
+  | .ok body =>
+      let text := (String.fromUTF8? body).getD ""
+      reporter.check s!"{provider} bucket location document" (text.contains "LocationConstraint")
+  | .error error => reporter.fail s!"{provider} bucket location" s!"{repr error}"
+  match ← Blob.S3.Object.listObjectsV1 client bucket { keyPrefix := some "live-interop/" } with
+  | .ok body =>
+      let text := (String.fromUTF8? body).getD ""
+      reporter.check s!"{provider} list V1 document" (text.contains "ListBucketResult")
+  | .error error => reporter.fail s!"{provider} list V1" s!"{repr error}"
+  let tempBucket := "live-interop-temp-" ++ provider
+  match ← Blob.S3.Object.createBucket client tempBucket with
+  | .ok () =>
+      match ← Blob.S3.Object.headBucket client tempBucket with
+      | .ok () => reporter.pass s!"{provider} create bucket"
+      | .error error => reporter.fail s!"{provider} create bucket head" s!"{repr error}"
+      match ← Blob.S3.Object.deleteBucket client tempBucket with
+      | .ok () => reporter.pass s!"{provider} delete bucket"
+      | .error error => reporter.fail s!"{provider} delete bucket" s!"{repr error}"
+  | .error error => reporter.fail s!"{provider} create bucket" s!"{repr error}"
+
+  -- object tags
+  let tagObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/tags.txt" }
+  match ← Blob.S3.Object.putObject client tagObj (.bytes probeBody) with
+  | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.putObjectTagging client tagObj #[("probe", "one")] with
+      | .ok () =>
+          match ← Blob.S3.Object.getObjectTagging client tagObj with
+          | .ok body =>
+              let text := (String.fromUTF8? body).getD ""
+              reporter.check s!"{provider} tags round trip" (text.contains "probe" && text.contains "one")
+          | .error error => reporter.fail s!"{provider} tags get" s!"{repr error}"
+      | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client tagObj
+
+  -- multi-object delete
+  let d1 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/a.txt" }
+  let d2 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/b.txt" }
+  for key in #[d1, d2] do
+    let _ ← Blob.S3.Object.putObject client key (.bytes probeBody)
+  match ← Blob.S3.Object.deleteObjects client bucket #[d1.key, d2.key] with
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client d1 with
+      | .error _ => reporter.pass s!"{provider} delete many"
+      | .ok _ => reporter.fail s!"{provider} delete many" "object still present"
+  | .error error => reporter.fail s!"{provider} delete many" s!"{repr error}"
+
+  -- DELETE
+  match ← Blob.S3.Object.deleteObject client obj with
+  | .ok () => reporter.pass s!"{provider} delete"
+  | .error error => reporter.fail s!"{provider} delete" s!"{repr error}"
+
+/-! ## Base64 (test-only) -/
+
+/-- Decode the standard RFC 4648 alphabet. Test scaffolding only: the Azure account key is
+base64 text, and the secret key consumes decoded octets. -/
+private def b64Value (c : Char) : Nat :=
+  if 'A' <= c && c <= 'Z' then c.toNat - 'A'.toNat
+  else if 'a' <= c && c <= 'z' then c.toNat - 'a'.toNat + 26
+  else if '0' <= c && c <= '9' then c.toNat - '0'.toNat + 52
+  else if c == '+' then 62
+  else if c == '/' then 63
+  else 0
+
+private def base64Decode (text : String) : ByteArray :=
+  let chars := text.toList.filter fun c => c != '=' && c != '\n' && c != '\r' && c != ' '
+  let rec go (acc : ByteArray) : List Char → ByteArray
+    | a :: b :: c :: d :: rest =>
+        let n := (b64Value a) <<< 18 ||| (b64Value b) <<< 12 ||| (b64Value c) <<< 6 ||| (b64Value d)
+        go (acc.push (n >>> 16).toUInt8 |>.push ((n >>> 8) &&& 0xff).toUInt8 |>.push (n &&& 0xff).toUInt8) rest
+    | a :: b :: c :: [] =>
+        let n := (b64Value a) <<< 18 ||| (b64Value b) <<< 12 ||| (b64Value c) <<< 6
+        acc.push (n >>> 16).toUInt8 |>.push ((n >>> 8) &&& 0xff).toUInt8
+    | a :: b :: [] =>
+        let n := (b64Value a) <<< 18 ||| (b64Value b) <<< 12
+        acc.push (n >>> 16).toUInt8
+    | _ => acc
+  go ByteArray.empty chars
+
+/-! ## Azure -/
+
+private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
+  let endpoint : Blob.Azure.Client.Endpoint :=
+    { scheme := "https", host := account ++ ".blob.core.windows.net", port := none }
+  let credentials : Blob.Azure.Auth.Credentials :=
+    { accountName := account
+      accountKey := Blob.Azure.Auth.SecretKey.ofBytes (base64Decode key) }
+  let client : Blob.Azure.Client.Client StdM :=
+    { endpoint, auth := .sharedKey credentials, clock := wallSeconds }
+  let blob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/probe.txt" }
+
+  match ← Blob.Azure.Client.putBlob client blob probeBody with
+  | .ok () => reporter.pass "azure put"
+  | .error error => reporter.fail "azure put" s!"{repr error}"
+
+  match ← Blob.Azure.Client.headBlob client blob with
+  | .ok metadata => reporter.pass s!"azure head ({metadata.etag})"
+  | .error error => reporter.fail "azure head" s!"{repr error}"
+
+  match ← Blob.Azure.Client.getBlob client blob with
+  | .error error => reporter.fail "azure get" s!"{repr error}"
+  | .ok result =>
+      match ← drain result.stream with
+      | .ok body => reporter.check "azure get body" (body == probeBody)
+      | .error error => reporter.fail "azure get body" s!"{repr error}"
+
+  -- range read
+  match ← Blob.Azure.Client.getBlob client blob { range := some (0, 3) } with
+  | .ok result =>
+      match ← drain result.stream with
+      | .ok body => reporter.check "azure range 206" (result.status.code == 206 && body.size == 4)
+      | .error error => reporter.fail "azure range body" s!"{repr error}"
+  | .error error => reporter.fail "azure range" s!"{repr error}"
+
+  -- conditionals: ETag match -> 304, wrong If-Match -> 412
+  match ← Blob.Azure.Client.getBlob client blob with
+  | .error error => reporter.fail "azure etag" s!"{repr error}"
+  | .ok full =>
+      match ← drain full.stream with
+      | .error error => reporter.fail "azure etag read" s!"{repr error}"
+      | .ok _ =>
+          match full.metadata.etag with
+          | none => reporter.fail "azure etag" "no ETag"
+          | some tag =>
+              match ← Blob.Azure.Client.getBlob client blob { ifNoneMatch := some tag } with
+              | .ok notModified =>
+                  match ← drain notModified.stream with
+                  | .ok body => reporter.check "azure if-none-match 304" (notModified.status.code == 304 && body.size == 0)
+                  | .error error => reporter.fail "azure if-none-match read" s!"{repr error}"
+              | .error error => reporter.fail "azure if-none-match" s!"{repr error}"
+              match ← Blob.Azure.Client.getBlob client blob { ifMatch := some "\"wrong-etag\"" } with
+              | .error (.status status) => reporter.check "azure if-match 412" (status.code == 412)
+              | .error (.service status response) =>
+                  reporter.check "azure if-match 412" (status.code == 412 && response.code == "ConditionNotMet")
+              | .error other => reporter.fail "azure if-match" s!"{repr other}"
+              | .ok _ => reporter.fail "azure if-match" "unexpected success"
+
+  -- metadata round trip
+  let metaBlob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/meta.txt" }
+  match ← Blob.Azure.Client.putBlob client metaBlob probeBody
+      { contentType := some "text/plain", metadata := #[("probe", "one")] } with
+  | .error error => reporter.fail "azure metadata put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.Azure.Client.headBlob client metaBlob with
+      | .ok metadata =>
+          reporter.check "azure metadata round trip"
+            (metadata.userMetadata.any fun pair => pair.1 == "probe" && pair.2 == "one")
+          reporter.check "azure metadata content type" (metadata.contentType == some "text/plain")
+      | .error error => reporter.fail "azure metadata head" s!"{repr error}"
+  let _ ← Blob.Azure.Client.deleteBlob client metaBlob
+
+
+  -- copy: asynchronous; source read is authorized by a service SAS
+  let copyTarget : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/copy.txt" }
+  let copyEpoch ← wallSeconds
+  let copyExpiry := isoExpiry (copyEpoch + 600)
+  match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
+      { signedPermissions := "r", signedStart := "", signedExpiry := copyExpiry } with
+  | .error error => reporter.fail "azure copy source sas" s!"{repr error}"
+  | .ok sas =>
+      let rendered := Blob.Azure.Client.SasUrl.render sas
+      let query := match rendered.splitOn "?" with
+        | _ :: rest => String.intercalate "?" rest
+        | [] => ""
+      match ← Blob.Azure.Client.copyBlob client blob copyTarget query with
+      | .ok () =>
+          match ← Blob.Azure.Client.headBlob client copyTarget with
+          | .ok _ => reporter.pass "azure copy"
+          | .error error => reporter.fail "azure copy head" s!"{repr error}"
+      | .error error => reporter.fail "azure copy" s!"{repr error}"
+  let _ ← Blob.Azure.Client.deleteBlob client copyTarget
+  match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
+  | .ok page => reporter.check "azure list containers" (page.containers.any fun c => c.name == "interop")
+  | .error error => reporter.fail "azure list containers" s!"{repr error}"
+
+  -- Block upload: two blocks then commit
+  let blocks : Array Blob.Azure.Client.Block :=
+    #[{ id := "YmxvY2sx", data := probeBody }, { id := "YmxvY2sy", data := probeBody }]
+  match ← Blob.Azure.Client.uploadBlocks client { container := "interop", blob := "live-interop/blocks.txt" } blocks with
+  | .ok () => reporter.pass "azure block upload"
+  | .error error => reporter.fail "azure block upload" s!"{repr error}"
+
+  -- Service SAS render (no URL text printed)
+  let epoch ← wallSeconds
+  let expiry := isoExpiry (epoch + 600)
+  match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
+      { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
+  | .ok sas => reporter.check "azure service sas" ((Blob.Azure.Client.SasUrl.render sas).contains "sig=")
+  | .error error => reporter.fail "azure service sas" s!"{repr error}"
+
+  match ← Blob.Azure.Client.deleteBlob client blob with
+  | .ok () => reporter.pass "azure delete"
+  | .error error => reporter.fail "azure delete" s!"{repr error}"
+
+  -- absent blob semantics
+  let missingBlob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/missing.txt" }
+  match ← Blob.Azure.Client.getBlob client missingBlob with
+  | .error (.status status) => reporter.check "azure get missing 404" (status.code == 404)
+  | .error (.service status response) =>
+      reporter.check "azure get missing 404" (status.code == 404 && response.code == "BlobNotFound")
+  | .error other => reporter.fail "azure get missing" s!"{repr other}"
+  | .ok _ => reporter.fail "azure get missing" "unexpected success"
+  match ← Blob.Azure.Client.headBlob client missingBlob with
+  | .error (.status status) => reporter.check "azure head missing 404" (status.code == 404)
+  | .error other => reporter.fail "azure head missing" s!"{repr other}"
+  | .ok _ => reporter.fail "azure head missing" "unexpected success"
+  match ← Blob.Azure.Client.deleteBlob client missingBlob with
+  | .error (.status status) => reporter.check "azure delete missing 404" (status.code == 404)
+  | .error other => reporter.fail "azure delete missing" s!"{repr other}"
+  | .ok () => reporter.note "azure delete missing 204"
+
+  -- container lifecycle (temporary)
+  let tempContainer := "live-interop-temp"
+  match ← Blob.Azure.Client.createContainer client tempContainer with
+  | .ok () => reporter.pass "azure container create"
+  | .error error => reporter.fail "azure container create" s!"{repr error}"
+  match ← Blob.Azure.Client.deleteContainer client tempContainer with
+  | .ok () => reporter.pass "azure container delete"
+  | .error error => reporter.fail "azure container delete" s!"{repr error}"
+
+  -- list containers prefix
+  match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
+  | .ok page => reporter.check "azure list prefix" (page.containers.any fun c => c.name == "interop")
+  | .error error => reporter.fail "azure list prefix" s!"{repr error}"
+
+  -- service SAS actually honoured (render, parse, GET)
+  let epoch ← wallSeconds
+  let expiry := isoExpiry (epoch + 600)
+  match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
+      { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
+  | .error error => reporter.fail "azure sas live sign" s!"{repr error}"
+  | .ok sas =>
+      match Http.Url.parse? (Blob.Azure.Client.SasUrl.render sas) with
+      | none => reporter.fail "azure sas live parse" "unparseable URL"
+      | some parsed =>
+          let request : Http.Request := { method := .get, url := parsed, headers := #[], body := ByteArray.empty }
+          match ← Blob.Transport.buffered request with
+          | .ok response => reporter.check "azure sas live get" (response.status.code == 200)
+          | .error cause => reporter.fail "azure sas live get" s!"{repr cause}"
+
+
+/-- Semantic edges the happy-path matrix does not reach: absent objects, conditionals, range
+reads, metadata, and listing boundaries. -/
+private def s3Edges (reporter : Reporter) (provider host region access secret bucket : String) :
+    StdM Unit := do
+  let endpoint := s3Endpoint host region
+  let credentials : Blob.SigV4.Credentials := { accessKeyId := access, secretAccessKey := secret }
+  let client : Blob.Client StdM := { endpoint, credentials, clock := nowTs }
+  let edgeBody : ByteArray := "live-interop edge payload 0123456789\n".toUTF8
+
+  -- absent object
+  let missing : Blob.S3.ObjectRef := { bucket, key := "live-interop/missing.txt" }
+  match ← Blob.S3.Object.getObject client missing with
+  | .error (.service response) => reporter.pass s!"{provider} get missing ({response.code})"
+  | .error other => reporter.fail s!"{provider} get missing" s!"{repr other}"
+  | .ok _ => reporter.fail s!"{provider} get missing" "unexpected success"
+  match ← Blob.S3.Object.headObject client missing with
+  | .error _ => reporter.pass s!"{provider} head missing (typed failure)"
+  | .ok _ => reporter.fail s!"{provider} head missing" "unexpected success"
+  match ← Blob.S3.Object.deleteObject client missing with
+  | .ok () => reporter.pass s!"{provider} delete missing (idempotent)"
+  | .error error => reporter.fail s!"{provider} delete missing" s!"{repr error}"
+
+  -- conditional and range
+  let cond : Blob.S3.ObjectRef := { bucket, key := "live-interop/conditional.txt" }
+  match ← Blob.S3.Object.putObject client cond (.bytes edgeBody) with
+  | .error error => reporter.fail s!"{provider} conditional put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.getObject client cond with
+      | .error error => reporter.fail s!"{provider} conditional etag" s!"{repr error}"
+      | .ok first =>
+          match ← drain first.stream with
+          | .error error => reporter.fail s!"{provider} conditional first read" s!"{repr error}"
+          | .ok _ =>
+              match first.metadata.etag with
+              | none => reporter.fail s!"{provider} conditional etag" "no ETag"
+              | some tag =>
+                  match ← Blob.S3.Object.getObject client cond { ifNoneMatch := some tag } with
+                  | .ok result =>
+                      match ← drain result.stream with
+                      | .ok body => reporter.check s!"{provider} if-none-match 304" (result.status.code == 304 && body.size == 0)
+                      | .error error => reporter.fail s!"{provider} if-none-match read" s!"{repr error}"
+                  | .error error => reporter.fail s!"{provider} if-none-match" s!"{repr error}"
+                  match ← Blob.S3.Object.getObject client cond { ifMatch := some "\"wrong-etag\"" } with
+                  | .error (.service response) => reporter.check s!"{provider} if-match 412" (response.code == "PreconditionFailed")
+                  | .error other => reporter.fail s!"{provider} if-match" s!"{repr other}"
+                  | .ok _ => reporter.fail s!"{provider} if-match" "unexpected success"
+                  match ← Blob.S3.Object.getObject client cond { range := some (0, 9) } with
+                  | .ok result =>
+                      match ← drain result.stream with
+                      | .ok body => reporter.check s!"{provider} range 206" (result.status.code == 206 && body.size == 10)
+                      | .error error => reporter.fail s!"{provider} range read" s!"{repr error}"
+                  | .error error => reporter.fail s!"{provider} range" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client cond
+
+  -- metadata round trip
+  let metaObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/meta.txt" }
+  match ← Blob.S3.Object.putObject client metaObj (.bytes edgeBody)
+      { contentType := some "text/plain", metadata := #[("probe", "one")] } with
+  | .error error => reporter.fail s!"{provider} metadata put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client metaObj with
+      | .ok metadata =>
+          reporter.check s!"{provider} metadata round trip"
+            (metadata.userMetadata.any fun pair => pair.1 == "probe" && pair.2 == "one")
+          reporter.check s!"{provider} metadata content type" (metadata.contentType == some "text/plain")
+      | .error error => reporter.fail s!"{provider} metadata head" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client metaObj
+
+  -- listing boundaries and a special key
+  let specialKey := "live-interop/edge/space key+plus/ü.txt"
+  let special : Blob.S3.ObjectRef := { bucket, key := specialKey }
+  match ← Blob.S3.Object.putObject client special (.bytes edgeBody) with
+  | .error error => reporter.fail s!"{provider} special key put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.List.listObjectsV2 client bucket { keyPrefix := some "live-interop/edge/" } with
+      | .ok page => reporter.check s!"{provider} special key listed" (page.objects.any fun o => o.key == specialKey)
+      | .error error => reporter.fail s!"{provider} special key list" s!"{repr error}"
+      match ← Blob.S3.List.listObjectsV2 client bucket
+          { keyPrefix := some "live-interop/", delimiter := some "/" } with
+      | .ok page => reporter.note s!"{provider} delimiter page objects={page.objects.size}"
+      | .error error => reporter.fail s!"{provider} delimiter list" s!"{repr error}"
+      match ← Blob.S3.List.listObjectsV2 client bucket
+          { keyPrefix := some "live-interop/", maxKeys := some 1 } with
+      | .ok page =>
+          reporter.check s!"{provider} maxKeys 1" (page.objects.size == 1)
+          match page.nextContinuationToken with
+          | some token =>
+              match ← Blob.S3.List.listObjectsV2 client bucket
+                  { keyPrefix := some "live-interop/", maxKeys := some 1, continuationToken := some token } with
+              | .ok second => reporter.check s!"{provider} continuation page" (second.objects.size == 1)
+              | .error error => reporter.fail s!"{provider} continuation" s!"{repr error}"
+          | none => reporter.note s!"{provider} continuation absent (single page)"
+      | .error error => reporter.fail s!"{provider} maxKeys list" s!"{repr error}"
+      match ← Blob.S3.List.listObjectsV2 client bucket
+          { keyPrefix := some "live-interop/", startAfter := some specialKey } with
+      | .ok page => reporter.note s!"{provider} startAfter returns {page.objects.size} object(s)"
+      | .error error => reporter.fail s!"{provider} startAfter" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client special
+
+  -- missing bucket: resource-level 404 must stay distinct from object-level
+  let ghost : Blob.S3.ObjectRef := { bucket := "live-interop-missing-bucket", key := "probe" }
+  match ← Blob.S3.Object.getObject client ghost with
+  | .error (.service response) =>
+      if response.code == "NoSuchBucket" then
+        reporter.pass s!"{provider} missing bucket (NoSuchBucket)"
+      else
+        reporter.note s!"{provider} missing bucket code={response.code}"
+  | .error other => reporter.fail s!"{provider} missing bucket" s!"{repr other}"
+  | .ok _ => reporter.fail s!"{provider} missing bucket" "unexpected success"
+
+  -- delimiter must report a common prefix, not objects
+  let pageKeys : Array Blob.S3.ObjectRef :=
+    #[{ bucket, key := "live-interop/pages/a.txt" }, { bucket, key := "live-interop/pages/b.txt" }]
+  for key in pageKeys do
+    let _ ← Blob.S3.Object.putObject client key (.bytes edgeBody)
+  match ← Blob.S3.List.listObjectsV2 client bucket
+      { keyPrefix := some "live-interop/", delimiter := some "/" } with
+  | .ok page => reporter.check s!"{provider} delimiter common prefixes" (page.commonPrefixes.size >= 1)
+  | .error error => reporter.fail s!"{provider} delimiter" s!"{repr error}"
+
+  -- the page boundary contract: maxKeys=1 is truncated with a continuation token
+  match ← Blob.S3.List.listObjectsV2 client bucket
+      { keyPrefix := some "live-interop/pages/", maxKeys := some 1 } with
+  | .ok page =>
+      reporter.check s!"{provider} maxKeys truncated flag" page.isTruncated
+      reporter.check s!"{provider} maxKeys continuation token" page.nextContinuationToken.isSome
+  | .error error => reporter.fail s!"{provider} maxKeys boundary" s!"{repr error}"
+
+  -- date conditionals
+  let cond2 : Blob.S3.ObjectRef := { bucket, key := "live-interop/dates.txt" }
+  match ← Blob.S3.Object.putObject client cond2 (.bytes edgeBody) with
+  | .error error => reporter.fail s!"{provider} dates put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.getObject client cond2 { ifModifiedSince := some 0 } with
+      | .ok result =>
+          match ← drain result.stream with
+          | .ok _ => reporter.check s!"{provider} if-modified-since 200" (result.status.code == 200)
+          | .error error => reporter.fail s!"{provider} if-modified read" s!"{repr error}"
+      | .error error => reporter.fail s!"{provider} if-modified-since" s!"{repr error}"
+      match ← Blob.S3.Object.getObject client cond2 { ifUnmodifiedSince := some 0 } with
+      | .error (.service response) => reporter.check s!"{provider} if-unmodified-since 412" (response.code == "PreconditionFailed")
+      | .error other => reporter.fail s!"{provider} if-unmodified-since" s!"{repr other}"
+      | .ok _ => reporter.fail s!"{provider} if-unmodified-since" "unexpected success"
+  let _ ← Blob.S3.Object.deleteObject client cond2
+
+  -- empty object
+  let emptyObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/empty.bin" }
+  match ← Blob.S3.Object.putObject client emptyObj (.bytes ByteArray.empty) with
+  | .error error => reporter.fail s!"{provider} empty put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client emptyObj with
+      | .ok metadata => reporter.check s!"{provider} empty length" (metadata.contentLength == some 0)
+      | .error error => reporter.fail s!"{provider} empty head" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client emptyObj
+
+  -- metadata header case
+  let caseObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/case.txt" }
+  match ← Blob.S3.Object.putObject client caseObj (.bytes edgeBody)
+      { metadata := #[("Probe", "One")] } with
+  | .error error => reporter.fail s!"{provider} metadata case put" s!"{repr error}"
+  | .ok () =>
+      match ← Blob.S3.Object.headObject client caseObj with
+      | .ok metadata =>
+          reporter.check s!"{provider} metadata case normalized"
+            (metadata.userMetadata.any fun pair => pair.1 == "probe" && pair.2 == "One")
+      | .error error => reporter.fail s!"{provider} metadata case head" s!"{repr error}"
+  let _ ← Blob.S3.Object.deleteObject client caseObj
+
+/-- Surface differences beyond the object matrix: ListBuckets, addressing style, region scope,
+presigned links end-to-end, and multipart listing/abort. -/
+private def s3Surface (reporter : Reporter) (provider host region access secret bucket : String) :
+    StdM Unit := do
+  let endpoint := s3Endpoint host region
+  let credentials : Blob.SigV4.Credentials := { accessKeyId := access, secretAccessKey := secret }
+  let client : Blob.Client StdM := { endpoint, credentials, clock := nowTs }
+  let presignCredentials : Blob.S3.Presign.Credentials := Blob.S3.Presign.Credentials.of access secret
+
+  -- ListBuckets
+  match Blob.S3.listBuckets endpoint with
+  | .error detail => reporter.fail s!"{provider} list buckets build" detail
+  | .ok request =>
+      match client.sign request (← client.clock) with
+      | .error detail => reporter.fail s!"{provider} list buckets sign" detail
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => reporter.fail s!"{provider} list buckets" s!"{repr cause}"
+          | .ok response =>
+              if 200 ≤ response.status.code && response.status.code < 300 then
+                match Blob.S3.Xml.parseListAllMyBucketsResult response.body with
+                | .ok buckets =>
+                    reporter.check s!"{provider} list buckets contains bucket"
+                      (buckets.any fun b => b.name == bucket)
+                | .error error => reporter.fail s!"{provider} list buckets parse" s!"{repr error}"
+              else
+                reporter.note s!"{provider} list buckets refused ({response.status.code})"
+
+  -- virtual-host addressing
+  let vhostEndpoint : Blob.S3.Endpoint :=
+    { scheme := "https", host, region, pathStyle := false, service := "s3" }
+  let vhostClient : Blob.Client StdM := { endpoint := vhostEndpoint, credentials, clock := nowTs }
+  let vhostObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/vhost.txt" }
+  match ← Blob.S3.Object.putObject vhostClient vhostObj (.bytes probeBody) with
+  | .ok () =>
+      match ← Blob.S3.Object.headObject vhostClient vhostObj with
+      | .ok _ => reporter.pass s!"{provider} virtual-host put/head"
+      | .error error => reporter.fail s!"{provider} virtual-host head" s!"{repr error}"
+      let _ ← Blob.S3.Object.deleteObject vhostClient vhostObj
+  | .error error => reporter.fail s!"{provider} virtual-host put" s!"{repr error}"
+
+  -- wrong-region scope
+  let wrongEndpoint : Blob.S3.Endpoint :=
+    { scheme := "https", host, region := "us-east-1", pathStyle := true, service := "s3" }
+  let wrongClient : Blob.Client StdM := { endpoint := wrongEndpoint, credentials, clock := nowTs }
+  let wrongObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/wrong-region.txt" }
+  match ← Blob.S3.Object.putObject wrongClient wrongObj (.bytes probeBody) with
+  | .ok () =>
+      reporter.note s!"{provider} wrong region accepted"
+      let _ ← Blob.S3.Object.deleteObject wrongClient wrongObj
+  | .error (.service response) => reporter.note s!"{provider} wrong region refused ({response.code})"
+  | .error error => reporter.note s!"{provider} wrong region other ({repr error})"
+
+  -- presigned PUT then GET, end to end
+  let presigned : Blob.S3.ObjectRef := { bucket, key := "live-interop/presigned.txt" }
+  let epoch ← wallSeconds
+  match Blob.S3.Presign.presignPut endpoint presigned presignCredentials epoch 600 #[] with
+  | .error error => reporter.fail s!"{provider} presigned put sign" s!"{repr error}"
+  | .ok url =>
+      match Http.Url.parse? url.render with
+      | none => reporter.fail s!"{provider} presigned put parse" "unparseable URL"
+      | some parsed =>
+          let request : Http.Request := { method := .put, url := parsed, headers := #[], body := probeBody }
+          match ← Blob.Transport.buffered request with
+          | .ok response => reporter.check s!"{provider} presigned put" (response.status.code == 200)
+          | .error cause => reporter.fail s!"{provider} presigned put" s!"{repr cause}"
+  match Blob.S3.Presign.presignGet endpoint presigned presignCredentials epoch 600 #[] with
+  | .error error => reporter.fail s!"{provider} presigned get sign" s!"{repr error}"
+  | .ok url =>
+      match Http.Url.parse? url.render with
+      | none => reporter.fail s!"{provider} presigned get parse" "unparseable URL"
+      | some parsed =>
+          let request : Http.Request := { method := .get, url := parsed, headers := #[], body := ByteArray.empty }
+          match ← Blob.Transport.buffered request with
+          | .ok response =>
+              reporter.check s!"{provider} presigned get" (response.status.code == 200 && response.body == probeBody)
+          | .error cause => reporter.fail s!"{provider} presigned get" s!"{repr cause}"
+  let _ ← Blob.S3.Object.deleteObject client presigned
+
+  -- multipart listing and abort
+  let partObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/parts.txt" }
+  match ← Blob.S3.Multipart.createMultipartUpload client partObj with
+  | .error error => reporter.fail s!"{provider} parts create" s!"{repr error}"
+  | .ok uploadId =>
+      match ← Blob.S3.Multipart.uploadPart client partObj uploadId 1 (.bytes probeBody) with
+      | .error error => reporter.fail s!"{provider} parts upload" s!"{repr error}"
+      | .ok _ =>
+          match ← Blob.S3.Multipart.listParts client partObj uploadId with
+          | .ok page => reporter.check s!"{provider} list parts" (page.parts.size == 1)
+          | .error error => reporter.fail s!"{provider} list parts" s!"{repr error}"
+          match ← Blob.S3.Multipart.abortMultipartUpload client partObj uploadId with
+          | .ok () => reporter.pass s!"{provider} abort multipart"
+          | .error error => reporter.fail s!"{provider} abort multipart" s!"{repr error}"
+
+/-! ## Entry -/
+
+private def run : StdM UInt32 := do
+  let failures ← liftM (IO.mkRef 0)
+  let total ← liftM (IO.mkRef 0)
+  let reporter : Reporter := { failures, total }
+
+  let r2Endpoint ← getEnv "R2_ENDPOINT"
+  let r2Bucket ← getEnv "R2_BUCKET_NAME"
+  let r2Access ← getEnv "R2_ACCESS_KEY_ID"
+  let r2Secret ← getEnv "R2_SECRET_ACCESS_KEY"
+  let gcsAccess ← getEnv "GOOGLE_ACCESS_KEY_ID"
+  let gcsSecret ← getEnv "GOOGLE_SECRET_ACCESS_KEY"
+  let gcsBucket ← getEnv "GCS_BUCKET"
+  let azAccount ← getEnv "AZURE_STORAGE_ACCOUNT"
+  let azKey ← getEnv "AZURE_STORAGE_KEY"
+
+  let r2Host :=
+    if r2Endpoint.startsWith "https://" then ((r2Endpoint.drop 8).takeWhile (· != '/')).toString
+    else r2Endpoint
+
+  if r2Host.isEmpty || r2Bucket.isEmpty then
+    reporter.fail "r2 env" "R2_ENDPOINT or R2_BUCKET_NAME is missing"
+  else
+    s3Run reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
+    s3Edges reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
+    s3Surface reporter "r2" r2Host "auto" r2Access r2Secret r2Bucket
+
+  if gcsBucket.isEmpty then
+    reporter.fail "gcs env" "GCS_BUCKET is missing"
+  else
+    s3Run reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
+    s3Edges reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
+    s3Surface reporter "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
+
+  if azAccount.isEmpty || azKey.isEmpty then
+    reporter.fail "azure env" "AZURE_STORAGE_ACCOUNT or AZURE_STORAGE_KEY is missing"
+  else
+    azRun reporter azAccount azKey
+
+  let n ← liftM (failures.get : IO Nat)
+  let t ← liftM (total.get : IO Nat)
+  liftM (IO.println "")
+  liftM (IO.println s!"live interop: {t} checks, {n} failed")
+  pure (if n == 0 then 0 else 1)
+
+end LiveInterop
+
+def main : IO UInt32 := do
+  let caFile ←
+    match ← IO.getEnv "SSL_CERT_FILE" with
+    | some file => pure (some file)
+    | none =>
+      match ← IO.getEnv "NIX_SSL_CERT_FILE" with
+      | some file => pure (some file)
+      | none => pure none
+  Blob.Transport.Std.runStd ({ tlsCaFile := caFile } : TransportStd.Config) LiveInterop.run
