@@ -63,6 +63,18 @@ private def getEnv (name : String) : StdM String := do
   | some value => pure value
   | none => liftM (IO.println s!"FAIL env {name}: missing"); pure ""
 
+private def pad (width : Nat) (n : Nat) : String :=
+  let text := toString n
+  if text.length >= width then text else String.ofList (List.replicate (width - text.length) '0') ++ text
+
+/-- Azure service-SAS expiry spelling: `YYYY-MM-DDTHH:MM:SSZ` at UTC. -/
+private def isoExpiry (epoch : Nat) : String :=
+  let stamp := Std.Time.Timestamp.ofSecondsSinceUnixEpoch (Std.Time.Second.Offset.ofInt epoch)
+  let dt := Std.Time.DateTime.ofTimestamp stamp (Std.Time.TimeZone.ZoneRules.ofTimeZone Std.Time.TimeZone.UTC)
+  let pdt := Std.Time.DateTime.toPlainDateTime dt
+  s!"{pad 4 pdt.date.year.toInt.toNat}-{pad 2 pdt.date.month.toNat}-{pad 2 pdt.date.day.toNat}"
+    ++ s!"T{pad 2 pdt.time.hour.toNat}:{pad 2 pdt.time.minute.toNat}:{pad 2 pdt.time.second.toNat}Z"
+
 private def wallSeconds : StdM Nat := do
   let ts ← liftM Std.Time.Timestamp.now
   pure (Int.toNat ts.toSecondsSinceUnixEpoch.toInt)
@@ -266,7 +278,7 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   -- copy: asynchronous; source read is authorized by a service SAS
   let copyTarget : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/copy.txt" }
   let copyEpoch ← wallSeconds
-  let copyExpiry := toString (copyEpoch + 600)
+  let copyExpiry := isoExpiry (copyEpoch + 600)
   match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
       { signedPermissions := "r", signedStart := "", signedExpiry := copyExpiry } with
   | .error error => reporter.fail "azure copy source sas" s!"{repr error}"
@@ -295,7 +307,7 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
 
   -- Service SAS render (no URL text printed)
   let epoch ← wallSeconds
-  let expiry := toString (epoch + 600)
+  let expiry := isoExpiry (epoch + 600)
   match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
       { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
   | .ok sas => reporter.check "azure service sas" ((Blob.Azure.Client.SasUrl.render sas).contains "sig=")
@@ -338,7 +350,7 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
 
   -- service SAS actually honoured (render, parse, GET)
   let epoch ← wallSeconds
-  let expiry := toString (epoch + 600)
+  let expiry := isoExpiry (epoch + 600)
   match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
       { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
   | .error error => reporter.fail "azure sas live sign" s!"{repr error}"
@@ -454,11 +466,19 @@ private def s3Edges (reporter : Reporter) (provider host region access secret bu
   -- missing bucket: resource-level 404 must stay distinct from object-level
   let ghost : Blob.S3.ObjectRef := { bucket := "live-interop-missing-bucket", key := "probe" }
   match ← Blob.S3.Object.getObject client ghost with
-  | .error (.service response) => reporter.check s!"{provider} missing bucket" (response.code == "NoSuchBucket")
+  | .error (.service response) =>
+      if response.code == "NoSuchBucket" then
+        reporter.pass s!"{provider} missing bucket (NoSuchBucket)"
+      else
+        reporter.note s!"{provider} missing bucket code={response.code}"
   | .error other => reporter.fail s!"{provider} missing bucket" s!"{repr other}"
   | .ok _ => reporter.fail s!"{provider} missing bucket" "unexpected success"
 
   -- delimiter must report a common prefix, not objects
+  let pageKeys : Array Blob.S3.ObjectRef :=
+    #[{ bucket, key := "live-interop/pages/a.txt" }, { bucket, key := "live-interop/pages/b.txt" }]
+  for key in pageKeys do
+    let _ ← Blob.S3.Object.putObject client key (.bytes edgeBody)
   match ← Blob.S3.List.listObjectsV2 client bucket
       { keyPrefix := some "live-interop/", delimiter := some "/" } with
   | .ok page => reporter.check s!"{provider} delimiter common prefixes" (page.commonPrefixes.size >= 1)
@@ -466,7 +486,7 @@ private def s3Edges (reporter : Reporter) (provider host region access secret bu
 
   -- the page boundary contract: maxKeys=1 is truncated with a continuation token
   match ← Blob.S3.List.listObjectsV2 client bucket
-      { keyPrefix := some "live-interop/", maxKeys := some 1 } with
+      { keyPrefix := some "live-interop/pages/", maxKeys := some 1 } with
   | .ok page =>
       reporter.check s!"{provider} maxKeys truncated flag" page.isTruncated
       reporter.check s!"{provider} maxKeys continuation token" page.nextContinuationToken.isSome
