@@ -17,6 +17,7 @@ export SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 env_file="$repo_root/.env"
 azure_env="${AZURE_ENV_FILE:-$env_file}"
+csek_env="${CSEK_ENV_FILE:-}"
 
 if [[ -f "$env_file" ]]; then
   set -a
@@ -28,6 +29,12 @@ if [[ -f "$azure_env" && "$azure_env" != "$env_file" ]]; then
   set -a
   # shellcheck disable=SC1090
   . "$azure_env"
+  set +a
+fi
+if [[ -n "$csek_env" && -f "$csek_env" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$csek_env"
   set +a
 fi
 

@@ -207,6 +207,32 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
       | .error error => reporter.fail s!"{provider} delete bucket" s!"{repr error}"
   | .error error => reporter.fail s!"{provider} create bucket" s!"{repr error}"
 
+  -- CSEK: customer-provided key on write and read (provider-specific header names)
+  let csekKey ← getEnv "GCS_CSEK_BASE64"
+  let csekKeySha ← getEnv "GCS_CSEK_SHA256"
+  if provider == "gcs" && !csekKey.isEmpty then
+    let csekObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/csek.txt" }
+    let csekHeaders : Array (String × String) :=
+      #[("x-goog-encryption-algorithm", "AES256"),
+        ("x-goog-encryption-key", csekKey),
+        ("x-goog-encryption-key-sha256", csekKeySha),
+        ("content-length", toString probeBody.size)]
+    match Blob.S3.putObject endpoint csekObj probeBody with
+    | .error detail => reporter.fail s!"{provider} csek put build" detail
+    | .ok built =>
+        let added := csekHeaders.foldl (fun acc pair =>
+          match Http.Header.of? pair.1 pair.2 with
+          | .ok header => acc.push header
+          | .error _ => acc) #[]
+        let built := { built with headers := built.headers ++ added }
+        match client.sign built (← client.clock) with
+        | .error detail => reporter.fail s!"{provider} csek put sign" detail
+        | .ok signed =>
+            match ← Blob.Transport.buffered signed with
+            | .ok response =>
+                reporter.check s!"{provider} csek put" (response.status.code == 200 || response.status.code == 201)
+            | .error cause => reporter.fail s!"{provider} csek put" s!"{repr cause}"
+
   -- versioning: overwrite then list versions
   let verObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/versioned.txt" }
   match ← Blob.S3.Object.putObject client verObj (.bytes probeBody) with
