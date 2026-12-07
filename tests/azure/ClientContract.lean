@@ -2006,6 +2006,8 @@ private def checkPutBlobCsek (reporter : Reporter) : IO Unit := do
           reporter.checkEq "CSEK-PUT: method" "PUT" request.method.toString
           reporter.checkEq "CSEK-PUT: scheme" "https" request.url.scheme
           reporter.checkEq "CSEK-PUT: target" "/photos/cover.png" request.url.path
+          reporter.check "CSEK-PUT: the request body equals the supplied payload bytes"
+            (request.body == body)
           reporter.check "CSEK-PUT: x-ms-encryption-key equals the derived base64 key"
             (request.header? "x-ms-encryption-key" == some csekBase64Key)
           reporter.check "CSEK-PUT: x-ms-encryption-key-sha256 equals the derived digest"
