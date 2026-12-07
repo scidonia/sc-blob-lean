@@ -1,6 +1,6 @@
 /-
-  Focused check: every provider descriptor advertises the bucket operations its documented
-  S3-compatible API performs.
+  Focused check: every provider descriptor advertises the bucket and object capabilities its
+  documented S3-compatible API performs.
 
   Actor: a downstream Lean storage consumer that imports `Blob.Provider`, constructs the five
   provider descriptors, and reads their capability values and operation gate.
@@ -10,9 +10,10 @@
   built, no socket is opened, and no external service is contacted.
 
   Then: each descriptor reports its documented `ListBuckets` value — `.supported` for AWS,
-  R2, B2, and Hetzner, `.limited` for GCS XML — and `.supported` for `CreateBucket`; the
-  `Capabilities.support` lookup agrees with the corresponding field, and `checkOperation`
-  accepts both operations.
+  R2, B2, and Hetzner, `.limited` for GCS XML — and `.supported` for `CreateBucket`. It also
+  reports its documented object-tagging and multi-object delete values. The `Capabilities.support`
+  lookup agrees with each field, and `checkOperation` accepts a supported operation and returns
+  the exact typed refusal for every unsupported or unverified one.
 -/
 import Blob.Provider
 
@@ -50,23 +51,31 @@ end Reporter
 
 /-! ## The provider table -/
 
-/-- One provider's label, its documented `ListBuckets` support, and the descriptor its
-constructor resolves, using the same documented inputs the provider contract passes. -/
+/-- One provider's label, its documented capability values, and the descriptor its constructor
+resolves, using the same documented inputs the provider contract passes. -/
 private structure Entry where
   label : String
+  provider : Provider
   listBuckets : Support
+  objectTagging : Support
+  multiObjectDelete : Support
   descriptor : Except Unsupported Descriptor
 
 private def entries : Array Entry :=
-  #[ { label := "aws", listBuckets := .supported
+  #[ { label := "aws", provider := .aws, listBuckets := .supported
+       objectTagging := .supported, multiObjectDelete := .unverified
        descriptor := Provider.aws "us-west-2" .path },
-     { label := "gcsXml", listBuckets := .limited
+     { label := "gcsXml", provider := .gcsXml, listBuckets := .limited
+       objectTagging := .unsupported, multiObjectDelete := .unverified
        descriptor := Provider.gcsXml "europe-west1" .path },
-     { label := "r2", listBuckets := .supported
+     { label := "r2", provider := .r2, listBuckets := .supported
+       objectTagging := .unsupported, multiObjectDelete := .supported
        descriptor := Provider.r2 "acct-123" .virtualHosted },
-     { label := "b2", listBuckets := .supported
+     { label := "b2", provider := .b2, listBuckets := .supported
+       objectTagging := .unsupported, multiObjectDelete := .supported
        descriptor := Provider.b2 "us-west-004" .path },
-     { label := "hetzner", listBuckets := .supported
+     { label := "hetzner", provider := .hetzner, listBuckets := .supported
+       objectTagging := .unverified, multiObjectDelete := .unverified
        descriptor := Provider.hetzner "fsn1" .virtualHosted } ]
 
 /-! ## Capability values and the operation gate -/
@@ -74,11 +83,32 @@ private def entries : Array Entry :=
 /-- The support value `CreateBucket` must report for every provider. -/
 private def expectedCreateBucket : Support := .supported
 
-private def checkAccepted (reporter : Reporter) (label : String)
-    (descriptor : Descriptor) (operation : Operation) : IO Unit :=
-  match descriptor.checkOperation operation with
-  | .ok () => reporter.pass label
-  | .error refusal => reporter.fail label s!"the gate refused: {repr refusal}"
+/-- The value `checkOperation` must return for one expected capability. -/
+private def operationExpectation (provider : Provider) (operation : Operation)
+    (support : Support) : Except Unsupported Unit :=
+  match support with
+  | .supported => .ok ()
+  | .limited => .ok ()
+  | .unsupported => .error (.operation provider operation .notImplemented)
+  | .unverified => .error (.operation provider operation .unverified)
+
+/-- Compare one acceptance result with its expected result, keeping the typed refusal visible. -/
+private def checkAcceptance (reporter : Reporter) (label : String)
+    (expected actual : Except Unsupported Unit) : IO Unit :=
+  match expected, actual with
+  | .ok (), .ok () => reporter.pass label
+  | .error expectedRefusal, .error actualRefusal =>
+      reporter.checkEq label expectedRefusal actualRefusal
+  | .ok (), .error actualRefusal =>
+      reporter.fail label s!"expected success, got refusal {repr actualRefusal}"
+  | .error expectedRefusal, .ok () =>
+      reporter.fail label s!"expected refusal {repr expectedRefusal}, got success"
+
+private def checkGate (reporter : Reporter) (label : String) (entry : Entry)
+    (descriptor : Descriptor) (operation : Operation) (support : Support) : IO Unit :=
+  checkAcceptance reporter label
+    (operationExpectation entry.provider operation support)
+    (descriptor.checkOperation operation)
 
 private def checkEntry (reporter : Reporter) (entry : Entry) : IO Unit :=
   match entry.descriptor with
@@ -89,12 +119,26 @@ private def checkEntry (reporter : Reporter) (entry : Entry) : IO Unit :=
         entry.listBuckets descriptor.capabilities.listBuckets
       reporter.checkEq s!"{label}: CreateBucket capability"
         expectedCreateBucket descriptor.capabilities.createBucket
+      reporter.checkEq s!"{label}: ObjectTagging capability"
+        entry.objectTagging descriptor.capabilities.objectTagging
+      reporter.checkEq s!"{label}: multiObjectDelete capability"
+        entry.multiObjectDelete descriptor.capabilities.multiObjectDelete
       reporter.checkEq s!"{label}: ListBuckets lookup"
         descriptor.capabilities.listBuckets (descriptor.support .listBuckets)
       reporter.checkEq s!"{label}: CreateBucket lookup"
         descriptor.capabilities.createBucket (descriptor.support .createBucket)
-      checkAccepted reporter s!"{label}: ListBuckets accepted" descriptor .listBuckets
-      checkAccepted reporter s!"{label}: CreateBucket accepted" descriptor .createBucket
+      reporter.checkEq s!"{label}: ObjectTagging lookup"
+        descriptor.capabilities.objectTagging (descriptor.support .objectTagging)
+      reporter.checkEq s!"{label}: multiObjectDelete lookup"
+        descriptor.capabilities.multiObjectDelete (descriptor.support .multiObjectDelete)
+      checkGate reporter s!"{label}: ListBuckets gate" entry descriptor .listBuckets
+        entry.listBuckets
+      checkGate reporter s!"{label}: CreateBucket gate" entry descriptor .createBucket
+        expectedCreateBucket
+      checkGate reporter s!"{label}: ObjectTagging gate" entry descriptor .objectTagging
+        entry.objectTagging
+      checkGate reporter s!"{label}: multiObjectDelete gate" entry descriptor .multiObjectDelete
+        entry.multiObjectDelete
 
 def run : IO Unit := do
   let reporter ← Reporter.new

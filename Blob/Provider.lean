@@ -4,16 +4,18 @@
   A descriptor is pure data. It carries the provider's endpoint host pattern, how the SigV4
   scope region is chosen, which addressing styles the provider documents, the authentication
   scheme, the capability values for `ListBuckets`, bucket creation, multipart upload,
-  presigning, and ACLs, and the material quirks that qualify those values. Resolving a
-  descriptor yields an existing `Blob.S3.Endpoint`, so the request builders in `Blob.S3`
-  consume it without knowing which provider produced it.
+  presigning, ACLs, object tagging, and multi-object delete, and the material quirks that
+  qualify those values. Resolving a descriptor yields an existing `Blob.S3.Endpoint`, so the
+  request builders in `Blob.S3` consume it without knowing which provider produced it.
 
   The capability values are this release's evidence-backed statement, not a claim about what
-  the provider protocol can ever do. `Support.unverified` means the official documentation
-  reviewed for this release does not establish the operation: it is refused and stays visible
-  for a later evidence-backed change. `Support.unsupported` means the provider's S3-compatible
-  API documents that it does not implement the operation. A refusal is typed by provider and
-  operation or address style, and never reports an empty success.
+  the provider protocol can ever do. `Support.unverified` means the available evidence does not
+  establish that this client can issue the operation: either the official documentation
+  reviewed for this release does not establish it, or the request this client builds does not
+  meet a documented requirement. It is refused and stays visible for a later evidence-backed
+  change. `Support.unsupported` means the provider's S3-compatible API documents that it does
+  not implement the operation. A refusal is typed by provider and operation or address style,
+  and never reports an empty success.
 
   Every descriptor uses SigV4 with service scope `s3` and an HTTPS endpoint on the default
   port. GCS's native JSON API, a separate endpoint form, request protocol, and OAuth
@@ -134,7 +136,9 @@ inductive Support where
   | limited
   /-- The provider's S3-compatible API documents that it does not implement the operation. -/
   | unsupported
-  /-- The available documentation does not establish the operation; this release fails closed. -/
+  /-- The available evidence does not establish that this client can issue the operation: the
+  provider documentation does not establish it, or a documented request requirement is not yet
+  met here. The operation is refused and stays visible for a later evidence-backed change. -/
   | unverified
 deriving Repr, BEq, DecidableEq
 
@@ -142,12 +146,15 @@ deriving Repr, BEq, DecidableEq
 inductive RefusalReason where
   /-- The provider documents that the operation is not implemented. -/
   | notImplemented
-  /-- The available documentation does not establish the capability; fail closed. -/
+  /-- The available evidence does not establish that this client can issue the capability;
+  fail closed. -/
   | unverified
 deriving Repr, BEq, DecidableEq
 
 /-- One operation whose provider support is recorded. Bucket and object ACLs are separate
-because providers differ in whether an object ACL is independent of the bucket ACL. -/
+because providers differ in whether an object ACL is independent of the bucket ACL. Object
+tagging is the object `?tagging` subresource read and write; multi-object delete is the
+bucket `POST ?delete` request. -/
 inductive Operation where
   | listBuckets
   | createBucket
@@ -156,6 +163,8 @@ inductive Operation where
   | presignPut
   | bucketAcl
   | objectAcl
+  | objectTagging
+  | multiObjectDelete
 deriving Repr, BEq, DecidableEq
 
 /-- A typed refusal naming the provider and the capability it will not provide. -/
@@ -173,6 +182,8 @@ structure Capabilities where
   presignPut : Support := .unverified
   bucketAcl : Support := .unverified
   objectAcl : Support := .unverified
+  objectTagging : Support := .unverified
+  multiObjectDelete : Support := .unverified
 deriving Repr, BEq, DecidableEq
 
 namespace Capabilities
@@ -186,6 +197,8 @@ def support (capabilities : Capabilities) : Operation → Support
   | .presignPut => capabilities.presignPut
   | .bucketAcl => capabilities.bucketAcl
   | .objectAcl => capabilities.objectAcl
+  | .objectTagging => capabilities.objectTagging
+  | .multiObjectDelete => capabilities.multiObjectDelete
 
 end Capabilities
 
@@ -358,7 +371,13 @@ URLs have a seven-day maximum
 <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>. ACLs are
 supported by the provider API, but Object Ownership or bucket configuration can disable them,
 so the capability is provider-level only
-<https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html>. -/
+<https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html>. Object
+tagging is supported on general-purpose buckets
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectTagging.html>; directory buckets
+are outside this descriptor. `DeleteObjects` is documented
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html>, but a general-purpose
+bucket requires `Content-MD5` on the request, which this client does not add. The capability is
+therefore `.unverified` and the operation fails closed until the client can issue it. -/
 def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .aws (.parameterized "s3." ".amazonaws.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
@@ -368,7 +387,9 @@ def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .supported
-      objectAcl := .supported }
+      objectAcl := .supported
+      objectTagging := .supported
+      multiObjectDelete := .unverified }
     { presignMaxLifetimeSeconds := some 604800
       dottedBucketVirtualHostTlsRisk := true
       aclDependsOnBucketOwnership := true }
@@ -394,7 +415,16 @@ the XML API ACL methods are
 documented <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>. S3-compatible
 XML multipart uploads interoperate with Amazon S3
 <https://cloud.google.com/storage/docs/multipart-uploads>; signed URLs are usable only through
-XML API endpoints <https://cloud.google.com/storage/docs/access-control/signed-urls>. -/
+XML API endpoints <https://cloud.google.com/storage/docs/access-control/signed-urls>. Object
+tagging is `.unsupported`: the XML API method list has no object-tagging operation, its `tagging`
+parameter is documented for bucket labels, and Cloud Storage states that tags cannot be applied
+to objects <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>,
+<https://docs.cloud.google.com/storage/docs/xml-api/reference-headers>,
+<https://docs.cloud.google.com/storage/docs/tags-and-labels>. The XML API documents
+multi-object delete through `POST Bucket` with `?delete`
+<https://docs.cloud.google.com/storage/docs/xml-api/post-bucket>, but a live call to the XML
+endpoint is refused. The conflicting evidence leaves the operation `.unverified`, and it fails
+closed rather than claiming either outcome. -/
 def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .gcsXml (.fixed "storage.googleapis.com") none .callerSupplied location
     { path := .supported, virtualHosted := .supported, default := none }
@@ -404,7 +434,9 @@ def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descr
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .supported
-      objectAcl := .supported }
+      objectAcl := .supported
+      objectTagging := .unsupported
+      multiObjectDelete := .unverified }
     { listBucketsMaxResults := some 1000
       domainNamedBucketVirtualHostUnsupported := true
       nativeJsonApiSeparateEndpointProtocolAuth := true }
@@ -428,7 +460,11 @@ issues sends none of them. GET/PUT presigning uses AWS SigV4
 <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>.
 Reusing a multipart part number replaces the earlier part, and a failed replacement can lose
 that part <https://developers.cloudflare.com/r2/api/s3/api/>. Form-POST uploads are not
-supported <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. -/
+supported <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The compatibility
+table lists `GetObjectTagging`, `PutObjectTagging`, and `DeleteObjectTagging` under
+unimplemented object-level operations, so object tagging is `.unsupported`; `DeleteObjects` is
+implemented and is `.supported`
+<https://developers.cloudflare.com/r2/api/s3/api/>. -/
 def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
     Except Unsupported Descriptor :=
   build .r2 (.parameterized "" ".r2.cloudflarestorage.com") (some accountId)
@@ -440,7 +476,9 @@ def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .unsupported
-      objectAcl := .unsupported }
+      objectAcl := .unsupported
+      objectTagging := .unsupported
+      multiObjectDelete := .supported }
     { listBucketsDiffersFromRestBearerRoute := true
       reusedMultipartPartReplaces := true
       formPostUploadUnsupported := true }
@@ -460,7 +498,11 @@ application key additionally needs the `listAllBucketNames` capability
 <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
 Multipart upload and GET/PUT presigning are supported; presigned POST is not. ACLs are
 limited to the bucket-level `private`/`public-read` values, and an object ACL is not
-independent of the bucket ACL <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>. -/
+independent of the bucket ACL <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>.
+Object tagging is listed among the unsupported features, so it is `.unsupported`
+<https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>. `Delete Objects` (`POST`) is
+among the supported calls, so multi-object delete is `.supported`
+<https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>. -/
 def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .b2 (.parameterized "s3." ".backblazeb2.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
@@ -470,7 +512,9 @@ def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor 
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .limited
-      objectAcl := .unsupported }
+      objectAcl := .unsupported
+      objectTagging := .unsupported
+      multiObjectDelete := .supported }
     { listBucketsRestrictedKeyPermission := some "listAllBucketNames"
       formPostUploadUnsupported := true
       bucketAclValues := #["private", "public-read"]
@@ -500,6 +544,10 @@ documentation and fail closed
 <https://docs.hetzner.com/storage/object-storage/supported-actions/>. The bucket-creation ACL
 values `private` and `public-read` do not establish a complete ACL API, so they are recorded
 as a creation-only quirk, not as ACL support
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The supported-actions
+page records bucket `Tagging` as a notable exception and does not mention object tagging or a
+multi-object delete action. Neither capability is established for objects, so both are
+`.unverified` and fail closed
 <https://docs.hetzner.com/storage/object-storage/supported-actions/>. -/
 def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
     Except Unsupported Descriptor :=
@@ -512,7 +560,9 @@ def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
       presignGet := .unverified
       presignPut := .unverified
       bucketAcl := .unverified
-      objectAcl := .unverified }
+      objectAcl := .unverified
+      objectTagging := .unverified
+      multiObjectDelete := .unverified }
     { multipartLimitsApply := true
       bucketCreationAclValues := #["private", "public-read"] }
     style

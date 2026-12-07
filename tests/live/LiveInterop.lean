@@ -122,6 +122,41 @@ private partial def drain (stream : Blob.Stream StdM) : StdM (Except TransportEr
 private def s3Endpoint (host region : String) : Blob.S3.Endpoint :=
   { scheme := "https", host, port := none, region, pathStyle := true, service := "s3" }
 
+/-- Confirm a multi-object delete removed each key by reading it back, and return the keys still
+present. Only the service's typed missing-key code counts as gone: another answer, such as an
+authorization refusal, does not show that the key was deleted. -/
+private def confirmDeleted (reporter : Reporter) (client : Blob.Client StdM) (label : String)
+    (objects : Array Blob.S3.ObjectRef) : StdM (Array Blob.S3.ObjectRef) := do
+  let mut present : Array Blob.S3.ObjectRef := #[]
+  for object in objects do
+    match ← Blob.S3.Object.getObject client object with
+    | .error (.service response) =>
+        if response.code == "NoSuchKey" then
+          reporter.pass s!"{label} gone ({object.key})"
+        else do
+          reporter.fail s!"{label} gone ({object.key})"
+            s!"GET reported {response.code}, expected NoSuchKey"
+          present := present.push object
+    | .error other => do
+        reporter.fail s!"{label} gone ({object.key})"
+          s!"GET failed before the missing-key answer ({repr other})"
+        present := present.push object
+    | .ok result => do
+        result.stream.close
+        reporter.fail s!"{label} gone ({object.key})" "object still present"
+        present := present.push object
+  pure present
+
+/-- Remove the multi-delete probe objects one at a time. The client already reports an absent key
+as a successful delete, so any error here is a cleanup failure and is reported rather than
+discarded. -/
+private def deleteEach (reporter : Reporter) (client : Blob.Client StdM) (label : String)
+    (objects : Array Blob.S3.ObjectRef) : StdM Unit := do
+  for object in objects do
+    match ← Blob.S3.Object.deleteObject client object with
+    | .ok () => pure ()
+    | .error error => reporter.fail s!"{label} cleanup ({object.key})" s!"{repr error}"
+
 private def s3Run (reporter : Reporter) (provider host region access secret bucket : String) :
     StdM Unit := do
   let endpoint := s3Endpoint host region
@@ -277,32 +312,72 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
       | .error error => reporter.fail s!"{provider} version overwrite" s!"{repr error}"
   | .error error => reporter.fail s!"{provider} version put" s!"{repr error}"
 
-  -- object tags
-  let tagObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/tags.txt" }
-  match ← Blob.S3.Object.putObject client tagObj (.bytes probeBody) with
-  | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
-  | .ok () =>
-      match ← Blob.S3.Object.putObjectTagging client tagObj #[("probe", "one")] with
-      | .ok () =>
-          match ← Blob.S3.Object.getObjectTagging client tagObj with
-          | .ok body =>
-              let text := (String.fromUTF8? body).getD ""
-              reporter.check s!"{provider} tags round trip" (text.contains "probe" && text.contains "one")
-          | .error error => reporter.fail s!"{provider} tags get" s!"{repr error}"
+  -- F3 provider rows: GCS XML and R2 are the live S3 providers. The descriptor supplies both
+  -- the capability decision and the request/signing endpoint.
+  let f3Descriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
+    if provider == "gcs" then Blob.Provider.gcsXml region .path
+    else Blob.Provider.r2 ((host.takeWhile (· != '.')).toString) .path
+  match f3Descriptor with
+  | .error refusal => reporter.fail s!"{provider} F3 descriptor" s!"{repr refusal}"
+  | .ok descriptor =>
+      -- object tags: GCS XML and R2 do not implement object tagging. The provider-bound calls
+      -- return the typed refusal before reading the clock or sending a request.
+      let tagObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/tags.txt" }
+      match ← Blob.S3.Object.putObject client tagObj (.bytes probeBody) with
       | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
-  let _ ← Blob.S3.Object.deleteObject client tagObj
+      | .ok () =>
+          let expectedTagRefusal : Blob.Provider.Unsupported :=
+            .operation (if provider == "gcs" then .gcsXml else .r2) .objectTagging
+              .notImplemented
+          match ← Blob.S3.Object.putObjectTagging client descriptor tagObj #[("probe", "one")] with
+          | .error (.unsupported refusal) =>
+              reporter.check s!"{provider} tags put refused" (refusal == expectedTagRefusal)
+          | .error error => reporter.fail s!"{provider} tags put" s!"{repr error}"
+          | .ok () => reporter.fail s!"{provider} tags put" "expected the typed refusal"
+          match ← Blob.S3.Object.getObjectTagging client descriptor tagObj with
+          | .error (.unsupported refusal) =>
+              reporter.check s!"{provider} tags get refused" (refusal == expectedTagRefusal)
+          | .error error => reporter.fail s!"{provider} tags get" s!"{repr error}"
+          | .ok _ => reporter.fail s!"{provider} tags get" "expected the typed refusal"
+      match ← Blob.S3.Object.deleteObject client tagObj with
+      | .ok () => pure ()
+      | .error error => reporter.fail s!"{provider} tags cleanup" s!"{repr error}"
 
-  -- multi-object delete
-  let d1 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/a.txt" }
-  let d2 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/b.txt" }
-  for key in #[d1, d2] do
-    let _ ← Blob.S3.Object.putObject client key (.bytes probeBody)
-  match ← Blob.S3.Object.deleteObjects client bucket #[d1.key, d2.key] with
-  | .ok () =>
-      match ← Blob.S3.Object.headObject client d1 with
-      | .error _ => reporter.pass s!"{provider} delete many"
-      | .ok _ => reporter.fail s!"{provider} delete many" "object still present"
-  | .error error => reporter.fail s!"{provider} delete many" s!"{repr error}"
+      -- multi-object delete: R2 implements it; GCS XML is unverified, so the call is refused
+      -- before dispatch. The probe objects are created first, the R2 row only proceeds when both
+      -- exist, and whatever is left afterwards is removed one at a time with any cleanup failure
+      -- reported, so a refused or failed request cannot pass for a delete.
+      let d1 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/a.txt" }
+      let d2 : Blob.S3.ObjectRef := { bucket, key := "live-interop/delete-many/b.txt" }
+      let deleteMany : Array Blob.S3.ObjectRef := #[d1, d2]
+      let deleteManyLabel := s!"{provider} delete many"
+      let mut created : Array Blob.S3.ObjectRef := #[]
+      for object in deleteMany do
+        match ← Blob.S3.Object.putObject client object (.bytes probeBody) with
+        | .ok () => created := created.push object
+        | .error error =>
+            reporter.fail s!"{deleteManyLabel} setup ({object.key})" s!"{repr error}"
+      let mut toClean := deleteMany
+      if provider == "gcs" then do
+          match ← Blob.S3.Object.deleteObjects client descriptor bucket #[d1.key, d2.key] with
+          | .error (.unsupported refusal) =>
+              reporter.check s!"{deleteManyLabel} refused"
+                (refusal == .operation .gcsXml .multiObjectDelete .unverified)
+          | .error error => reporter.fail deleteManyLabel s!"{repr error}"
+          | .ok () => reporter.fail deleteManyLabel "expected the typed refusal"
+      else if created.size == 2 then do
+          -- The row is only meaningful when both keys exist, and a successful request has to be
+          -- visible on both: a missing key would let an idempotent answer stand in for the
+          -- multi-object delete.
+          match ← Blob.S3.Object.deleteObjects client descriptor bucket #[d1.key, d2.key] with
+          | .ok () => do
+              let still ← confirmDeleted reporter client deleteManyLabel deleteMany
+              toClean := still
+          | .error error =>
+              reporter.fail deleteManyLabel s!"the request did not succeed ({repr error})"
+      else
+          reporter.fail s!"{deleteManyLabel} fixture" "both probe objects were not created"
+      deleteEach reporter client deleteManyLabel toClean
 
   -- DELETE
   match ← Blob.S3.Object.deleteObject client obj with
