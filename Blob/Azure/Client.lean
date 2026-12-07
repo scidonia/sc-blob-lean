@@ -19,17 +19,30 @@
   * A `GET` streams. It uses `Blob.Transport.streaming` and hands the caller the live body, so an
     object's bytes are never assembled by this module. A non-success status is the exception:
     the small error document is read from the stream and decoded. A Shared Key failure keeps the
-    decoded document or its parse diagnostic. A completed service-SAS non-success response
+    decoded document or its parse diagnostic unless the request carries a customer-provided key.
+    A completed service-SAS non-success response
     withholds the provider's Code and Message and returns status alone after any applicable
     error-body read succeeds, even if the body parses as an `<Error>` document; an exchange or
     body-read failure returns the fixed redacted `transport` error. Scrubbing the document
     of the signature's wire and percent-encoded spellings, and of any mix of literal octets and
     `%HH` escapes spelling its decoded value, before decoding, then scrubbing decoded fields again
     so a character-reference spelling cannot survive parsing. This is defense-in-depth beside that
-    status-only answer. A signature the URL does not establish (none, empty, or more than one
-    `sig`) stays fail-closed, so a failure carries no bearer material.
+    status-only answer. A keyed (customer-provided-key) non-success answers with status alone as
+    well: its body is drained and closed without being retained or parsed, so a provider document
+    that echoes the key header or Authorization is never assembled by this module, and a carrier
+    failure during that drain is not published either once the response head is received. A
+    keyed `PUT` non-success takes the same status-only answer without decoding its buffered
+    document. A signature the URL does not establish (none, empty, or more than one `sig`) stays
+    fail-closed, so a failure carries no bearer material.
   * Every body-bearing request carries its exact `Content-Length`, and a block upload stages its
     blocks and commits the same identifiers against the same blob.
+
+  A blob write or read can carry a customer-provided AES-256 key. Azure accepts that key only
+  over HTTPS: a keyed read or write whose request target uses any other scheme is refused with
+  `Failure.build "customer-provided keys require HTTPS"` before a request is built, signed, or
+  sent. Over HTTPS the key's three headers are built from the caller's decoded octets while the
+  request is assembled and before `authorize` runs, so the Shared Key signer covers them like
+  every other `x-ms-*` field. The key value redacts its octets in `Repr`.
 
   Failure keeps the layer that refused: transport, request construction, signing, a non-success
   status with no error document, a decoded Azure `<Error>`, an undecodable error body, a
@@ -40,6 +53,7 @@ import Http.Value
 import Http.Wire
 import Blob.Transport
 import Blob.Azure.Auth
+import Blob.Azure.Csek
 import Blob.Azure.Xml
 import LexPat.Writer
 
@@ -158,16 +172,19 @@ inductive Failure where
   | sign (detail : String)
   /-- A completed HTTP non-success response with no decoded provider error. For service-SAS this
   is the whole answer once any applicable response body has been read successfully, even if it
-  parses as an Azure `<Error>`; for Shared Key it covers a response without an error document (as
-  a `HEAD` answer often does). Exchange or body-read failures use `transport`. -/
+  parses as an Azure `<Error>`; a customer-provided-key `PUT` or `GET` non-success is always this
+  constructor, whether or not its body would have decoded or its drain reports a carrier
+  failure. For Shared Key it also covers a response without an error document (as a `HEAD`
+  answer often does). Exchange or body-read failures use `transport`. -/
   | status (status : Http.Status)
   /-- A completed Shared Key non-success response whose body decoded as an Azure `<Error>`
   document; its provider Code and Message are in `response`. A completed service-SAS non-success
-  response uses `status` after applicable body handling. -/
+  response, and any customer-provided-key non-success, uses `status` instead. -/
   | service (status : Http.Status) (response : Blob.Azure.Xml.ErrorResponse)
   /-- A completed Shared Key non-success response whose body did not parse as an Azure `<Error>`
-  document; `error` is the parse diagnostic. A completed service-SAS non-success response uses
-  `status` after applicable body handling; exchange or body-read failures use `transport`. -/
+  document; `error` is the parse diagnostic. A completed service-SAS non-success response, and any
+  customer-provided-key non-success, uses `status` instead; exchange or body-read failures use
+  `transport`. -/
   | responseDecode (status : Http.Status) (error : Blob.Azure.Xml.Error)
   /-- A successful status's body was not the expected Azure document. -/
   | xml (status : Http.Status) (error : Blob.Azure.Xml.Error)
@@ -751,7 +768,8 @@ provider's document is never published: the pre-parse byte scrub and the decoded
 scrub run as defense-in-depth, but the answer is always the status alone, whether or not those
 passes complete. A body that does not decode to an Azure `<Error>` takes the same status-only
 path, so a parser diagnostic is never returned either. Shared Key failures keep the decoded
-provider document. -/
+provider document. A customer-provided-key request never reaches this function: its operation
+takes the status-only branch before any body read or decode. -/
 private def failureFromResponse (serviceSas : Bool) (url : Url) (status : Status)
     (body : ByteArray) : Failure :=
   if !serviceSas then
@@ -771,11 +789,15 @@ private def failureFromResponse (serviceSas : Bool) (url : Url) (status : Status
             | _ => .status status
 
 /-- A buffered exchange succeeds only on a 2xx status; anything else carries an error document
-or nothing. A service-SAS failure is scrubbed of the signature before it is decoded. -/
-private def checkBuffered (serviceSas : Bool) (url : Url) (response : Response) :
+or nothing. A status-only exchange (a customer-provided-key request) answers with the status
+alone and never decodes its body. A service-SAS failure is scrubbed of the signature before it
+is decoded. -/
+private def checkBuffered (serviceSas statusOnly : Bool) (url : Url) (response : Response) :
     Except Failure Response :=
   if isSuccess response.status then
     .ok response
+  else if statusOnly then
+    .error (.status response.status)
   else
     .error (failureFromResponse serviceSas url response.status response.body)
 
@@ -906,9 +928,10 @@ private def transportFailure (serviceSas : Bool) (cause : Blob.TransportError) :
     .transport cause
 
 /-- A buffered exchange, with the operation's authorization applied first. A success is
-returned; a non-success is decoded from its body onto the typed failure. -/
+returned; a non-success is decoded from its body onto the typed failure, unless the caller asks
+for the status alone. -/
 private def sendBuffered {m : Type → Type} [Monad m] [Blob.Transport m]
-    (client : Client m) (mode : Mode) (request : Request) :
+    (client : Client m) (mode : Mode) (request : Request) (statusOnly : Bool := false) :
     m (Except Failure Response) := do
   match ← authorize client mode request with
   | .error failure => pure (.error failure)
@@ -916,7 +939,7 @@ private def sendBuffered {m : Type → Type} [Monad m] [Blob.Transport m]
       match ← Blob.Transport.buffered authorized with
       | .error cause => pure (.error (transportFailure mode.isServiceSas cause))
       | .ok response =>
-          pure (checkBuffered mode.isServiceSas authorized.url response)
+          pure (checkBuffered mode.isServiceSas statusOnly authorized.url response)
 
 /-- A streaming exchange, with authorization applied first. The returned stream is the live
 body; a non-success is read and decoded by the caller. -/
@@ -972,27 +995,84 @@ private partial def readStreamBody {m : Type → Type} [Monad m] (serviceSas : B
       readStreamBody serviceSas stream
         (if exceeded then ByteArray.empty else retained) total exceeded
 
+/-- Read a streamed non-success body without retaining any of it. A customer-provided-key
+refusal is answered with the status alone, so its provider document is neither assembled nor
+parsed, and a carrier failure during the drain is not published either: once the response head
+is received, its status is the whole answer. The drain still consumes the carrier while the body
+is readable, which keeps the ordinary close behavior and lets a live transport observer record
+what the provider sent. -/
+private partial def discardStreamBody {m : Type → Type} [Monad m]
+    (stream : Blob.Stream m) : m Unit := do
+  match ← stream.next with
+  | .error _ => pure ()
+  | .ok none => pure ()
+  | .ok (some (.data _)) => discardStreamBody stream
+  | .ok (some (.trailers _)) => discardStreamBody stream
+
+/-! ## Customer-provided keys -/
+
+/-- One AES-256 customer-provided encryption key, re-exported so an option need not name the key
+module. Its decoded octets are private and `Repr` names only the value. -/
+abbrev CustomerProvidedKey := Blob.Azure.Csek.CustomerProvidedKey
+
+namespace CustomerProvidedKey
+
+/-- Construct a key from its 32 decoded octets. -/
+def ofBytes (bytes : ByteArray) : Except String CustomerProvidedKey :=
+  Blob.Azure.Csek.CustomerProvidedKey.ofBytes bytes
+
+end CustomerProvidedKey
+
+/-- A customer-provided key may travel only over HTTPS. The scheme is compared in its
+case-insensitive URI spelling, so `HTTPS` is accepted. The refusal is the exact `Failure.build`
+detail this module returns for a keyed operation on any other scheme; it runs before a request
+is built, so the key never reaches a plaintext transport. -/
+private def csekHttpsGuard (url : Url) (key : Option CustomerProvidedKey) : Except Failure Unit :=
+  match key with
+  | none => .ok ()
+  | some _ =>
+      if url.scheme.toLower == "https" then
+        .ok ()
+      else
+        .error (.build "customer-provided keys require HTTPS")
+
 /-! ## Blob operations -/
 
 /-- The optional headers a `GET Blob` carries. The range is inclusive; the conditionals use the
-standard HTTP spellings. -/
+standard HTTP spellings. A supplied customer-provided key is sent as this read's
+`x-ms-encryption-*` headers only when the request target is HTTPS; any other scheme is refused
+with `Failure.build "customer-provided keys require HTTPS"` before a request is built. -/
 structure GetBlobOptions where
   range : Option (Nat × Nat) := none
   ifMatch : Option String := none
   ifNoneMatch : Option String := none
   ifModifiedSince : Option Nat := none
   ifUnmodifiedSince : Option Nat := none
+  /-- The AES-256 customer-provided key this read must use. -/
+  customerProvidedKey : Option CustomerProvidedKey := none
 deriving Repr
 
 /-- The optional headers a `PUT Blob` carries. A metadata name is the suffix after `x-ms-meta-`;
-the prefix is added here. -/
+the prefix is added here. A supplied customer-provided key is sent as this write's
+`x-ms-encryption-*` headers only when the request target is HTTPS; any other scheme is refused
+with `Failure.build "customer-provided keys require HTTPS"` before a request is built. -/
 structure PutBlobOptions where
   contentType : Option String := none
   metadata : Array (String × String) := #[]
+  /-- The AES-256 customer-provided key this write must use. -/
+  customerProvidedKey : Option CustomerProvidedKey := none
 deriving Repr
 
+/-- The customer-provided key headers a request carries. Each name starts with `x-ms-`, so the
+Shared Key signer's canonicalized-header lines include it; the headers are added while the
+request is built, before `authorize` signs. -/
+private def csekHeaders (key : Option CustomerProvidedKey) : Array (String × String) :=
+  match key with
+  | some key => Blob.Azure.Csek.CustomerProvidedKey.headers key
+  | none => #[]
+
 private def getBlobHeaders (options : GetBlobOptions) : Array (String × String) := Id.run do
-  let mut headers : Array (String × String) := #[]
+  let mut headers : Array (String × String) := csekHeaders options.customerProvidedKey
   match options.range with
   | some (first, last) => headers := headers.push ("x-ms-range", s!"bytes={first}-{last}")
   | none => pure ()
@@ -1011,43 +1091,54 @@ private def getBlobHeaders (options : GetBlobOptions) : Array (String × String)
   pure headers
 
 /-- `GET` a blob. The head is available on success and the body is a live stream; a `304` answer
-to a conditional read is also a success, with an empty body. A non-success status is drained,
-decoded, and returned as a typed service failure. -/
+to a conditional read is also a success, with an empty body. A supplied customer-provided key
+contributes its three `x-ms-encryption-*` headers when the request target is HTTPS; on any other
+scheme the read is refused with `Failure.build "customer-provided keys require HTTPS"` before a
+request is built. A non-success status is drained, decoded, and returned as a typed service
+failure; a keyed non-success is drained and closed without being retained or parsed, and answers
+with `Failure.status` alone even when the drain reports a carrier failure. -/
 def getBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
     (blob : BlobRef) (options : GetBlobOptions := {}) : m (Except Failure (GetResult m)) := do
   match blobPlan client blob with
   | .error failure => pure (.error failure)
   | .ok plan =>
-      match buildRequest .get plan.url (getBlobHeaders options) with
+      match csekHttpsGuard plan.url options.customerProvidedKey with
       | .error failure => pure (.error failure)
-      | .ok request =>
-          match ← sendStreaming client plan.mode request with
+      | .ok () =>
+          match buildRequest .get plan.url (getBlobHeaders options) with
           | .error failure => pure (.error failure)
-          | .ok stream =>
-              if isSuccess stream.response.status || stream.response.status.code == 304 then
-                pure (.ok
-                  { status := stream.response.status
-                    metadata := metadataOfHeaders stream.response.headers
-                    stream })
-              else
-                match ← readStreamBody plan.mode.isServiceSas stream ByteArray.empty 0 false with
-                | .error failure =>
+          | .ok request =>
+              match ← sendStreaming client plan.mode request with
+              | .error failure => pure (.error failure)
+              | .ok stream =>
+                  if isSuccess stream.response.status || stream.response.status.code == 304 then
+                    pure (.ok
+                      { status := stream.response.status
+                        metadata := metadataOfHeaders stream.response.headers
+                        stream })
+                  else if options.customerProvidedKey.isSome then
+                    discardStreamBody stream
                     stream.close
-                    pure (.error failure)
-                | .ok drained =>
-                    stream.close
-                    let status := stream.response.status
-                    match drained with
-                    | .complete body =>
-                        pure (.error
-                          (failureFromResponse plan.mode.isServiceSas plan.url status body))
-                    | .overLimit actual =>
-                        if plan.mode.isServiceSas then
-                          pure (.error (.status status))
-                        else
-                          pure (.error
-                            (.responseDecode status
-                              (.xml (.tooLarge Blob.Xml.maxDocumentBytes actual))))
+                    pure (.error (.status stream.response.status))
+                  else
+                    match ← readStreamBody plan.mode.isServiceSas stream ByteArray.empty 0 false with
+                    | .error failure =>
+                        stream.close
+                        pure (.error failure)
+                    | .ok drained =>
+                        stream.close
+                        let status := stream.response.status
+                        match drained with
+                        | .complete body =>
+                            pure (.error
+                              (failureFromResponse plan.mode.isServiceSas plan.url status body))
+                        | .overLimit actual =>
+                            if plan.mode.isServiceSas then
+                              pure (.error (.status status))
+                            else
+                              pure (.error
+                                (.responseDecode status
+                                  (.xml (.tooLarge Blob.Xml.maxDocumentBytes actual))))
 
 /-- `HEAD` a blob. The body is never read; a non-success head still carries the provider's
 error document only when the carrier delivered one, otherwise the status alone. -/
@@ -1064,26 +1155,34 @@ def headBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m
           | .ok response => pure (.ok (metadataOfHeaders response.headers))
 
 /-- `PUT` a blob in one request. The body is carried whole, and `Content-Length` names its exact
-byte count. -/
+byte count. A supplied customer-provided key contributes its three `x-ms-encryption-*` headers
+when the request target is HTTPS; on any other scheme the write is refused with
+`Failure.build "customer-provided keys require HTTPS"` before a request is built. A keyed
+non-success answers with `Failure.status` alone and never decodes its buffered document. -/
 def putBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
     (blob : BlobRef) (body : ByteArray) (options : PutBlobOptions := {}) :
     m (Except Failure Unit) := do
   match blobPlan client blob with
   | .error failure => pure (.error failure)
   | .ok plan =>
-      let mut headers : Array (String × String) :=
-        #[("x-ms-blob-type", "BlockBlob"), contentLengthHeader body.size]
-      match options.contentType with
-      | some value => headers := headers.push ("Content-Type", value)
-      | none => pure ()
-      for (name, value) in options.metadata do
-        headers := headers.push ("x-ms-meta-" ++ name, value)
-      match buildRequest .put plan.url headers body with
+      match csekHttpsGuard plan.url options.customerProvidedKey with
       | .error failure => pure (.error failure)
-      | .ok request =>
-          match ← sendBuffered client plan.mode request with
+      | .ok () =>
+          let mut headers : Array (String × String) :=
+            #[("x-ms-blob-type", "BlockBlob"), contentLengthHeader body.size]
+          match options.contentType with
+          | some value => headers := headers.push ("Content-Type", value)
+          | none => pure ()
+          for (name, value) in options.metadata do
+            headers := headers.push ("x-ms-meta-" ++ name, value)
+          headers := headers ++ csekHeaders options.customerProvidedKey
+          match buildRequest .put plan.url headers body with
           | .error failure => pure (.error failure)
-          | .ok _ => pure (.ok ())
+          | .ok request =>
+              match ← sendBuffered client plan.mode request
+                  (statusOnly := options.customerProvidedKey.isSome) with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok ())
 
 /-- `PUT` a copy of `source` to `target`. The source is named by `x-ms-copy-source`; the supplied
 SAS query authenticates that read. Azure copies asynchronously: the accepted answer carries a

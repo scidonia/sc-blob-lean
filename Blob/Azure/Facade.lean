@@ -11,9 +11,13 @@
   is retried, redirected, timed, retyped, or decoded a second time.
 
   The caller still supplies the service endpoint, the authorization form, the clock effect
-  Shared Key signs with, and the `Blob.Transport` instance. A service-SAS URL is bearer
-  material: it redacts itself in `Repr`, and `SasUrl.render` is the only way to obtain the link
-  text.
+  Shared Key signs with, and the `Blob.Transport` instance. The blob read and write take the
+  client's per-operation options with defaults, so a call that supplies none is unchanged; a
+  supplied customer-provided AES-256 key becomes that operation's `x-ms-encryption-*` headers
+  only when the request target is HTTPS, and any other scheme is refused with the typed
+  `Failure.build "customer-provided keys require HTTPS"` before a request is built. The key
+  value redacts its octets in `Repr`. A service-SAS URL is bearer material: it redacts itself in
+  `Repr`, and `SasUrl.render` is the only way to obtain the link text.
 
   The names here are Azure's own vocabulary, not S3 compatibility. The S3-only operations have
   no entry: there is no `ListBuckets`, object listing, or multipart upload. The landed
@@ -64,6 +68,26 @@ abbrev GetResult (m : Type → Type) := Blob.Azure.Client.GetResult m
 the stage and the commit. -/
 abbrev Block := Blob.Azure.Client.Block
 
+/-- One AES-256 customer-provided encryption key. Its decoded octets are private and `Repr`
+names only the value. -/
+abbrev CustomerProvidedKey := Blob.Azure.Client.CustomerProvidedKey
+
+namespace CustomerProvidedKey
+
+/-- Construct a key from its 32 decoded octets. -/
+def ofBytes (bytes : ByteArray) : Except String CustomerProvidedKey :=
+  Blob.Azure.Client.CustomerProvidedKey.ofBytes bytes
+
+end CustomerProvidedKey
+
+/-- The optional headers a `GET Blob` carries: range, conditionals, and a customer-provided key.
+The key is accepted only when the request target is HTTPS. -/
+abbrev GetBlobOptions := Blob.Azure.Client.GetBlobOptions
+
+/-- The optional headers a `PUT Blob` carries: content type, metadata, and a customer-provided
+key. The key is accepted only when the request target is HTTPS. -/
+abbrev PutBlobOptions := Blob.Azure.Client.PutBlobOptions
+
 /-- The options of a `List Containers` request: an optional name prefix and continuation
 marker. -/
 abbrev ListContainersOptions := Blob.Azure.Client.ListContainersOptions
@@ -106,13 +130,17 @@ end SasUrl
 
 /-! ## Blob operations -/
 
-/-- `GET` a blob. On success the body is a live stream the caller owns. A completed service-SAS
-non-success returns only status; transport or error-body read failures remain the backend's fixed,
-redacted transport failure. -/
+/-- `GET` a blob. On success the body is a live stream the caller owns. A supplied
+customer-provided key contributes its three `x-ms-encryption-*` headers when the request target
+is HTTPS; on any other scheme the read is refused with the typed
+`Failure.build "customer-provided keys require HTTPS"` before a request is built. A completed
+service-SAS non-success returns only status; transport or error-body read failures remain the
+backend's fixed, redacted transport failure. -/
 def getBlob {m : Type → Type} [Monad m] [Blob.Transport m]
-    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef) :
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
+    (options : Blob.Azure.Client.GetBlobOptions := {}) :
     m (Except Blob.Azure.Client.Failure (Blob.Azure.Client.GetResult m)) :=
-  Blob.Azure.Client.getBlob client blob
+  Blob.Azure.Client.getBlob client blob options
 
 /-- `HEAD` a blob. A Shared Key non-success keeps the provider's error document only when the
 response carried one; otherwise it is the status alone. A completed service-SAS non-success is
@@ -123,11 +151,14 @@ def headBlob {m : Type → Type} [Monad m] [Blob.Transport m]
   Blob.Azure.Client.headBlob client blob
 
 /-- `PUT` a blob in one request, with the body carried whole and its exact byte count in
-`Content-Length`. -/
+`Content-Length`. A supplied customer-provided key contributes its three `x-ms-encryption-*`
+headers when the request target is HTTPS; on any other scheme the write is refused with the typed
+`Failure.build "customer-provided keys require HTTPS"` before a request is built. -/
 def putBlob {m : Type → Type} [Monad m] [Blob.Transport m]
     (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
-    (body : ByteArray) : m (Except Blob.Azure.Client.Failure Unit) :=
-  Blob.Azure.Client.putBlob client blob body
+    (body : ByteArray) (options : Blob.Azure.Client.PutBlobOptions := {}) :
+    m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.putBlob client blob body options
 
 /-- `DELETE` a blob. A 2xx answer is the whole outcome; an absent blob is the provider's typed
 error, not this module's guess. -/
