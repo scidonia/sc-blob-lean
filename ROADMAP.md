@@ -177,292 +177,198 @@ v0.5.1 `sc_tls` v0.3.0 change, so the TLS-only bump needs no separate step.
 Upstream #14 and #15 remain open behind core Lean and `sc-tls` changes; #50 (LeanIn 0.7.0) and
 #19 (HTTP/2) are unrelated to this path.
 
+
+
+
+## Work DAG: remaining surface, tests and fixes
+
+This section is the plan of record for the remaining blob work: the untested new surface,
+the test-harness setup, the filed defects, and the provider matrix once the extra accounts
+exist. Each item is an independently reviewable slice with its own branch and evidence;
+the collector is `dag/blob-remaining`, and `main` is only reached by the final pull request.
+
+A prefixed `A` item adds surface and tests; `F` items close the filed defects; `P1` runs
+the matrix on the additional providers once their credentials exist. Every fix item owes a
+behavior contract for the externally visible outcome, and the live harness row that
+observes it.
+
 ```json
 {
   "version": 2,
-  "amendments": [
-    {
-      "revision": 2,
-      "source": "#proposal",
-      "reason": "The adapter, example and test packages pin sc-http-lean independently; the v0.5.0 workspace pin cannot build the gate without updating those manifests, so C1 owns the workspace pin surfaces.",
-      "changes": [
-        {
-          "item": "C1",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "lakefile.lean",
-            "lake-manifest.json",
-            "AGENTS.md",
-            "README.md",
-            "ROADMAP.md",
-            "SPIKE.md",
-            "Blob/Azure/Client.lean"
-          ],
-          "to": [
-            "lakefile.lean",
-            "lake-manifest.json",
-            "AGENTS.md",
-            "README.md",
-            "ROADMAP.md",
-            "SPIKE.md",
-            "Blob/Azure/Client.lean",
-            "packages/transport-std/lakefile.lean",
-            "packages/transport-std/lake-manifest.json",
-            "packages/transport-leanin/lakefile.lean",
-            "packages/transport-leanin/lake-manifest.json",
-            "examples/azure/lake-manifest.json",
-            "examples/s3/lake-manifest.json",
-            "tests/azure-auth/lake-manifest.json",
-            "tests/azure/lake-manifest.json",
-            "tests/driver/lake-manifest.json",
-            "tests/provider/lake-manifest.json",
-            "tests/s3-list/lake-manifest.json",
-            "tests/s3-multipart/lake-manifest.json",
-            "tests/s3-object/lake-manifest.json",
-            "tests/s3-smoke/lake-manifest.json",
-            "tests/transport/lake-manifest.json"
-          ],
-          "basis": "shared-surface"
-        }
-      ]
-    },
-    {
-      "revision": 3,
-      "source": "#user",
-      "reason": "The user authorized the focused raw-form SAS regression to establish the admission-preservation claim; the planner withheld sign-off for that gap.",
-      "changes": [
-        {
-          "item": "C1",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "lakefile.lean",
-            "lake-manifest.json",
-            "AGENTS.md",
-            "README.md",
-            "ROADMAP.md",
-            "SPIKE.md",
-            "Blob/Azure/Client.lean",
-            "packages/transport-std/lakefile.lean",
-            "packages/transport-std/lake-manifest.json",
-            "packages/transport-leanin/lakefile.lean",
-            "packages/transport-leanin/lake-manifest.json",
-            "examples/azure/lake-manifest.json",
-            "examples/s3/lake-manifest.json",
-            "tests/azure-auth/lake-manifest.json",
-            "tests/azure/lake-manifest.json",
-            "tests/driver/lake-manifest.json",
-            "tests/provider/lake-manifest.json",
-            "tests/s3-list/lake-manifest.json",
-            "tests/s3-multipart/lake-manifest.json",
-            "tests/s3-object/lake-manifest.json",
-            "tests/s3-smoke/lake-manifest.json",
-            "tests/transport/lake-manifest.json"
-          ],
-          "to": [
-            "lakefile.lean",
-            "lake-manifest.json",
-            "AGENTS.md",
-            "README.md",
-            "ROADMAP.md",
-            "SPIKE.md",
-            "Blob/Azure/Client.lean",
-            "packages/transport-std/lakefile.lean",
-            "packages/transport-std/lake-manifest.json",
-            "packages/transport-leanin/lakefile.lean",
-            "packages/transport-leanin/lake-manifest.json",
-            "examples/azure/lake-manifest.json",
-            "examples/s3/lake-manifest.json",
-            "tests/azure-auth/lake-manifest.json",
-            "tests/azure/lake-manifest.json",
-            "tests/driver/lake-manifest.json",
-            "tests/provider/lake-manifest.json",
-            "tests/s3-list/lake-manifest.json",
-            "tests/s3-multipart/lake-manifest.json",
-            "tests/s3-object/lake-manifest.json",
-            "tests/s3-smoke/lake-manifest.json",
-            "tests/transport/lake-manifest.json",
-            "tests/azure/ClientContract.lean"
-          ]
-        },
-        {
-          "item": "C1",
-          "field": "evidence",
-          "kind": "criterion",
-          "from": [
-            "lake build",
-            "blob-spike-check",
-            "tests/proof-plan/run-axiom-audit.sh",
-            "tests/proof-sigv4/AxiomAudit.lean",
-            "tests/proof-sigv4/IAMVector.lean",
-            "the automatic loopback suites",
-            "lake-manifest.json records inputRev v0.5.0 and revision ef92459"
-          ],
-          "to": [
-            "lake build",
-            "blob-spike-check",
-            "tests/proof-plan/run-axiom-audit.sh",
-            "tests/proof-sigv4/AxiomAudit.lean",
-            "tests/proof-sigv4/IAMVector.lean",
-            "the automatic loopback suites",
-            "lake-manifest.json records inputRev v0.5.0 and revision ef92459",
-            "a planner-approved focused raw-query SAS regression covering a bare sig, sig= and the duplicate first-match admission"
-          ]
-        }
-      ]
-    }
-  ],
-  "collector": "dag/v06-c2",
+  "collector": "dag/blob-remaining",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop path:$PWD -c tests/gate/run.sh",
+  "gate": "nix develop path:$PWD -c lake build",
+  "interfaces": [
+    {
+      "id": "LIVE",
+      "name": "live interop harness and its provider rows",
+      "owner": "A3",
+      "surface": ["tests/live/", "tests/live-leanin/"]
+    }
+  ],
+  "settlements": [],
   "items": [
     {
-      "id": "C1",
-      "title": "Pin sc-http-lean v0.5.0",
-      "outcome": "The blob package pins sc-http-lean at tag v0.5.0 (commit ef92459), its Azure SAS reader uses the encoded-pair option values without changing which SAS URLs are accepted, and the build, check executable, both axiom audits and the automatic loopback suites are green on the pinned revision.",
+      "id": "A3",
+      "title": "Live harness shared setup and remaining probes",
+      "outcome": "The live harness sets and clears its own retention/immutability fixtures, and the Azure container-metadata, container-list marker and copy-status rows observe the provider outcomes.",
       "dependsOn": [],
-      "ownedPaths": [
-        "lakefile.lean",
-        "lake-manifest.json",
-        "AGENTS.md",
-        "README.md",
-        "ROADMAP.md",
-        "SPIKE.md",
-        "Blob/Azure/Client.lean",
-        "packages/transport-std/lakefile.lean",
-        "packages/transport-std/lake-manifest.json",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json",
-        "examples/azure/lake-manifest.json",
-        "examples/s3/lake-manifest.json",
-        "tests/azure-auth/lake-manifest.json",
-        "tests/azure/lake-manifest.json",
-        "tests/driver/lake-manifest.json",
-        "tests/provider/lake-manifest.json",
-        "tests/s3-list/lake-manifest.json",
-        "tests/s3-multipart/lake-manifest.json",
-        "tests/s3-object/lake-manifest.json",
-        "tests/s3-smoke/lake-manifest.json",
-        "tests/transport/lake-manifest.json",
-        "tests/azure/ClientContract.lean"
-      ],
-      "profile": "Focused",
-      "workflow": "build-first",
-      "evidence": [
-        "lake build",
-        "blob-spike-check",
-        "tests/proof-plan/run-axiom-audit.sh",
-        "tests/proof-sigv4/AxiomAudit.lean",
-        "tests/proof-sigv4/IAMVector.lean",
-        "the automatic loopback suites",
-        "lake-manifest.json records inputRev v0.5.0 and revision ef92459",
-        "a planner-approved focused raw-query SAS regression covering a bare sig, sig= and the duplicate first-match admission"
-      ],
-      "commit": "deps: pin sc-http-lean v0.5.0"
-    },
-    {
-      "id": "C2",
-      "title": "Surface an early final response during an upload",
-      "outcome": "An upload over either runtime adapter surfaces a final response that arrives while a source-backed request body is being written and stops the remaining source, instead of writing it all first or deadlocking.",
-      "dependsOn": [
-        "C1",
-        "C3",
-        "P1"
-      ],
-      "ownedPaths": [
-        "packages/transport-std/",
-        "packages/transport-leanin/",
-        "Blob/Transport.lean"
-      ],
+      "ownedPaths": ["tests/live/", "tests/live-leanin/"],
       "overlap": "serialize",
-      "order": 2,
-      "overlapNote": "the adapter packages and the transport seam are shared with P1",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "a scripted loopback peer that reads part of the source-backed upload body, sends the final response while the write is active, and stops reading",
-        "a red-before-green contract for TransportStd and TransportLeanin",
-        "tests/transport/run.sh"
-      ],
-      "commit": "transport: surface an early final response during an upload"
-    },
-    {
-      "id": "C3",
-      "title": "Bound a buffered response body",
-      "outcome": "A buffered response whose body exceeds the configured bound fails with a typed bound error and is not assembled without limit, through both runtime adapters.",
-      "dependsOn": [
-        "C1"
-      ],
-      "ownedPaths": [
-        "packages/transport-std/",
-        "packages/transport-leanin/",
-        "Blob/Transport.lean"
-      ],
-      "overlap": "serialize",
-      "order": 3,
-      "overlapNote": "the two adapter packages and the transport seam are shared with C2",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "a scripted peer that writes a body beyond the configured bound",
-        "a red-before-green contract for the buffered path",
-        "a typed bound error and no partial success"
-      ],
-      "commit": "transport: bound a buffered response body"
-    },
-    {
-      "id": "P1",
-      "title": "Pin sc-http-lean v0.6.0",
-      "outcome": "The workspace resolves sc-http-lean at tag v0.6.0 (commit d3648cf), including the v0.5.1 TLS change; existing behavior is preserved, and the build, check executable, both axiom audits and the automatic loopback suites are green on the pinned revision.",
-      "dependsOn": [
-        "C1",
-        "C3"
-      ],
-      "ownedPaths": [
-        "lakefile.lean",
-        "lake-manifest.json",
-        "AGENTS.md",
-        "README.md",
-        "ROADMAP.md",
-        "SPIKE.md",
-        "Blob/Azure/Client.lean",
-        "packages/transport-std/lakefile.lean",
-        "packages/transport-std/lake-manifest.json",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json",
-        "examples/azure/lake-manifest.json",
-        "examples/s3/lake-manifest.json",
-        "tests/azure-auth/lake-manifest.json",
-        "tests/azure/lake-manifest.json",
-        "tests/driver/lake-manifest.json",
-        "tests/provider/lake-manifest.json",
-        "tests/s3-list/lake-manifest.json",
-        "tests/s3-multipart/lake-manifest.json",
-        "tests/s3-object/lake-manifest.json",
-        "tests/s3-smoke/lake-manifest.json",
-        "tests/transport/lake-manifest.json",
-        "tests/azure/ClientContract.lean",
-        "packages/transport-std/BlobTransportStd.lean",
-        "packages/transport-leanin/BlobTransportLeanin.lean",
-        "Blob/Transport.lean"
-      ],
       "order": 1,
       "profile": "Focused",
       "workflow": "build-first",
-      "evidence": [
-        "lake build",
-        "blob-spike-check",
-        "tests/proof-plan/run-axiom-audit.sh",
-        "tests/proof-sigv4/AxiomAudit.lean",
-        "tests/proof-sigv4/IAMVector.lean",
-        "the automatic loopback suites",
-        "lake-manifest.json records inputRev v0.6.0 and revision d3648cf651880d97af92c22ba94886f9bd43c6f9"
-      ],
-      "commit": "deps: pin sc-http-lean v0.6.0"
+      "delivery": "branch",
+      "branch": "wi/a3-live-setup",
+      "evidence": ["live harness run against GCS/R2/Azure with the probe fixtures self-contained"],
+      "commit": "tests: make the live fixtures self-contained and record Azure metadata rows"
+    },
+    {
+      "id": "A1",
+      "title": "Azure blob listing and object versions",
+      "outcome": "Callers list blobs with prefix, delimiter, marker and versions through the Azure client, and the live harness observes the listing and version rows.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/Azure/", "tests/azure/"],
+      "overlap": "serialize",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/a1-azure-list",
+      "evidence": ["Azure client contract tests for the listing parse", "live listing/versions rows"],
+      "commit": "azure: add blob listing with prefixes, markers and versions"
+    },
+    {
+      "id": "A2",
+      "title": "S3 conditional, checksum, ACL and part-copy surface",
+      "outcome": "The S3 client carries Content-MD5 and If-None-Match on a put, exposes object/bucket ACLs, UploadPartCopy and ListMultipartUploads, each with a contract and a live row.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/", "tests/s3-"],
+      "overlap": "serialize",
+      "order": 8,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/a2-s3-surface",
+      "evidence": ["scripted-peer contract cases", "live rows for the conditional/checksum/ACL/part-copy cases"],
+      "commit": "s3: add conditional, checksum, ACL and multipart copy surface"
+    },
+    {
+      "id": "F1",
+      "title": "Delete semantics and Azure delete mapping",
+      "outcome": "An absent-key delete succeeds on the S3 surface for GCS as it does for R2/AWS while a missing bucket remains a typed failure, and the Azure delete maps the missing-blob 404 to its documented outcome; both have contracts and live rows.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/Object.lean", "Blob/Azure/Client.lean", "tests/s3-", "tests/azure/"],
+      "overlap": "serialize",
+      "order": 2,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/f1-delete",
+      "evidence": ["behavior contract: 204, 404 NoSuchKey, 404 NoSuchBucket", "live delete-missing rows on GCS/R2/Azure"],
+      "commit": "delete: normalize a missing-key 404 and map the Azure missing blob"
+    },
+    {
+      "id": "F2",
+      "title": "Bucket-level capability and error codes",
+      "outcome": "The S3 client and provider descriptors state ListBuckets/CreateBucket support per provider, and the missing-bucket code (GCS NoSuchBucket vs R2 AccessDenied) is observable without guessing.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/", "Blob/Provider.lean", "tests/s3-"],
+      "overlap": "serialize",
+      "order": 3,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/f2-bucket",
+      "evidence": ["provider capability table tests", "live ListBuckets and missing-bucket rows"],
+      "commit": "s3: declare bucket capabilities and preserve missing-bucket codes"
+    },
+    {
+      "id": "F3",
+      "title": "Object tags and multi-object delete capability",
+      "outcome": "Tagging and multi-object delete are declared supported or unsupported per provider, and an unsupported call fails with a documented error rather than a bare service error.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/", "tests/s3-"],
+      "overlap": "serialize",
+      "order": 4,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/f3-tags",
+      "evidence": ["capability contract per provider", "live tag and multi-delete rows"],
+      "commit": "s3: declare tagging and multi-delete capability"
+    },
+    {
+      "id": "F4",
+      "title": "Region scope and direct SAS",
+      "outcome": "A wrong-region signature is observable as the provider's own refusal or redirect, and the direct Azure service-SAS GET is either honoured or refused for a stated reason, with contracts and live rows.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/", "Blob/Azure/", "tests/s3-", "tests/azure/"],
+      "overlap": "serialize",
+      "order": 5,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/f4-region-sas",
+      "evidence": ["wrong-region and SAS contracts", "live wrong-region and direct-SAS rows"],
+      "commit": "s3: observe region scope; azure: settle the direct service-SAS path"
+    },
+    {
+      "id": "F5",
+      "title": "Customer-supplied keys",
+      "outcome": "The GCS CSEK put/get is either supported through the S3 client or declared unsupported with the provider's refusal, and the same decision is recorded for Azure CSEK.",
+      "dependsOn": ["A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/", "Blob/Azure/", "tests/s3-", "tests/azure/"],
+      "overlap": "serialize",
+      "order": 6,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/f5-csek",
+      "evidence": ["CSEK contract with the provider refusal captured", "live CSEK rows"],
+      "commit": "s3: settle the customer-supplied-key path"
+    },
+    {
+      "id": "F6",
+      "title": "Retention and versioning surface",
+      "outcome": "Bucket retention and object versioning are declared per provider, the GCS version listing works, R2 is declared unsupported, and Azure versions are reachable through the listing from A1.",
+      "dependsOn": ["A1", "A3"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["Blob/S3/", "Blob/Azure/", "tests/s3-", "tests/azure/"],
+      "overlap": "serialize",
+      "order": 9,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/f6-versioning",
+      "evidence": ["versioning capability contract", "GCS version listing, R2 refusal, Azure version rows"],
+      "commit": "s3: settle retention and versioning capability; azure: use the versioned listing"
+    },
+    {
+      "id": "P1",
+      "title": "Provider matrix on the additional backends",
+      "outcome": "The live matrix runs on AWS S3, Backblaze B2 and Hetzner Object Storage once their test buckets and credentials exist, and the observed differences are recorded against the same rows.",
+      "dependsOn": ["A1", "A2", "F1", "F2", "F3", "F4", "F5", "F6"],
+      "consumes": ["LIVE"],
+      "ownedPaths": ["tests/live/", "tests/live-leanin/"],
+      "overlap": "serialize",
+      "order": 10,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/p1-provider-matrix",
+      "evidence": ["live matrix results for AWS/B2/Hetzner", "provider-difference notes recorded"],
+      "commit": "tests: extend the live matrix to the additional providers"
     }
   ]
 }
