@@ -57,6 +57,6 @@
    "inputRev": "v0.3.0",
    "inherited": true,
    "configFile": "lakefile.lean"}],
- "name": "«blob-azure-contract»",
+ "name": "«blob-live-interop»",
  "lakeDir": ".lake",
  "fixedToolchain": true}

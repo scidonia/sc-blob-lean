@@ -90,10 +90,10 @@ nix develop path:$PWD -c tests/s3-smoke/run.sh
 
 ## Dependency
 
-The package pins `sc-http-lean` at tag `v0.6.0`:
+The package pins `sc-http-lean` at tag `v0.11.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.6.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.11.0"
 ```
 
 `lake-manifest.json` records the peeled commit
@@ -119,7 +119,7 @@ range semantics. It also does not depend on `scidonia-cloud-lean`; both clients 
 - Operations produce `Http.Request` values; signing and decoding are pure transformations.
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities, so
   `Std.Async` and LeanIn adapters live outside the core.
-- `sc-http-lean` v0.6.0 carries request bodies either as a whole `ByteArray` or as a replayable
+- `sc-http-lean` v0.11.0 carries request bodies either as a whole `ByteArray` or as a replayable
   `BodySource` with a declared length. The S3 object PUT (`PutBody`) and multipart part upload
   (`PartBody`) accept either form; other S3 operations remain whole-body only. A whole body is
   digested by the signer, while a source is left unopened and unhashed: its declared length

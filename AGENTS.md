@@ -53,7 +53,7 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.6.0`, whose manifest revision is
+The package pins `sc-http-lean` at tag `v0.11.0`, whose manifest revision is
 `d3648cf651880d97af92c22ba94886f9bd43c6f9` (annotated tag object
 `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`). The tag includes the v0.5.1 `sc_tls` v0.3.0 TLS
 change and closes upstream #53, the early response received while a source-backed request body is
