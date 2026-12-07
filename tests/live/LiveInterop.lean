@@ -776,10 +776,11 @@ private def s3Edges (reporter : Reporter) (provider host region access secret bu
   let ghost : Blob.S3.ObjectRef := { bucket := "live-interop-missing-bucket", key := "probe" }
   match ← Blob.S3.Object.getObject client ghost with
   | .error (.service response) =>
-      if response.code == "NoSuchBucket" then
-        reporter.pass s!"{provider} missing bucket (NoSuchBucket)"
+      let expected := if provider == "gcs" then "NoSuchBucket" else "AccessDenied"
+      if response.code == expected then
+        reporter.pass s!"{provider} missing bucket ({expected})"
       else
-        reporter.note s!"{provider} missing bucket code={response.code}"
+        reporter.fail s!"{provider} missing bucket" s!"expected {expected}, got {response.code}"
   | .error other => reporter.fail s!"{provider} missing bucket" s!"{repr other}"
   | .ok _ => reporter.fail s!"{provider} missing bucket" "unexpected success"
 
