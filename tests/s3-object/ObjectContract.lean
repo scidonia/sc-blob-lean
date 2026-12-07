@@ -413,22 +413,9 @@ private def checkPutSource (reporter : Reporter) (executable captureDir : String
         reporter.check "put source: signed x-amz-meta-color"
           (signed? capture "x-amz-meta-color")
 
-/-! ## DELETE -/
-
-/-- A DELETE reaches the peer as DELETE and a 2xx answer is the whole successful outcome.
-Why: deletion must reach the named object and treat the provider's 2xx as success. -/
-private def checkDelete (reporter : Reporter) (executable captureDir : String) : IO Unit :=
-  withPeer reporter executable "delete" (captureDir ++ "/delete.txt") fun peer => do
-    let client := objectClient peer.port
-    match ← runStd (S3.Object.deleteObject client objectRef) with
-    | .error failure => reporter.fail "delete: operation succeeds" (reprStr failure)
-    | .ok () => do
-        let capture ← readCapture (captureDir ++ "/delete.txt")
-        reporter.checkEq "delete: peer captured method" "DELETE" capture.method
-        reporter.checkEq "delete: peer captured target" "/bucket/key" capture.target
-
-/-! ## Typed service failures -/
-
+/-- A typed provider failure: the decoded class, code, and message are each bound to their own
+field of the response, so a document that keeps one token while changing another fails.
+Why: the response's class and its emitted code are separate promises to the caller. -/
 private def expectService (reporter : Reporter) (label : String)
     (expectedClass : S3.Error.ResponseClass) (expectedCode expectedMessage : String)
     (result : Except S3.Object.Failure α) : IO Bool :=
@@ -444,6 +431,56 @@ private def expectService (reporter : Reporter) (label : String)
   | .ok _ => do
       reporter.fail s!"{label}: service failure" "the operation succeeded"
       pure false
+
+/-! ## DELETE -/
+
+/-- A DELETE reaches the peer as DELETE and a 2xx answer is the whole successful outcome.
+Why: deletion must reach the named object and treat the provider's 2xx as success. -/
+private def checkDelete (reporter : Reporter) (executable captureDir : String) : IO Unit :=
+  withPeer reporter executable "delete" (captureDir ++ "/delete.txt") fun peer => do
+    let client := objectClient peer.port
+    match ← runStd (S3.Object.deleteObject client objectRef) with
+    | .error failure => reporter.fail "delete: operation succeeds" (reprStr failure)
+    | .ok () => do
+        let capture ← readCapture (captureDir ++ "/delete.txt")
+        reporter.checkEq "delete: peer captured method" "DELETE" capture.method
+        reporter.checkEq "delete: peer captured target" "/bucket/key" capture.target
+
+/-- A DELETE of an absent key is the operation succeeding: the provider's 404 `NoSuchKey`
+answer is idempotent, and the peer observed the DELETE for the named object.
+Why: repeating a delete must not be reported as a failure a caller has to reconcile. -/
+private def checkDeleteNoSuchKey (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/delete-no-such-key.txt"
+  withPeer reporter executable "error-404" capturePath fun peer => do
+    let client := objectClient peer.port
+    let result ← runStd (S3.Object.deleteObject client objectRef)
+    let capture ← readCapture capturePath
+    match result with
+    | .error failure =>
+        reporter.fail "delete absent key: operation succeeds" (reprStr failure)
+    | .ok () => reporter.pass "delete absent key: operation succeeds"
+    reporter.checkEq "delete absent key: peer captured method" "DELETE" capture.method
+    reporter.checkEq "delete absent key: peer captured target" "/bucket/key" capture.target
+
+/-- A DELETE refused because the bucket does not exist stays a typed service failure whose
+parsed `NoSuchBucket` code and `notFound` class are preserved, and the peer observed the DELETE
+for the named object.
+Why: an absent bucket is a caller error, not the idempotent absent key a repeated delete
+tolerates. -/
+private def checkDeleteNoSuchBucket (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/delete-no-such-bucket.txt"
+  withPeer reporter executable "error-404-no-such-bucket" capturePath fun peer => do
+    let client := objectClient peer.port
+    let result ← runStd (S3.Object.deleteObject client objectRef)
+    let capture ← readCapture capturePath
+    if ← expectService reporter "delete NoSuchBucket" .notFound "NoSuchBucket"
+        "The specified bucket does not exist." result then
+      reporter.checkEq "delete NoSuchBucket: peer captured method" "DELETE" capture.method
+      reporter.checkEq "delete NoSuchBucket: peer captured target" "/bucket/key" capture.target
+
+/-! ## Typed service failures -/
 
 /-- A 404 `NoSuchKey` GET maps onto `notFound` with the provider's code and message, and the
 peer-observed request is the GET that produced it.
@@ -521,6 +558,8 @@ def run (args : List String) : IO UInt32 := do
   checkPutBytes reporter executable captureDir
   checkPutSource reporter executable captureDir
   checkDelete reporter executable captureDir
+  checkDeleteNoSuchKey reporter executable captureDir
+  checkDeleteNoSuchBucket reporter executable captureDir
   checkNotFound reporter executable captureDir
   checkForbidden reporter executable captureDir
   checkPrecondition reporter executable captureDir

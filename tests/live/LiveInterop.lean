@@ -590,9 +590,14 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   | .error other => reporter.fail "azure head missing" s!"{repr other}"
   | .ok _ => reporter.fail "azure head missing" "unexpected success"
   match ← Blob.Azure.Client.deleteBlob client missingBlob with
-  | .error (.status status) => reporter.check "azure delete missing 404" (status.code == 404)
-  | .error other => reporter.fail "azure delete missing" s!"{repr other}"
-  | .ok () => reporter.note "azure delete missing 204"
+  | .error (.service status response) =>
+      reporter.check "azure delete missing 404 BlobNotFound"
+        (status.code == 404 && response.code == "BlobNotFound" &&
+          response.message == "The specified blob does not exist.")
+  | .error (.status status) =>
+      reporter.check "azure delete missing 404 without response details" (status.code == 404)
+  | .error error => reporter.fail "azure delete missing" s!"{repr error}"
+  | .ok () => reporter.fail "azure delete missing" "the operation unexpectedly succeeded"
 
   -- immutability: the run script provisions a disposable container with a container-scoped
   -- immutability policy; a delete inside the retention window must be refused.
@@ -653,18 +658,42 @@ private def s3Edges (reporter : Reporter) (provider host region access secret bu
   let client : Blob.Client StdM := { endpoint, credentials, clock := nowTs }
   let edgeBody : ByteArray := "live-interop edge payload 0123456789\n".toUTF8
 
-  -- absent object
-  let missing : Blob.S3.ObjectRef := { bucket, key := "live-interop/missing.txt" }
-  match ← Blob.S3.Object.getObject client missing with
-  | .error (.service response) => reporter.pass s!"{provider} get missing ({response.code})"
-  | .error other => reporter.fail s!"{provider} get missing" s!"{repr other}"
-  | .ok _ => reporter.fail s!"{provider} get missing" "unexpected success"
-  match ← Blob.S3.Object.headObject client missing with
-  | .error _ => reporter.pass s!"{provider} head missing (typed failure)"
-  | .ok _ => reporter.fail s!"{provider} head missing" "unexpected success"
-  match ← Blob.S3.Object.deleteObject client missing with
-  | .ok () => reporter.pass s!"{provider} delete missing (idempotent)"
-  | .error error => reporter.fail s!"{provider} delete missing" s!"{repr error}"
+  -- absent object: require a distinct key and confirm its exact missing-key response before
+  -- sending DELETE, so an existing object cannot stand in for an idempotent delete.
+  let epoch ← wallSeconds
+  let millis ← liftM (n := StdM) (BaseIO.toIO IO.monoMsNow)
+  let missing : Blob.S3.ObjectRef :=
+    { bucket, key := s!"live-interop/missing-{epoch}-{millis}.txt" }
+  let absent ←
+    match ← Blob.S3.Object.getObject client missing with
+    | .error (.service response) =>
+        if response.code == "NoSuchKey" then
+          reporter.pass s!"{provider} get missing NoSuchKey"
+          pure true
+        else
+          reporter.fail s!"{provider} get missing precondition"
+            s!"GET reported {response.code}, expected NoSuchKey; delete not sent"
+          pure false
+    | .error other =>
+        reporter.fail s!"{provider} get missing precondition"
+          s!"GET failed before the delete ({repr other}); delete not sent"
+        pure false
+    | .ok result => do
+        result.stream.close
+        reporter.fail s!"{provider} get missing precondition"
+          "the unique key already existed; delete not sent"
+        pure false
+  if absent then do
+    match ← Blob.S3.Object.headObject client missing with
+    | .error _ =>
+        reporter.pass s!"{provider} head missing after GET NoSuchKey"
+        match ← Blob.S3.Object.deleteObject client missing with
+        | .ok () => reporter.pass s!"{provider} delete missing (idempotent)"
+        | .error error => reporter.fail s!"{provider} delete missing" s!"{repr error}"
+    | .ok _ =>
+        reporter.fail s!"{provider} head missing" "unexpected success; delete not sent"
+  else
+    pure ()
 
   -- conditional and range
   let cond : Blob.S3.ObjectRef := { bucket, key := "live-interop/conditional.txt" }

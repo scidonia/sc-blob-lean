@@ -29,6 +29,7 @@
  *   put                     200, empty body, after reading the declared request body
  *   delete                  204, empty body
  *   error-404               404 with a NoSuchKey `<Error>` document
+ *   error-404-no-such-bucket 404 with a NoSuchBucket `<Error>` document
  *   error-403               403 with an AccessDenied `<Error>` document
  *   error-412               412 with a PreconditionFailed `<Error>` document
  */
@@ -393,6 +394,9 @@ int main(int argc, char **argv) {
   } else if (strcmp(mode, "error-404") == 0) {
     status = respond_error(client, 404, "Not Found", "NoSuchKey",
                            "The specified key does not exist.");
+  } else if (strcmp(mode, "error-404-no-such-bucket") == 0) {
+    status = respond_error(client, 404, "Not Found", "NoSuchBucket",
+                           "The specified bucket does not exist.");
   } else if (strcmp(mode, "error-403") == 0) {
     status = respond_error(client, 403, "Forbidden", "AccessDenied",
                            "Access Denied.");

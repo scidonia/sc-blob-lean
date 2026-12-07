@@ -606,6 +606,89 @@ private def checkDeleteBlob (reporter : Reporter) (executable captureDir fixture
         reporter.checkEq "AZC1d: Authorization matches the independent signer"
           .exact capture.auth
 
+/-- A DELETE of an absent blob whose 404 carries the decoded `BlobNotFound` document keeps the
+provider's document: the status, code, and message are each bound to their own field, and the
+request is the DELETE for the named blob.
+Why: a Shared Key non-success that carried an error document is exactly what the caller gets to
+reconcile, so the provider's own Code and Message must survive. -/
+private def checkDeleteBlobNotFound (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/delete-not-found.txt"
+  withPeer reporter executable "error-404" capturePath fixtures fun peer => do
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult peer (requestOf .delete (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion)])
+    let result ← runStd (Blob.Azure.Client.deleteBlob
+      (clientFor peer.port (.sharedKey credentials)) blob)
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error (.service status response) => do
+        reporter.checkEq "AZC1d-missing: status" 404 status.code
+        reporter.checkEq "AZC1d-missing: code" "BlobNotFound" response.code
+        reporter.checkEq "AZC1d-missing: message" "Blob fixture says missing." response.message
+    | .error (.status status) =>
+        reporter.fail "AZC1d-missing: decoded service failure"
+          s!"the failure carried only status {status.code} instead of the provider document"
+    | .error _ =>
+        reporter.fail "AZC1d-missing: decoded service failure"
+          "the operation returned a different typed failure"
+    | .ok () =>
+        reporter.fail "AZC1d-missing: decoded service failure" "the operation succeeded"
+    reporter.checkEq "AZC1d-missing: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZC1d-missing: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZC1d-missing: method" "DELETE" capture.method
+        reporter.checkEq "AZC1d-missing: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZC1d-missing: x-ms-version" (some apiVersion)
+          (header? capture "x-ms-version")
+        reporter.checkEq "AZC1d-missing: x-ms-date" (some expectedHttpDate)
+          (header? capture "x-ms-date")
+        reporter.checkEq "AZC1d-missing: Authorization matches the independent signer"
+          .exact capture.auth
+
+/-- A DELETE of an absent blob whose 404 carries no provider document keeps the status-only
+outcome: the caller sees the 404 status and no decoded document, and the request is the DELETE
+for the named blob.
+Why: an empty non-success body carries nothing to decode, so the status is the whole answer and
+a parser diagnostic must not be invented. -/
+private def checkDeleteBlobNotFoundEmpty (reporter : Reporter)
+    (executable captureDir fixtures : String) : IO Unit :=
+  let capturePath := captureDir ++ "/delete-not-found-empty.txt"
+  withPeer reporter executable "error-404-empty" capturePath fixtures fun peer => do
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult peer (requestOf .delete (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion)])
+    let result ← runStd (Blob.Azure.Client.deleteBlob
+      (clientFor peer.port (.sharedKey credentials)) blob)
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error (.status status) =>
+        reporter.checkEq "AZC1d-missing-empty: status-only failure" 404 status.code
+    | .error (.service status response) =>
+        reporter.fail "AZC1d-missing-empty: status-only failure"
+          s!"the failure carried the provider code {reprStr response.code} at status {status.code}"
+    | .error _ =>
+        reporter.fail "AZC1d-missing-empty: status-only failure"
+          "the operation returned a different typed failure"
+    | .ok () =>
+        reporter.fail "AZC1d-missing-empty: status-only failure" "the operation succeeded"
+    reporter.checkEq "AZC1d-missing-empty: one request" 1 captures.size
+    match captures[0]? with
+    | none =>
+        reporter.fail "AZC1d-missing-empty: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZC1d-missing-empty: method" "DELETE" capture.method
+        reporter.checkEq "AZC1d-missing-empty: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZC1d-missing-empty: x-ms-version" (some apiVersion)
+          (header? capture "x-ms-version")
+        reporter.checkEq "AZC1d-missing-empty: x-ms-date" (some expectedHttpDate)
+          (header? capture "x-ms-date")
+        reporter.checkEq "AZC1d-missing-empty: Authorization matches the independent signer"
+          .exact capture.auth
+
 /-! ## C2 — block upload -/
 
 /-- The exact public request body for the block-list commit: a compact `BlockList` with the two
@@ -1746,6 +1829,8 @@ def run (args : List String) : IO UInt32 := do
   checkGetBlob reporter executable captureDir fixtures
   checkHeadBlob reporter executable captureDir fixtures
   checkDeleteBlob reporter executable captureDir fixtures
+  checkDeleteBlobNotFound reporter executable captureDir fixtures
+  checkDeleteBlobNotFoundEmpty reporter executable captureDir fixtures
   checkGatedGet reporter executable captureDir fixtures
   checkUploadBlocks reporter executable captureDir fixtures
   checkCreateContainer reporter executable captureDir fixtures

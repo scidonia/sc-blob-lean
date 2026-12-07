@@ -44,6 +44,7 @@
  *   list              page 1 then page 2 from the container fixtures
  *   delete-container  204
  *   error-404         404 with the fixed BlobNotFound document
+ *   error-404-empty   404 with no body and no provider document
  *   close             validate and record one request, then close with no response
  *   unsupported       204 for any request (the direct-transport probe and any stray send)
  *   listbuckets       204 for any request
@@ -571,6 +572,10 @@ static int respond_for(int fd, const char *mode, int index, const char *fixtures
       return -1;
     return respond_meta(fd, 404, "Not Found", "Content-Type: application/xml\r\n",
                         (long)length, g_fixture, length);
+  }
+  if (strcmp(mode, "error-404-empty") == 0) {
+    return respond_meta(fd, 404, "Not Found", "Content-Type: application/xml\r\n",
+                        0, NULL, 0);
   }
   if (strcmp(mode, "unexpected-root") == 0) {
     size_t length = 0;
