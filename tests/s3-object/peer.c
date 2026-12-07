@@ -4,7 +4,8 @@
  * It binds 127.0.0.1 on an ephemeral port, prints `PORT <n>`, serves exactly one connection,
  * and exits. It never resolves a name or contacts the public network.
  *
- * Usage: peer <mode> <capture-path> [<expected-region> <expected-service>]
+ * Usage: peer <mode> <capture-path>
+ *            [<expected-request-region> <expected-provider-region> <expected-service>]
  *
  * Before answering, it writes a capture of the request it received:
  *
@@ -12,14 +13,18 @@
  *   TARGET <request-target>
  *   HEADER <lowercased-name> <value>      (only the headers this contract observes)
  *   SIGNED <lowercased-name>              (one per SignedHeaders entry)
- *   SCOPE_REGION_MATCH <true|false>       (only when scope expectations are given)
- *   SCOPE_SERVICE_MATCH <true|false>      (only when scope expectations are given)
+ *   SCOPE_MATCHES_REQUEST_REGION <true|false>  (only when scope expectations are given)
+ *   SCOPE_MATCHES_PROVIDER_REGION <true|false> (only when scope expectations are given)
+ *   SCOPE_MATCHES_SERVICE <true|false>         (only when scope expectations are given)
  *   LENGTH <received body bytes>
  *   BODY <lowercase hex of the received body>
  *
  * The capture never includes Authorization, the signature, the credential scope, the access
  * key, or a session token: only the SignedHeaders *names* are extracted from Authorization,
- * and the credential scope is reduced to two booleans before anything is written.
+ * and the credential scope is reduced to three booleans before anything is written. The two
+ * region expectations are distinct — the caller's configured request region and the provider's
+ * own region for the bucket — so one capture shows both that the wire followed the caller and
+ * that it differs from what the provider serves.
  *
  * Modes:
  *   get                     200 chunked, `alpha` then `beta` after the consumer's readiness byte
@@ -39,6 +44,7 @@
  *   error-404-no-such-bucket 404 with a NoSuchBucket `<Error>` document
  *   error-403               403 with an AccessDenied `<Error>` document
  *   error-412               412 with a PreconditionFailed `<Error>` document
+ *   error-301-permanent-redirect 301 with a PermanentRedirect `<Error>` document
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -149,16 +155,20 @@ static void emit_signed_headers(FILE *out, const char *authorization) {
   }
 }
 
-/* Compare the credential scope's region and service with the values the caller expects,
-   emitting only two booleans. The access key, the scope text, the signature, and the
-   Authorization value itself are never written. */
+/* Compare the credential scope's region with the caller's configured request region and with
+   the provider's own region, and its service with the expected service, emitting only three
+   booleans. The access key, the scope text, the signature, and the Authorization value itself
+   are never written. */
 static void emit_scope_matches(FILE *out, const char *authorization,
-                               const char *expected_region,
+                               const char *expected_request_region,
+                               const char *expected_provider_region,
                                const char *expected_service) {
-  if (expected_region == NULL || expected_service == NULL)
+  if (expected_request_region == NULL || expected_provider_region == NULL ||
+      expected_service == NULL)
     return;
-  int region_match = 0;
-  int service_match = 0;
+  int request_region_matches = 0;
+  int provider_region_matches = 0;
+  int service_matches = 0;
   const char *at = strstr(authorization, "Credential=");
   if (at != NULL) {
     at += strlen("Credential=");
@@ -177,12 +187,16 @@ static void emit_scope_matches(FILE *out, const char *authorization,
          token = strtok_r(NULL, "/", &save))
       fields[count++] = token;
     if (count == sizeof fields / sizeof fields[0]) {
-      region_match = strcmp(fields[2], expected_region) == 0;
-      service_match = strcmp(fields[3], expected_service) == 0;
+      request_region_matches = strcmp(fields[2], expected_request_region) == 0;
+      provider_region_matches = strcmp(fields[2], expected_provider_region) == 0;
+      service_matches = strcmp(fields[3], expected_service) == 0;
     }
   }
-  fprintf(out, "SCOPE_REGION_MATCH %s\n", region_match ? "true" : "false");
-  fprintf(out, "SCOPE_SERVICE_MATCH %s\n", service_match ? "true" : "false");
+  fprintf(out, "SCOPE_MATCHES_REQUEST_REGION %s\n",
+          request_region_matches ? "true" : "false");
+  fprintf(out, "SCOPE_MATCHES_PROVIDER_REGION %s\n",
+          provider_region_matches ? "true" : "false");
+  fprintf(out, "SCOPE_MATCHES_SERVICE %s\n", service_matches ? "true" : "false");
 }
 
 static int read_body(int fd, const unsigned char *buffer, size_t head_length,
@@ -212,7 +226,8 @@ static int read_body(int fd, const unsigned char *buffer, size_t head_length,
    complete head. `declared` receives Content-Length, or -1 when absent. */
 static int observe_request(FILE *out, const unsigned char *buffer,
                            size_t head_length, long *declared,
-                           const char *expected_region,
+                           const char *expected_request_region,
+                           const char *expected_provider_region,
                            const char *expected_service) {
   char head[HEAD_CAP + 1];
   if (head_length > HEAD_CAP)
@@ -254,7 +269,8 @@ static int observe_request(FILE *out, const unsigned char *buffer,
     char *value = trim(colon + 1);
     if (strcasecmp(name, "Authorization") == 0) {
       emit_signed_headers(out, value);
-      emit_scope_matches(out, value, expected_region, expected_service);
+      emit_scope_matches(out, value, expected_request_region,
+                         expected_provider_region, expected_service);
     } else if (observed_header(name)) {
       lowercase(name);
       fprintf(out, "HEADER %s %s\n", name, value);
@@ -308,16 +324,17 @@ static int respond_error(int fd, int status, const char *reason,
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3 && argc != 5) {
+  if (argc != 3 && argc != 6) {
     fprintf(stderr,
             "usage: peer <mode> <capture-path> "
-            "[<expected-region> <expected-service>]\n");
+            "[<expected-request-region> <expected-provider-region> <expected-service>]\n");
     return 2;
   }
   const char *mode = argv[1];
   const char *capture_path = argv[2];
-  const char *expected_region = argc == 5 ? argv[3] : NULL;
-  const char *expected_service = argc == 5 ? argv[4] : NULL;
+  const char *expected_request_region = argc == 6 ? argv[3] : NULL;
+  const char *expected_provider_region = argc == 6 ? argv[4] : NULL;
+  const char *expected_service = argc == 6 ? argv[5] : NULL;
   signal(SIGPIPE, SIG_IGN);
 
   int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -379,7 +396,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   long declared = -1;
-  if (observe_request(out, buffer, head_length, &declared, expected_region,
+  if (observe_request(out, buffer, head_length, &declared,
+                      expected_request_region, expected_provider_region,
                       expected_service) != 0) {
     fprintf(stderr, "peer: malformed request head\n");
     fclose(out);
@@ -458,6 +476,9 @@ int main(int argc, char **argv) {
       status = -1;
     else if ((status = send_all(client, head, (size_t)head_length)) == 0)
       status = send_all(client, tagging, sizeof tagging - 1);
+  } else if (strcmp(mode, "error-301-permanent-redirect") == 0) {
+    status = respond_error(client, 301, "Moved Permanently", "PermanentRedirect",
+                           "The bucket is not served from this region; use its region endpoint.");
   } else if (strcmp(mode, "error-501") == 0) {
     status = respond_error(client, 501, "Not Implemented", "NotImplemented",
                            "The requested operation is not implemented.");

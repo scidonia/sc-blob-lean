@@ -10,12 +10,13 @@
   Each scenario asserts the operation's observable result and, where a request header is part
   of the outcome, the captured value bound to that field and its presence in `SignedHeaders`.
   The capture never carries the Authorization value, the signature, the credential, or a token:
-  the peer reduces the credential scope to two match booleans without writing it. The refusal
-  cases and the multi-delete control give their client the same loopback endpoint as the
-  descriptor, so a request that reaches the peer is the request the descriptor names. The two
-  supported AWS tagging routes instead point their client at a second decoy peer; both peers
-  capture the request, so a request that followed the client instead of the descriptor is
-  observable.
+  the peer reduces the credential scope to three match booleans without writing it, comparing
+  the scope region against both the caller's configured request region and the provider's own
+  region. The refusal cases and the multi-delete control give their client the same loopback
+  endpoint as the descriptor, so a request that reaches the peer is the request the descriptor
+  names. The two supported AWS tagging routes instead point their client at a second decoy
+  peer; both peers capture the request, so a request that followed the client instead of the
+  descriptor is observable.
 -/
 import Blob.S3
 import Blob.S3.Object
@@ -83,10 +84,11 @@ private def stopPeer (peer : Peer) : IO Unit := do
   try let _ ← peer.child.wait catch _ => pure ()
 
 private def startPeer (executable mode capturePath : String)
-    (scope : Option (String × String)) : IO Peer := do
+    (scope : Option (String × String × String)) : IO Peer := do
   let args :=
     match scope with
-    | some (region, service) => #[mode, capturePath, region, service]
+    | some (requestRegion, providerRegion, service) =>
+        #[mode, capturePath, requestRegion, providerRegion, service]
     | none => #[mode, capturePath]
   let child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit } ←
     IO.Process.spawn {
@@ -111,10 +113,11 @@ private def signalPeer (peer : Peer) : IO Unit := do
   peer.child.stdin.putStr "x"
   peer.child.stdin.flush
 
-/-- Run one scenario against a freshly started peer that is told which credential scope region
-and service to expect. The peer emits only the two match booleans; it never writes the scope. -/
+/-- Run one scenario against a freshly started peer that is told the request region the caller
+configures, the region the provider serves the bucket from, and the service to expect. The peer
+emits only the three match booleans; it never writes the scope. -/
 private def withPeerScoped (reporter : Reporter) (executable mode capturePath : String)
-    (scope : Option (String × String)) (body : Peer → IO Unit) : IO Unit := do
+    (scope : Option (String × String × String)) (body : Peer → IO Unit) : IO Unit := do
   try
     let peer ← startPeer executable mode capturePath scope
     let outcome ←
@@ -139,11 +142,14 @@ structure Capture where
   target : String := ""
   headers : Array (String × String) := #[]
   signed : Array String := #[]
-  /-- Whether the request's credential scope region matched the value the peer was told to
-  expect; `none` when the peer was given no expectation. -/
-  scopeRegionMatch : Option Bool := none
+  /-- Whether the request's credential scope region matched the caller's configured request
+  region the peer was told to expect; `none` when the peer was given no expectation. -/
+  scopeMatchesRequestRegion : Option Bool := none
+  /-- Whether the request's credential scope region matched the region the provider serves the
+  bucket from, which the peer was told to expect separately. -/
+  scopeMatchesProviderRegion : Option Bool := none
   /-- Whether the request's credential scope service matched the peer's expectation. -/
-  scopeServiceMatch : Option Bool := none
+  scopeMatchesService : Option Bool := none
   length : Nat := 0
   bodyHex : String := ""
 deriving Repr
@@ -168,10 +174,12 @@ private def parseCapture (text : String) : Capture :=
             let (name, value) := splitFirst rest
             capture := { capture with headers := capture.headers.push (name.toLower, value) }
         | "SIGNED" => capture := { capture with signed := capture.signed.push rest.toLower }
-        | "SCOPE_REGION_MATCH" =>
-            capture := { capture with scopeRegionMatch := some (rest == "true") }
-        | "SCOPE_SERVICE_MATCH" =>
-            capture := { capture with scopeServiceMatch := some (rest == "true") }
+        | "SCOPE_MATCHES_REQUEST_REGION" =>
+            capture := { capture with scopeMatchesRequestRegion := some (rest == "true") }
+        | "SCOPE_MATCHES_PROVIDER_REGION" =>
+            capture := { capture with scopeMatchesProviderRegion := some (rest == "true") }
+        | "SCOPE_MATCHES_SERVICE" =>
+            capture := { capture with scopeMatchesService := some (rest == "true") }
         | "LENGTH" => capture := { capture with length := rest.toNat?.getD 0 }
         | "BODY" => capture := { capture with bodyHex := rest }
         | _ => pure ()
@@ -549,6 +557,59 @@ private def checkPrecondition (reporter : Reporter) (executable captureDir : Str
       reporter.checkEq "412 PreconditionFailed: peer captured method" "PUT" capture.method
       reporter.checkEq "412 PreconditionFailed: peer captured target" "/bucket/key" capture.target
 
+/-- The fixed provider-shaped refusal code a wrong-region request is answered with. The code is
+the document's own text; which provider answers this way is the live rows' observation, not this
+peer's claim. -/
+private def wrongRegionCode : String := "PermanentRedirect"
+
+/-- The fixed message carried by that refusal. The peer contacts no provider, so this text is
+this contract's own fixed answer rather than a provider's wording. -/
+private def wrongRegionMessage : String :=
+  "The bucket is not served from this region; use its region endpoint."
+
+/-- The region the caller configures on its endpoint for this scenario, and the region it
+therefore signs the request for. -/
+private def configuredRegion : String := "us-east-1"
+
+/-- The region the bucket's provider serves it from, which differs from the caller's configured
+`us-east-1`; the peer compares the request's scope region against each one separately. -/
+private def providerRegion : String := "auto"
+
+/-- A caller whose endpoint names `us-east-1` signs the PUT for that scope, and the peer — which
+expects the caller's `us-east-1` request region, the bucket's provider region `auto`, and
+service `s3` — answers with a provider-shaped 301 `PermanentRedirect`. On the same captured
+request, the peer reports the scope region matching the request region (`true`), matching the
+provider region (`false`), and the service matching `s3` (`true`); the exact refusal code and
+message arrive as `.service` for the PUT to `/bucket/key`.
+Why: a caller must see the provider's own refusal for a region the bucket does not use, and the
+scope on the wire is the one the configured endpoint names. -/
+private def checkWrongRegionRedirect (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/wrong-region-redirect.txt"
+  withPeerScoped reporter executable "error-301-permanent-redirect" capturePath
+      (some (configuredRegion, providerRegion, "s3")) fun peer => do
+    let base := objectClient peer.port
+    let client := { base with endpoint := { base.endpoint with region := configuredRegion } }
+    let result ← runStd (S3.Object.putObject client objectRef (.bytes putBytes))
+    let capture ← readCapture capturePath
+    reporter.checkEq "wrong region: peer captured method" "PUT" capture.method
+    reporter.checkEq "wrong region: peer captured target" "/bucket/key" capture.target
+    reporter.checkEq "wrong region: credential scope region equals the configured us-east-1"
+      (some true) capture.scopeMatchesRequestRegion
+    reporter.checkEq "wrong region: credential scope region differs from the provider auto"
+      (some false) capture.scopeMatchesProviderRegion
+    reporter.checkEq "wrong region: credential scope service matches s3"
+      (some true) capture.scopeMatchesService
+    match result with
+    | .error (.service response) => do
+        reporter.checkEq "wrong region: exact provider code" wrongRegionCode response.code
+        reporter.checkEq "wrong region: exact provider message" wrongRegionMessage
+          response.message
+    | .error failure =>
+        reporter.fail "wrong region: provider refusal" (reprStr failure)
+    | .ok () =>
+        reporter.fail "wrong region: provider refusal" "the operation succeeded"
+
 /-! ## Provider capability refusals -/
 
 /-- The descriptor resolves and its endpoint is redirected to the loopback peer, keeping the
@@ -617,7 +678,8 @@ private def checkMultiDeleteControl (reporter : Reporter) (executable captureDir
   | .error refusal =>
       reporter.fail "R2 multi-delete control: descriptor resolves" (reprStr refusal)
   | .ok resolved => do
-      let scope := some (resolved.endpoint.region, resolved.endpoint.service)
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
       withPeerScoped reporter executable "delete-objects" capturePath scope fun peer => do
         let reads ← IO.mkRef 0
         let descriptor := loopbackDescriptor resolved peer.port
@@ -638,9 +700,9 @@ private def checkMultiDeleteControl (reporter : Reporter) (executable captureDir
             reporter.check "R2 multi-delete control: signed field host"
               (signed? capture "host")
             reporter.checkEq "R2 multi-delete control: credential scope region matches descriptor"
-              (some true) capture.scopeRegionMatch
+              (some true) capture.scopeMatchesRequestRegion
             reporter.checkEq "R2 multi-delete control: credential scope service matches descriptor"
-              (some true) capture.scopeServiceMatch
+              (some true) capture.scopeMatchesService
             reporter.checkEq "R2 multi-delete control: captured body"
               (hexOf (Blob.S3.deleteObjectsBody controlKeys).toUTF8) capture.bodyHex
             reporter.checkEq "R2 multi-delete control: clock read once" 1 (← reads.get)
@@ -723,7 +785,7 @@ private def decoyEndpoint (port : Nat) : Blob.S3.Endpoint :=
 /-- Run one tagging scenario against the descriptor peer, which answers and captures, and a
 decoy peer that captures any request the client's endpoint diverts to it. -/
 private def withTaggingPeers (reporter : Reporter) (executable descriptorMode : String)
-    (descriptorPath decoyPath : String) (scope : Option (String × String))
+    (descriptorPath decoyPath : String) (scope : Option (String × String × String))
     (body : Peer → Peer → IO Unit) : IO Unit :=
   withPeerScoped reporter executable "error-501" decoyPath none fun decoy =>
     withPeerScoped reporter executable descriptorMode descriptorPath scope fun descriptor =>
@@ -747,7 +809,8 @@ private def checkAwsPutTagging (reporter : Reporter) (executable captureDir : St
   | .error refusal =>
       reporter.fail "AWS tagging PUT: descriptor resolves" (reprStr refusal)
   | .ok resolved => do
-      let scope := some (resolved.endpoint.region, resolved.endpoint.service)
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
       withTaggingPeers reporter executable "put-tagging" descriptorPath decoyPath scope
         fun descriptorPeer decoy => do
           let descriptor := loopbackDescriptor resolved descriptorPeer.port
@@ -768,9 +831,9 @@ private def checkAwsPutTagging (reporter : Reporter) (executable captureDir : St
             (some (expectedTaggingHost descriptor.endpoint)) (header? capture "host")
           reporter.check "AWS tagging PUT: signed field host" (signed? capture "host")
           reporter.checkEq "AWS tagging PUT: credential scope region matches descriptor"
-            (some true) capture.scopeRegionMatch
+            (some true) capture.scopeMatchesRequestRegion
           reporter.checkEq "AWS tagging PUT: credential scope service matches descriptor"
-            (some true) capture.scopeServiceMatch
+            (some true) capture.scopeMatchesService
           reporter.checkEq "AWS tagging PUT: body carries exactly one color=blue tag"
             (hexOf expectedTaggingBody.toUTF8) capture.bodyHex
           reporter.check "AWS tagging PUT: decoy peer captured nothing"
@@ -790,7 +853,8 @@ private def checkAwsGetTagging (reporter : Reporter) (executable captureDir : St
   | .error refusal =>
       reporter.fail "AWS tagging GET: descriptor resolves" (reprStr refusal)
   | .ok resolved => do
-      let scope := some (resolved.endpoint.region, resolved.endpoint.service)
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
       withTaggingPeers reporter executable "get-tagging" descriptorPath decoyPath scope
         fun descriptorPeer decoy => do
           let descriptor := loopbackDescriptor resolved descriptorPeer.port
@@ -812,9 +876,9 @@ private def checkAwsGetTagging (reporter : Reporter) (executable captureDir : St
             (some (expectedTaggingHost descriptor.endpoint)) (header? capture "host")
           reporter.check "AWS tagging GET: signed field host" (signed? capture "host")
           reporter.checkEq "AWS tagging GET: credential scope region matches descriptor"
-            (some true) capture.scopeRegionMatch
+            (some true) capture.scopeMatchesRequestRegion
           reporter.checkEq "AWS tagging GET: credential scope service matches descriptor"
-            (some true) capture.scopeServiceMatch
+            (some true) capture.scopeMatchesService
           reporter.check "AWS tagging GET: decoy peer captured nothing"
             (!(← fileExists decoyPath))
           reporter.checkEq "AWS tagging GET: clock read once" 1 (← reads.get)
@@ -861,6 +925,7 @@ def run (args : List String) : IO UInt32 := do
   checkNotFound reporter executable captureDir
   checkForbidden reporter executable captureDir
   checkPrecondition reporter executable captureDir
+  checkWrongRegionRedirect reporter executable captureDir
   -- Why: the control proves the peer and clock observe effects before any refusal is read.
   checkMultiDeleteControl reporter executable captureDir
   -- Why: AWS documents object tagging, so both calls must reach the descriptor's endpoint.
