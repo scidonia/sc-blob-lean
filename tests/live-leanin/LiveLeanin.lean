@@ -138,6 +138,36 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
   | .error error => IO.println s!"FAIL {provider} delete: {repr error}"
   | .ok () => IO.println s!"PASS {provider} delete"
 
+  -- wrong-region scope: a SigV4 request signed for us-east-1 is either accepted, a counted
+  -- provider outcome, or answered by the provider with a typed refusal or redirect. Only a typed
+  -- service response counts as the provider's refusal or redirect; a local failure before one
+  -- arrives is reported as a non-provider failure and is never counted as a refusal.
+  let wrongEndpoint : Blob.S3.Endpoint := { scheme := "https", host, region := "us-east-1" }
+  let wrongClient : Blob.Client LeaninM :=
+    { endpoint := wrongEndpoint, credentials, clock := pure timestamp }
+  let wrongObj : Blob.S3.ObjectRef := { bucket, key := "live-leanin/wrong-region.txt" }
+  match ← runS3 executor controls (Blob.S3.Object.putObject wrongClient wrongObj (.bytes probeBody)) with
+  | .ok () =>
+      IO.println s!"PASS {provider} wrong region accepted"
+      match ← runS3 executor controls (Blob.S3.Object.deleteObject client wrongObj) with
+      | .ok () => pure ()
+      | .error (.service response) =>
+          IO.println s!"FAIL {provider} wrong region cleanup: the provider refused with {response.code}"
+      | .error _ =>
+          IO.println s!"FAIL {provider} wrong region cleanup: the delete did not complete"
+  | .error (.service response) =>
+      IO.println s!"PASS {provider} wrong region refused/redirected ({response.code})"
+  | .error error =>
+      let stage :=
+        match error with
+        | .unsupported _ => "the provider descriptor refused the operation before dispatch"
+        | .transport _ => "the carrier did not complete the exchange"
+        | .build _ => "the request was not built"
+        | .sign _ => "the request was not signed"
+        | .decode _ => "the answer was not a typed S3 error document"
+        | .service _ => "the provider answer was not classified"
+      IO.println s!"FAIL {provider} wrong region: non-provider failure ({stage}); no provider refusal or redirect was observed"
+
 private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
     (account key : String) : IO Unit := do
   let endpoint : Blob.Azure.Client.Endpoint :=

@@ -1307,6 +1307,39 @@ private def checkStreamedSasRedaction (reporter : Reporter) (executable captureD
         reporter.check "AZC5d: no Authorization field was sent"
           (capture.auth == .absent)
 
+private def checkSasGetSuccess (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  withPeer reporter executable "get" (captureDir ++ "/sas-get.txt") fixtures fun peer => do
+    let callerUrlText := serviceSasCallerUrlText peer.port "/photos/cover.png" sasEncodedOne
+    let url ← parseCallerUrl callerUrlText
+    let result ← runStd (Blob.Azure.Client.getBlob
+      (clientFor peer.port (.serviceSas url)) (blobRef "photos" "cover.png"))
+    finishPeer peer
+    let captures ← readCaptures (captureDir ++ "/sas-get.txt")
+    match result with
+    | .error _ => reporter.fail "AZC5k: Get Blob returns a service-SAS 200 result" "the operation returned a failure"
+    | .ok value => do
+        reporter.checkEq "AZC5k: status" 200 value.status.code
+        let piecesResult ← drain value.stream #[]
+        match piecesResult with
+        | .error _ => reporter.fail "AZC5k: stream yields hello" "the stream failed"
+        | .ok pieces =>
+            reporter.checkEq "AZC5k: stream yields hello" "hello" (String.join pieces.toList)
+        runStd value.stream.close
+    reporter.checkEq "AZC5k: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZC5k: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZC5k: method" "GET" capture.method
+        reporter.checkEq "AZC5k: target path is the signed URL path" url.path
+          (targetPath capture.target)
+        reporter.check "AZC5k: x-ms-version is present"
+          (header? capture "x-ms-version").isSome
+        reporter.check "AZC5k: captured target redacts the signature"
+          (queryValue? capture.target "sig" == some "<redacted>")
+        reporter.check "AZC5k: no Authorization field was sent"
+          (capture.auth == .absent)
+
 private def checkUnexpectedRoot (reporter : Reporter) (executable captureDir fixtures : String) :
     IO Unit :=
   withPeer reporter executable "unexpected-root"
@@ -1842,6 +1875,7 @@ def run (args : List String) : IO UInt32 := do
   checkListBuckets reporter executable captureDir fixtures
   checkBufferedSasRedaction reporter executable captureDir fixtures
   checkStreamedSasRedaction reporter executable captureDir fixtures
+  checkSasGetSuccess reporter executable captureDir fixtures
   checkAmbiguousSas reporter executable captureDir fixtures
   checkUnexpectedRoot reporter executable captureDir fixtures
   checkSasTransport reporter executable captureDir fixtures

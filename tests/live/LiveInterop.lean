@@ -648,10 +648,6 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   | .ok sas => reporter.check "azure service sas" ((Blob.Azure.Client.SasUrl.render sas).contains "sig=")
   | .error error => reporter.fail "azure service sas" s!"{repr error}"
 
-  match ← Blob.Azure.Client.deleteBlob client blob with
-  | .ok () => reporter.pass "azure delete"
-  | .error error => reporter.fail "azure delete" s!"{repr error}"
-
   -- absent blob semantics
   let missingBlob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/missing.txt" }
   match ← Blob.Azure.Client.getBlob client missingBlob with
@@ -708,20 +704,74 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   -- client then consumes for the next page. Both fixture containers are removed afterwards.
   azMarkerRow reporter client credentials fixtureSuffix
 
-  -- service SAS actually honoured (render, parse, GET)
+  -- direct service SAS GET (render, parse, typed client). The probe object is restored and its
+  -- body confirmed through Shared Key immediately before the SAS read, so the harness's earlier
+  -- deletion cannot explain a refusal; the provider's answer is the probe body or a status.
   let epoch ← wallSeconds
   let expiry := isoExpiry (epoch + 600)
   match Blob.Azure.Client.blobServiceSasUrl endpoint blob credentials
       { signedPermissions := "r", signedStart := "", signedExpiry := expiry } with
-  | .error error => reporter.fail "azure sas live sign" s!"{repr error}"
+  | .error _ =>
+      reporter.fail "azure sas live sign" "the service SAS URL could not be rendered locally"
   | .ok sas =>
       match Http.Url.parse? (Blob.Azure.Client.SasUrl.render sas) with
-      | none => reporter.fail "azure sas live parse" "unparseable URL"
+      | none => reporter.fail "azure sas live parse" "the rendered URL did not parse locally"
       | some parsed =>
-          let request : Http.Request := { method := .get, url := parsed, headers := #[], body := ByteArray.empty }
-          match ← Blob.Transport.buffered request with
-          | .ok response => reporter.check "azure sas live get" (response.status.code == 200)
-          | .error cause => reporter.fail "azure sas live get" s!"{repr cause}"
+          match ← Blob.Azure.Client.putBlob client blob probeBody with
+          | .error _ =>
+              reporter.fail "azure sas live precondition"
+                "the probe object was not restored with Shared Key; the SAS read was not sent"
+          | .ok () =>
+              match ← Blob.Azure.Client.getBlob client blob with
+              | .error _ =>
+                  reporter.fail "azure sas live precondition"
+                    "the restored object did not read back with Shared Key; the SAS read was not sent"
+              | .ok restored =>
+                  match ← drain restored.stream with
+                  | .error _ =>
+                      restored.stream.close
+                      reporter.fail "azure sas live precondition"
+                        "the restored object's body did not read with Shared Key; the SAS read was not sent"
+                  | .ok body =>
+                      restored.stream.close
+                      if body != probeBody then
+                        reporter.fail "azure sas live precondition"
+                          "the restored object did not carry the probe body; the SAS read was not sent"
+                      else do
+                        let sasClient : Blob.Azure.Client.Client StdM :=
+                          { client with auth := .serviceSas parsed }
+                        match ← Blob.Azure.Client.getBlob sasClient blob with
+                        | .ok result =>
+                            match ← drain result.stream with
+                            | .error _ =>
+                                result.stream.close
+                                reporter.fail "azure sas live get"
+                                  "the response body could not be read locally"
+                            | .ok got =>
+                                result.stream.close
+                                if result.status.code == 200 && got == probeBody then
+                                  reporter.pass "azure sas live get"
+                                else if result.status.code != 200 then
+                                  reporter.fail "azure sas live get" s!"HTTP {result.status.code}"
+                                else
+                                  reporter.fail "azure sas live get"
+                                    "HTTP 200 without the expected probe body"
+                        | .error (.status status) =>
+                            if status.code >= 400 && status.code < 500 then
+                              reporter.pass
+                                s!"azure sas live get refused (HTTP {status.code})"
+                            else
+                              reporter.fail "azure sas live get"
+                                s!"HTTP {status.code} is outside the accepted outcome"
+                        | .error _ =>
+                            reporter.fail "azure sas live get"
+                              "a local failure occurred before a provider answer"
+
+  -- Remove the probe object after the direct SAS attempt.
+  match ← Blob.Azure.Client.deleteBlob client blob with
+  | .ok () => reporter.pass "azure delete"
+  | .error _ =>
+      reporter.fail "azure delete" "the probe object could not be removed"
 
 
 /-- Semantic edges the happy-path matrix does not reach: absent objects, conditionals, range
@@ -958,17 +1008,37 @@ private def s3Surface (reporter : Reporter) (provider host region access secret 
       let _ ← Blob.S3.Object.deleteObject vhostClient vhostObj
   | .error error => reporter.fail s!"{provider} virtual-host put" s!"{repr error}"
 
-  -- wrong-region scope
+  -- wrong-region scope: a SigV4 request signed for us-east-1 is either accepted, which is a
+  -- counted provider outcome, or answered by the provider with a typed refusal or redirect.
+  -- Only a typed service response counts as the provider's refusal or redirect; a local failure
+  -- before one arrives is reported as a non-provider failure and is never counted as a refusal.
   let wrongEndpoint : Blob.S3.Endpoint :=
     { scheme := "https", host, region := "us-east-1", pathStyle := true, service := "s3" }
   let wrongClient : Blob.Client StdM := { endpoint := wrongEndpoint, credentials, clock := nowTs }
   let wrongObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/wrong-region.txt" }
   match ← Blob.S3.Object.putObject wrongClient wrongObj (.bytes probeBody) with
   | .ok () =>
-      reporter.note s!"{provider} wrong region accepted"
-      let _ ← Blob.S3.Object.deleteObject wrongClient wrongObj
-  | .error (.service response) => reporter.note s!"{provider} wrong region refused ({response.code})"
-  | .error error => reporter.note s!"{provider} wrong region other ({repr error})"
+      reporter.pass s!"{provider} wrong region accepted"
+      match ← Blob.S3.Object.deleteObject client wrongObj with
+      | .ok () => pure ()
+      | .error (.service response) =>
+          reporter.fail s!"{provider} wrong region cleanup"
+            s!"the provider refused with {response.code}"
+      | .error _ =>
+          reporter.fail s!"{provider} wrong region cleanup" "the delete did not complete"
+  | .error (.service response) =>
+      reporter.pass s!"{provider} wrong region refused/redirected ({response.code})"
+  | .error error =>
+      let stage :=
+        match error with
+        | .unsupported _ => "the provider descriptor refused the operation before dispatch"
+        | .transport _ => "the carrier did not complete the exchange"
+        | .build _ => "the request was not built"
+        | .sign _ => "the request was not signed"
+        | .decode _ => "the answer was not a typed S3 error document"
+        | .service _ => "the provider answer was not classified"
+      reporter.fail s!"{provider} wrong region"
+        s!"non-provider failure ({stage}); no provider refusal or redirect was observed"
 
   -- presigned PUT then GET, end to end
   let presigned : Blob.S3.ObjectRef := { bucket, key := "live-interop/presigned.txt" }
