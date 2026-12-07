@@ -9,11 +9,19 @@
 
   Each scenario asserts the operation's observable result and, where a request header is part
   of the outcome, the captured value bound to that field and its presence in `SignedHeaders`.
-  The capture never carries the Authorization value, the signature, the credential, or a token.
+  The capture never carries the Authorization value, the signature, the credential, or a token:
+  the peer reduces the credential scope to two match booleans without writing it. The refusal
+  cases and the multi-delete control give their client the same loopback endpoint as the
+  descriptor, so a request that reaches the peer is the request the descriptor names. The two
+  supported AWS tagging routes instead point their client at a second decoy peer; both peers
+  capture the request, so a request that followed the client instead of the descriptor is
+  observable.
 -/
 import Blob.S3
 import Blob.S3.Object
+import Blob.Provider
 import Http.Time
+import Http.Wire
 import BlobTransportStd
 
 open Blob
@@ -74,11 +82,16 @@ private def stopPeer (peer : Peer) : IO Unit := do
   try peer.child.kill catch _ => pure ()
   try let _ ← peer.child.wait catch _ => pure ()
 
-private def startPeer (executable mode capturePath : String) : IO Peer := do
+private def startPeer (executable mode capturePath : String)
+    (scope : Option (String × String)) : IO Peer := do
+  let args :=
+    match scope with
+    | some (region, service) => #[mode, capturePath, region, service]
+    | none => #[mode, capturePath]
   let child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit } ←
     IO.Process.spawn {
       cmd := executable
-      args := #[mode, capturePath]
+      args
       stdin := .piped
       stdout := .piped
       stderr := .inherit }
@@ -98,10 +111,12 @@ private def signalPeer (peer : Peer) : IO Unit := do
   peer.child.stdin.putStr "x"
   peer.child.stdin.flush
 
-private def withPeer (reporter : Reporter) (executable mode capturePath : String)
-    (body : Peer → IO Unit) : IO Unit := do
+/-- Run one scenario against a freshly started peer that is told which credential scope region
+and service to expect. The peer emits only the two match booleans; it never writes the scope. -/
+private def withPeerScoped (reporter : Reporter) (executable mode capturePath : String)
+    (scope : Option (String × String)) (body : Peer → IO Unit) : IO Unit := do
   try
-    let peer ← startPeer executable mode capturePath
+    let peer ← startPeer executable mode capturePath scope
     let outcome ←
       try
         body peer
@@ -113,6 +128,10 @@ private def withPeer (reporter : Reporter) (executable mode capturePath : String
     | some error => reporter.fail s!"peer {mode}" (toString error)
   catch error => reporter.fail s!"peer {mode} starts" (toString error)
 
+private def withPeer (reporter : Reporter) (executable mode capturePath : String)
+    (body : Peer → IO Unit) : IO Unit :=
+  withPeerScoped reporter executable mode capturePath none body
+
 /-! ## Captured request -/
 
 structure Capture where
@@ -120,6 +139,11 @@ structure Capture where
   target : String := ""
   headers : Array (String × String) := #[]
   signed : Array String := #[]
+  /-- Whether the request's credential scope region matched the value the peer was told to
+  expect; `none` when the peer was given no expectation. -/
+  scopeRegionMatch : Option Bool := none
+  /-- Whether the request's credential scope service matched the peer's expectation. -/
+  scopeServiceMatch : Option Bool := none
   length : Nat := 0
   bodyHex : String := ""
 deriving Repr
@@ -144,6 +168,10 @@ private def parseCapture (text : String) : Capture :=
             let (name, value) := splitFirst rest
             capture := { capture with headers := capture.headers.push (name.toLower, value) }
         | "SIGNED" => capture := { capture with signed := capture.signed.push rest.toLower }
+        | "SCOPE_REGION_MATCH" =>
+            capture := { capture with scopeRegionMatch := some (rest == "true") }
+        | "SCOPE_SERVICE_MATCH" =>
+            capture := { capture with scopeServiceMatch := some (rest == "true") }
         | "LENGTH" => capture := { capture with length := rest.toNat?.getD 0 }
         | "BODY" => capture := { capture with bodyHex := rest }
         | _ => pure ()
@@ -521,6 +549,276 @@ private def checkPrecondition (reporter : Reporter) (executable captureDir : Str
       reporter.checkEq "412 PreconditionFailed: peer captured method" "PUT" capture.method
       reporter.checkEq "412 PreconditionFailed: peer captured target" "/bucket/key" capture.target
 
+/-! ## Provider capability refusals -/
+
+/-- The descriptor resolves and its endpoint is redirected to the loopback peer, keeping the
+provider and capability values the descriptor was built with. Path style keeps a leaked request
+on `127.0.0.1` for every provider. -/
+private def loopbackDescriptor (descriptor : Blob.Provider.Descriptor) (port : Nat) :
+    Blob.Provider.Descriptor :=
+  { descriptor with
+    endpoint :=
+      { descriptor.endpoint with
+        scheme := "http"
+        host := "127.0.0.1"
+        port := some port
+        pathStyle := true } }
+
+/-- A client over `endpoint` whose credential and clock are the caller's: the clock counts each
+read, so a refusal that returns before the clock leaves the counter at zero. The refusal cases
+and the multi-delete control pass the descriptor's own loopback endpoint; the AWS tagging routes
+pass a decoy endpoint, so a request that follows the client rather than the descriptor lands on
+the decoy peer where it is observable. -/
+private def countingClockClient (endpoint : Blob.S3.Endpoint) (reads : IO.Ref Nat) :
+    Blob.Client Blob.Transport.Std.StdM :=
+  { endpoint := endpoint
+    credentials :=
+      { accessKeyId := "AKIDEXAMPLE"
+        secretAccessKey := "contract-secret-value" }
+    clock := do
+      reads.modify (· + 1)
+      pure { date := "20240101", time := "000000" } }
+
+/-- Whether the peer wrote a capture at `path`. A missing file is the only absence: any other
+read failure is rethrown rather than reported as "the peer captured nothing". -/
+private def fileExists (path : String) : IO Bool := do
+  try
+    let _ ← IO.FS.readFile path
+    pure true
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure false
+    | _ => throw error
+
+private def controlBucket : String := "bucket"
+private def controlKeys : Array String := #["one.txt", "two.txt"]
+
+/-- The target a multi-object delete writes on the wire: the bucket path followed by the
+empty-valued `delete` sub-resource pair, which the query renderer spells `delete=`. -/
+private def expectedDeleteTarget : String := "/bucket?delete="
+
+/-- The `Host` authority the production builder renders for the same request: the descriptor
+endpoint's host and port, in the form the request head writes. -/
+private def expectedDeleteHost (endpoint : Blob.S3.Endpoint) : String :=
+  match Blob.S3.deleteObjects endpoint controlBucket controlKeys with
+  | .ok request => Http.Wire.requestAuthority request.url
+  | .error _ => ""
+
+/-- The affirmative control for both detectors: an R2 multi-object delete reaches the loopback
+peer, gets its 2xx answer, and reads the clock exactly once, with the client and the descriptor
+naming the same endpoint so the pass-through compatibility shim reaches this peer too. The
+captured target, `Host`, and credential scope are bound to the descriptor endpoint. Until this
+passes, an absent clock read or request on a refusal proves nothing.
+Why: the refusal cases below rely on this same peer and counter to observe effects. -/
+private def checkMultiDeleteControl (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/control-r2-multi-delete.txt"
+  match Blob.Provider.r2 "contract-account" .path with
+  | .error refusal =>
+      reporter.fail "R2 multi-delete control: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.service)
+      withPeerScoped reporter executable "delete-objects" capturePath scope fun peer => do
+        let reads ← IO.mkRef 0
+        let descriptor := loopbackDescriptor resolved peer.port
+        let client := countingClockClient descriptor.endpoint reads
+        match ← runStd (S3.Object.deleteObjects client descriptor controlBucket controlKeys) with
+        | .error failure =>
+            reporter.fail "R2 multi-delete control: operation succeeds" (reprStr failure)
+        | .ok () => do
+            reporter.pass "R2 multi-delete control: operation succeeds"
+            reporter.check "R2 multi-delete control: peer capture present"
+              (← fileExists capturePath)
+            let capture ← readCapture capturePath
+            reporter.checkEq "R2 multi-delete control: peer captured method" "POST" capture.method
+            reporter.checkEq "R2 multi-delete control: peer captured target"
+              expectedDeleteTarget capture.target
+            reporter.checkEq "R2 multi-delete control: Host binds the descriptor endpoint"
+              (some (expectedDeleteHost descriptor.endpoint)) (header? capture "host")
+            reporter.check "R2 multi-delete control: signed field host"
+              (signed? capture "host")
+            reporter.checkEq "R2 multi-delete control: credential scope region matches descriptor"
+              (some true) capture.scopeRegionMatch
+            reporter.checkEq "R2 multi-delete control: credential scope service matches descriptor"
+              (some true) capture.scopeServiceMatch
+            reporter.checkEq "R2 multi-delete control: captured body"
+              (hexOf (Blob.S3.deleteObjectsBody controlKeys).toUTF8) capture.bodyHex
+            reporter.checkEq "R2 multi-delete control: clock read once" 1 (← reads.get)
+
+/-- A refused operation binds the exact provider, operation, and reason, and leaves no clock
+read and no request for the same peer that the control proved observable. The peer answers any
+request that reaches it with a 501 `NotImplemented` document, the answer an unimplemented
+operation receives from the service.
+Why: a provider's documented absence or unestablished support must be a typed refusal before
+any effect, not a request that fails later. -/
+private def checkRefused {α : Type} (reporter : Reporter) (executable captureDir : String)
+    (label captureName : String)
+    (resolved : Except Blob.Provider.Unsupported Blob.Provider.Descriptor)
+    (expected : Blob.Provider.Unsupported)
+    (action : Blob.Client Blob.Transport.Std.StdM → Blob.Provider.Descriptor →
+      Blob.Transport.Std.StdM (Except S3.Object.Failure α)) : IO Unit :=
+  let capturePath := captureDir ++ "/" ++ captureName ++ ".txt"
+  withPeer reporter executable "error-501" capturePath fun peer => do
+    match resolved with
+    | .error refusal =>
+        reporter.fail s!"{label}: descriptor resolves" (reprStr refusal)
+    | .ok descriptor => do
+        let reads ← IO.mkRef 0
+        let descriptor := loopbackDescriptor descriptor peer.port
+        let client := countingClockClient descriptor.endpoint reads
+        let outcome ← runStd (action client descriptor)
+        let _ ←
+          match outcome with
+          | .error (.unsupported refusal) => do
+              reporter.checkEq s!"{label}: exact provider, operation, and reason"
+                expected refusal
+              pure true
+          | .error failure => do
+              reporter.fail s!"{label}: typed unsupported refusal" (reprStr failure)
+              pure false
+          | .ok _ => do
+              reporter.fail s!"{label}: typed unsupported refusal" "the operation succeeded"
+              pure false
+        reporter.checkEq s!"{label}: clock untouched" 0 (← reads.get)
+        reporter.check s!"{label}: no request reached the peer" (!(← fileExists capturePath))
+
+/-! ## Supported AWS object tagging routes -/
+
+private def taggingTags : Array (String × String) := #[("color", "blue")]
+
+/-- The fixed `<Tagging>` document the descriptor peer answers a tagging `GET` with. -/
+private def taggingResponse : String :=
+  "<Tagging><TagSet><Tag><Key>color</Key><Value>blue</Value></Tag></TagSet></Tagging>"
+
+/-- The exact tag-set document a supported PUT must carry: a single `<Tag>` binding `color` to
+`blue` inside the nested `<Tagging><TagSet>` form. -/
+private def expectedTaggingBody : String :=
+  "<Tagging><TagSet><Tag><Key>color</Key><Value>blue</Value></Tag></TagSet></Tagging>"
+
+/-- The target a tagging PUT writes on the wire: the object path followed by the empty-valued
+`tagging` sub-resource pair, which the query renderer spells `tagging=`. -/
+private def expectedPutTaggingTarget : String := "/bucket/key?tagging="
+
+/-- The target a tagging GET writes on the wire: the object path followed by the empty-valued
+`tagging` sub-resource pair. -/
+private def expectedGetTaggingTarget : String := "/bucket/key?tagging="
+
+/-- The `Host` authority the production builder renders for a tagging request: the descriptor
+endpoint's host and port, in the form the request head writes. -/
+private def expectedTaggingHost (endpoint : Blob.S3.Endpoint) : String :=
+  match Blob.S3.putObjectTagging endpoint objectRef taggingTags with
+  | .ok request => Http.Wire.requestAuthority request.url
+  | .error _ => ""
+
+/-- The endpoint the tagging clients name: a loopback peer distinct from the descriptor's, with
+region and service values the descriptor peer never expects. A request that followed the client
+instead of the descriptor lands there and is captured. -/
+private def decoyEndpoint (port : Nat) : Blob.S3.Endpoint :=
+  { scheme := "http"
+    host := "127.0.0.1"
+    port := some port
+    region := "decoy-region"
+    service := "decoy-service" }
+
+/-- Run one tagging scenario against the descriptor peer, which answers and captures, and a
+decoy peer that captures any request the client's endpoint diverts to it. -/
+private def withTaggingPeers (reporter : Reporter) (executable descriptorMode : String)
+    (descriptorPath decoyPath : String) (scope : Option (String × String))
+    (body : Peer → Peer → IO Unit) : IO Unit :=
+  withPeerScoped reporter executable "error-501" decoyPath none fun decoy =>
+    withPeerScoped reporter executable descriptorMode descriptorPath scope fun descriptor =>
+      body descriptor decoy
+
+/-- The capture at `path`, or an empty capture when the peer wrote none, so each field check
+reports its own failure rather than the scenario stopping at a missing file. -/
+private def captureAt (path : String) : IO Capture := do
+  if ← fileExists path then readCapture path else pure {}
+
+/-- A supported AWS tagging PUT follows the descriptor, not the client's endpoint: the
+descriptor peer observes `PUT ?tagging` carrying exactly one `color=blue` tag, the descriptor
+`Host`, and the descriptor credential scope; the decoy peer the client names receives nothing,
+and the clock is read once.
+Why: an AWS-supported route must reach the provider the descriptor names. -/
+private def checkAwsPutTagging (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let descriptorPath := captureDir ++ "/aws-put-tagging-descriptor.txt"
+  let decoyPath := captureDir ++ "/aws-put-tagging-decoy.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "AWS tagging PUT: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.service)
+      withTaggingPeers reporter executable "put-tagging" descriptorPath decoyPath scope
+        fun descriptorPeer decoy => do
+          let descriptor := loopbackDescriptor resolved descriptorPeer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient (decoyEndpoint decoy.port) reads
+          match ← runStd
+              (S3.Object.putObjectTagging client descriptor objectRef taggingTags) with
+          | .error failure =>
+              reporter.fail "AWS tagging PUT: operation succeeds" (reprStr failure)
+          | .ok () => reporter.pass "AWS tagging PUT: operation succeeds"
+          reporter.check "AWS tagging PUT: descriptor peer capture present"
+            (← fileExists descriptorPath)
+          let capture ← captureAt descriptorPath
+          reporter.checkEq "AWS tagging PUT: peer captured method" "PUT" capture.method
+          reporter.checkEq "AWS tagging PUT: peer captured target"
+            expectedPutTaggingTarget capture.target
+          reporter.checkEq "AWS tagging PUT: Host binds the descriptor endpoint"
+            (some (expectedTaggingHost descriptor.endpoint)) (header? capture "host")
+          reporter.check "AWS tagging PUT: signed field host" (signed? capture "host")
+          reporter.checkEq "AWS tagging PUT: credential scope region matches descriptor"
+            (some true) capture.scopeRegionMatch
+          reporter.checkEq "AWS tagging PUT: credential scope service matches descriptor"
+            (some true) capture.scopeServiceMatch
+          reporter.checkEq "AWS tagging PUT: body carries exactly one color=blue tag"
+            (hexOf expectedTaggingBody.toUTF8) capture.bodyHex
+          reporter.check "AWS tagging PUT: decoy peer captured nothing"
+            (!(← fileExists decoyPath))
+          reporter.checkEq "AWS tagging PUT: clock read once" 1 (← reads.get)
+
+/-- A supported AWS tagging GET follows the descriptor, not the client's endpoint: the
+descriptor peer observes `GET ?tagging`, the descriptor `Host`, and the descriptor credential
+scope, and the response bytes are the tag document the descriptor peer answered with; the decoy
+peer the client names receives nothing, and the clock is read once.
+Why: an AWS-supported route must read the provider the descriptor names. -/
+private def checkAwsGetTagging (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let descriptorPath := captureDir ++ "/aws-get-tagging-descriptor.txt"
+  let decoyPath := captureDir ++ "/aws-get-tagging-decoy.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "AWS tagging GET: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.service)
+      withTaggingPeers reporter executable "get-tagging" descriptorPath decoyPath scope
+        fun descriptorPeer decoy => do
+          let descriptor := loopbackDescriptor resolved descriptorPeer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient (decoyEndpoint decoy.port) reads
+          match ← runStd (S3.Object.getObjectTagging client descriptor objectRef) with
+          | .error failure =>
+              reporter.fail "AWS tagging GET: operation succeeds" (reprStr failure)
+          | .ok body => do
+              reporter.checkEq "AWS tagging GET: response bytes"
+                taggingResponse (textOf body)
+          reporter.check "AWS tagging GET: descriptor peer capture present"
+            (← fileExists descriptorPath)
+          let capture ← captureAt descriptorPath
+          reporter.checkEq "AWS tagging GET: peer captured method" "GET" capture.method
+          reporter.checkEq "AWS tagging GET: peer captured target"
+            expectedGetTaggingTarget capture.target
+          reporter.checkEq "AWS tagging GET: Host binds the descriptor endpoint"
+            (some (expectedTaggingHost descriptor.endpoint)) (header? capture "host")
+          reporter.check "AWS tagging GET: signed field host" (signed? capture "host")
+          reporter.checkEq "AWS tagging GET: credential scope region matches descriptor"
+            (some true) capture.scopeRegionMatch
+          reporter.checkEq "AWS tagging GET: credential scope service matches descriptor"
+            (some true) capture.scopeServiceMatch
+          reporter.check "AWS tagging GET: decoy peer captured nothing"
+            (!(← fileExists decoyPath))
+          reporter.checkEq "AWS tagging GET: clock read once" 1 (← reads.get)
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -563,6 +861,78 @@ def run (args : List String) : IO UInt32 := do
   checkNotFound reporter executable captureDir
   checkForbidden reporter executable captureDir
   checkPrecondition reporter executable captureDir
+  -- Why: the control proves the peer and clock observe effects before any refusal is read.
+  checkMultiDeleteControl reporter executable captureDir
+  -- Why: AWS documents object tagging, so both calls must reach the descriptor's endpoint.
+  checkAwsPutTagging reporter executable captureDir
+  checkAwsGetTagging reporter executable captureDir
+  -- Why: GCS XML documents no object-tagging operation, so both tagging calls are refused.
+  checkRefused reporter executable captureDir
+    "GCS XML object tagging PUT refused" "refuse-gcs-tag-put"
+    (Blob.Provider.gcsXml "us" .path)
+    (.operation .gcsXml .objectTagging .notImplemented)
+    fun client descriptor =>
+      S3.Object.putObjectTagging client descriptor objectRef #[("color", "blue")]
+  checkRefused reporter executable captureDir
+    "GCS XML object tagging GET refused" "refuse-gcs-tag-get"
+    (Blob.Provider.gcsXml "us" .path)
+    (.operation .gcsXml .objectTagging .notImplemented)
+    fun client descriptor => S3.Object.getObjectTagging client descriptor objectRef
+  -- Why: R2 lists object tagging among its unimplemented object operations.
+  checkRefused reporter executable captureDir
+    "R2 object tagging PUT refused" "refuse-r2-tag-put"
+    (Blob.Provider.r2 "contract-account" .path)
+    (.operation .r2 .objectTagging .notImplemented)
+    fun client descriptor =>
+      S3.Object.putObjectTagging client descriptor objectRef #[("color", "blue")]
+  checkRefused reporter executable captureDir
+    "R2 object tagging GET refused" "refuse-r2-tag-get"
+    (Blob.Provider.r2 "contract-account" .path)
+    (.operation .r2 .objectTagging .notImplemented)
+    fun client descriptor => S3.Object.getObjectTagging client descriptor objectRef
+  -- Why: B2 lists object tagging among its unsupported features.
+  checkRefused reporter executable captureDir
+    "B2 object tagging PUT refused" "refuse-b2-tag-put"
+    (Blob.Provider.b2 "us-west-000" .path)
+    (.operation .b2 .objectTagging .notImplemented)
+    fun client descriptor =>
+      S3.Object.putObjectTagging client descriptor objectRef #[("color", "blue")]
+  checkRefused reporter executable captureDir
+    "B2 object tagging GET refused" "refuse-b2-tag-get"
+    (Blob.Provider.b2 "us-west-000" .path)
+    (.operation .b2 .objectTagging .notImplemented)
+    fun client descriptor => S3.Object.getObjectTagging client descriptor objectRef
+  -- Why: Hetzner does not establish object tagging, so the capability fails closed.
+  checkRefused reporter executable captureDir
+    "Hetzner object tagging PUT refused" "refuse-hetzner-tag-put"
+    (Blob.Provider.hetzner "fsn1" .virtualHosted)
+    (.operation .hetzner .objectTagging .unverified)
+    fun client descriptor =>
+      S3.Object.putObjectTagging client descriptor objectRef #[("color", "blue")]
+  checkRefused reporter executable captureDir
+    "Hetzner object tagging GET refused" "refuse-hetzner-tag-get"
+    (Blob.Provider.hetzner "fsn1" .virtualHosted)
+    (.operation .hetzner .objectTagging .unverified)
+    fun client descriptor => S3.Object.getObjectTagging client descriptor objectRef
+  -- Why: AWS multi-object delete needs a request field this client does not add, so it fails
+  -- closed rather than issuing a request the provider would reject.
+  checkRefused reporter executable captureDir
+    "AWS multi-object delete refused" "refuse-aws-delete-objects"
+    (Blob.Provider.aws "us-east-1" .path)
+    (.operation .aws .multiObjectDelete .unverified)
+    fun client descriptor => S3.Object.deleteObjects client descriptor controlBucket controlKeys
+  -- Why: conflicting evidence leaves the GCS XML multi-object delete unestablished.
+  checkRefused reporter executable captureDir
+    "GCS XML multi-object delete refused" "refuse-gcs-delete-objects"
+    (Blob.Provider.gcsXml "us" .path)
+    (.operation .gcsXml .multiObjectDelete .unverified)
+    fun client descriptor => S3.Object.deleteObjects client descriptor controlBucket controlKeys
+  -- Why: Hetzner documents no multi-object delete action, so the capability fails closed.
+  checkRefused reporter executable captureDir
+    "Hetzner multi-object delete refused" "refuse-hetzner-delete-objects"
+    (Blob.Provider.hetzner "fsn1" .virtualHosted)
+    (.operation .hetzner .multiObjectDelete .unverified)
+    fun client descriptor => S3.Object.deleteObjects client descriptor controlBucket controlKeys
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

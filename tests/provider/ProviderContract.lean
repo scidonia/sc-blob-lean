@@ -19,11 +19,12 @@
   region, SigV4 scope, address-style policy, capability values, and material quirks. Supported
   bucket and object URLs parse to the documented scheme, host, port, and percent-encoded path.
   A capability or style this release does not advertise returns the exact typed `Unsupported`
-  refusal naming the provider and operation or style. Hetzner `ListBuckets` and multipart are
-  supported; a downstream `.path` style attempt for the supported multipart operation returns
-  the exact `.addressStyle .hetzner .path .unverified` refusal without building or sending a
-  request, which the peer's request count confirms. The R2 bucket-ACL refusal is asserted
-  separately as a typed gate result.
+  refusal naming the provider and operation or style. The object-tagging and multi-object delete
+  values, including their typed refusals, are checked for every descriptor. Hetzner
+  `ListBuckets` and multipart are supported; a downstream `.path` style attempt for the
+  supported multipart operation returns the exact `.addressStyle .hetzner .path .unverified`
+  refusal without building or sending a request, which the peer's request count confirms. The
+  R2 bucket-ACL refusal is asserted separately as a typed gate result.
 -/
 import Blob.S3
 import Blob.Provider
@@ -102,7 +103,9 @@ private def awsSpec : ProviderSpec :=
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .supported
-        objectAcl := .supported }
+        objectAcl := .supported
+        objectTagging := .supported
+        multiObjectDelete := .unverified }
     quirks :=
       { presignMaxLifetimeSeconds := some 604800
         dottedBucketVirtualHostTlsRisk := true
@@ -125,7 +128,9 @@ private def gcsSpec : ProviderSpec :=
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .supported
-        objectAcl := .supported }
+        objectAcl := .supported
+        objectTagging := .unsupported
+        multiObjectDelete := .unverified }
     quirks :=
       { listBucketsMaxResults := some 1000
         domainNamedBucketVirtualHostUnsupported := true
@@ -148,7 +153,9 @@ private def r2Spec : ProviderSpec :=
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .unsupported
-        objectAcl := .unsupported }
+        objectAcl := .unsupported
+        objectTagging := .unsupported
+        multiObjectDelete := .supported }
     quirks :=
       { listBucketsDiffersFromRestBearerRoute := true
         reusedMultipartPartReplaces := true
@@ -171,7 +178,9 @@ private def b2Spec : ProviderSpec :=
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .limited
-        objectAcl := .unsupported }
+        objectAcl := .unsupported
+        objectTagging := .unsupported
+        multiObjectDelete := .supported }
     quirks :=
       { listBucketsRestrictedKeyPermission := some "listAllBucketNames"
         formPostUploadUnsupported := true
@@ -196,7 +205,9 @@ private def hetznerSpec : ProviderSpec :=
         presignGet := .unverified
         presignPut := .unverified
         bucketAcl := .unverified
-        objectAcl := .unverified }
+        objectAcl := .unverified
+        objectTagging := .unverified
+        multiObjectDelete := .unverified }
     quirks :=
       { multipartLimitsApply := true
         bucketCreationAclValues := #["private", "public-read"] } }
@@ -208,7 +219,7 @@ private def allStyles : Array AddressStyle := #[.path, .virtualHosted]
 
 private def allOperations : Array Operation :=
   #[.listBuckets, .createBucket, .multipartUpload, .presignGet, .presignPut, .bucketAcl,
-    .objectAcl]
+    .objectAcl, .objectTagging, .multiObjectDelete]
 
 private def styleLabel : AddressStyle → String
   | .path => "path"
@@ -227,6 +238,8 @@ private def capabilityOf (capabilities : Capabilities) (operation : Operation) :
   | .presignPut => capabilities.presignPut
   | .bucketAcl => capabilities.bucketAcl
   | .objectAcl => capabilities.objectAcl
+  | .objectTagging => capabilities.objectTagging
+  | .multiObjectDelete => capabilities.multiObjectDelete
 
 private def styleSupport (spec : ProviderSpec) (style : AddressStyle) : Support :=
   if style == .path then spec.stylePath else spec.styleVirtual
@@ -304,6 +317,10 @@ private def checkCapabilityFields (reporter : Reporter) (label : String)
     expected.bucketAcl actual.bucketAcl
   reporter.checkEq s!"{label}: objectAcl capability"
     expected.objectAcl actual.objectAcl
+  reporter.checkEq s!"{label}: objectTagging capability"
+    expected.objectTagging actual.objectTagging
+  reporter.checkEq s!"{label}: multiObjectDelete capability"
+    expected.multiObjectDelete actual.multiObjectDelete
 
 private def checkQuirkFields (reporter : Reporter) (label : String)
     (expected actual : Quirks) : IO Unit := do

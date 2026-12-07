@@ -18,12 +18,13 @@
   * Every header the operation adds is attached before signing, so `Range`, the conditional
     fields, the content type, and `x-amz-meta-*` are part of the canonical request.
 
-  Failure is one typed value: a transport refusal, a builder or signer refusal, an undecodable
-  error document, or the provider's own `<Error>` response with its class, code, and message
-  preserved.
+  Failure is one typed value: a provider capability this release refuses before any effect, a
+  transport refusal, a builder or signer refusal, an undecodable error document, or the
+  provider's own `<Error>` response with its class, code, and message preserved.
 -/
 import Blob.S3
 import Blob.S3.Error
+import Blob.Provider
 import Http.Time
 import Blob.Transport
 
@@ -55,6 +56,9 @@ structure GetResult (m : Type → Type) where
 /-- Why an object operation did not return a result. A provider error keeps the decoded class,
 code, and message; everything else is an operation failure. -/
 inductive Failure where
+  /-- The provider descriptor refuses this operation, naming the provider, operation, and
+  reason. The refusal is returned before the clock, request builder, signer, or transport. -/
+  | unsupported (reason : Blob.Provider.Unsupported)
   /-- The carrier did not complete the exchange. -/
   | transport (cause : Blob.TransportError)
   /-- The operation produced a request this module refused to build. -/
@@ -135,17 +139,26 @@ private def headerOfDate (name : String) (epochSeconds : Nat) :
   | none =>
       throw (.build s!"{name} epoch {epochSeconds} is outside the supported UTC range")
 
+/-- Refuse an operation the provider descriptor does not support. The refusal is decided from
+pure capability data, before the clock is read or a request is built, signed, or sent. -/
+private def checkProviderOperation (descriptor : Blob.Provider.Descriptor)
+    (operation : Blob.Provider.Operation) : Except Failure Unit :=
+  match descriptor.checkOperation operation with
+  | .ok () => .ok ()
+  | .error reason => .error (.unsupported reason)
+
 /-- Sign one request, naming the payload policy explicitly. A whole body is digested by the
 signer; a source selects `UNSIGNED-PAYLOAD`, because the signer never opens the source and this
 module must not either. -/
-private def signRequest (client : Blob.Client m) (timestamp : Blob.SigV4.Timestamp)
+private def signRequest (client : Blob.Client m) (endpoint : Blob.S3.Endpoint)
+    (timestamp : Blob.SigV4.Timestamp)
     (request : Http.Request) (unsignedPayload : Bool) : Except Failure Http.Request :=
   match Blob.SigV4.signRequest
     { request
       credentials := client.credentials
       timestamp
-      region := client.endpoint.region
-      service := client.endpoint.service
+      region := endpoint.region
+      service := endpoint.service
       unsignedPayload } with
   | .ok request => pure request
   | .error detail => throw (.sign detail)
@@ -238,7 +251,7 @@ def getObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : Ob
   match buildGet client object options with
   | .error failure => pure (.error failure)
   | .ok request =>
-    match signRequest client timestamp request false with
+    match signRequest client client.endpoint timestamp request false with
     | .error failure => pure (.error failure)
     | .ok signed =>
       match ← Blob.Transport.streaming signed with
@@ -266,7 +279,7 @@ def headObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : O
   match Blob.S3.headObject client.endpoint object with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-    match signRequest client timestamp request false with
+    match signRequest client client.endpoint timestamp request false with
     | .error failure => pure (.error failure)
     | .ok signed =>
       match ← Blob.Transport.buffered signed with
@@ -288,7 +301,7 @@ def putObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : Ob
       match body with
       | .bytes _ => false
       | .source _ => true
-    match signRequest client timestamp request unsignedPayload with
+    match signRequest client client.endpoint timestamp request unsignedPayload with
     | .error failure => pure (.error failure)
     | .ok signed =>
       match ← Blob.Transport.buffered signed with
@@ -305,7 +318,7 @@ def headBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.headBucket client.endpoint bucket with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -322,7 +335,7 @@ def getBucketLocation (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.getBucketLocation client.endpoint bucket with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -339,7 +352,7 @@ def createBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.createBucket client.endpoint bucket with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -356,7 +369,7 @@ def deleteBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.deleteBucket client.endpoint bucket with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -373,7 +386,7 @@ def listObjectVersions (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.listObjectVersions client.endpoint bucket with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -390,7 +403,7 @@ def listObjectsV1 (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.listObjectsV1 client.endpoint bucket options with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -400,56 +413,75 @@ def listObjectsV1 (client : Blob.Client m) [Monad m] [Blob.Transport m]
               | .error failure => pure (.error failure)
               | .ok _ => pure (.ok response.body)
 
-/-- `PUT ?tagging`: replace an object's tag set. A 2xx answer is the whole outcome. -/
-def putObjectTagging (client : Blob.Client m) [Monad m] [Blob.Transport m]
+/-- `PUT ?tagging`: replace an object's tag set. The descriptor must support object tagging;
+  otherwise the typed refusal returns before the clock is read or a request is built. The
+  descriptor's endpoint is the request and signing target. A 2xx answer is the whole outcome. -/
+def putObjectTagging (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m]
     (object : ObjectRef) (tags : Array (String × String)) : m (Except Failure Unit) := do
-  let timestamp ← client.clock
-  match Blob.S3.putObjectTagging client.endpoint object tags with
-  | .error detail => pure (.error (.build detail))
-  | .ok request =>
-      match signRequest client timestamp request false with
-      | .error failure => pure (.error failure)
-      | .ok signed =>
-          match ← Blob.Transport.buffered signed with
-          | .error cause => pure (.error (.transport cause))
-          | .ok response =>
-              match checkBuffered response with
-              | .error failure => pure (.error failure)
-              | .ok _ => pure (.ok ())
+  match checkProviderOperation descriptor .objectTagging with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      let timestamp ← client.clock
+      match Blob.S3.putObjectTagging descriptor.endpoint object tags with
+      | .error detail => pure (.error (.build detail))
+      | .ok request =>
+          match signRequest client descriptor.endpoint timestamp request false with
+          | .error failure => pure (.error failure)
+          | .ok signed =>
+              match ← Blob.Transport.buffered signed with
+              | .error cause => pure (.error (.transport cause))
+              | .ok response =>
+                  match checkBuffered response with
+                  | .error failure => pure (.error failure)
+                  | .ok _ => pure (.ok ())
 
-/-- `GET ?tagging`: read an object's tag document verbatim. -/
-def getObjectTagging (client : Blob.Client m) [Monad m] [Blob.Transport m]
+/-- `GET ?tagging`: read an object's tag document verbatim. The descriptor must support object
+tagging; otherwise the typed refusal returns before the clock is read or a request is built. The
+descriptor's endpoint is the request and signing target. -/
+def getObjectTagging (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m]
     (object : ObjectRef) : m (Except Failure ByteArray) := do
-  let timestamp ← client.clock
-  match Blob.S3.getObjectTagging client.endpoint object with
-  | .error detail => pure (.error (.build detail))
-  | .ok request =>
-      match signRequest client timestamp request false with
-      | .error failure => pure (.error failure)
-      | .ok signed =>
-          match ← Blob.Transport.buffered signed with
-          | .error cause => pure (.error (.transport cause))
-          | .ok response =>
-              match checkBuffered response with
-              | .error failure => pure (.error failure)
-              | .ok _ => pure (.ok response.body)
+  match checkProviderOperation descriptor .objectTagging with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      let timestamp ← client.clock
+      match Blob.S3.getObjectTagging descriptor.endpoint object with
+      | .error detail => pure (.error (.build detail))
+      | .ok request =>
+          match signRequest client descriptor.endpoint timestamp request false with
+          | .error failure => pure (.error failure)
+          | .ok signed =>
+              match ← Blob.Transport.buffered signed with
+              | .error cause => pure (.error (.transport cause))
+              | .ok response =>
+                  match checkBuffered response with
+                  | .error failure => pure (.error failure)
+                  | .ok _ => pure (.ok response.body)
 
-/-- `POST ?delete`: delete several keys in one request. -/
-def deleteObjects (client : Blob.Client m) [Monad m] [Blob.Transport m]
+/-- `POST ?delete`: delete several keys in one request. The descriptor must support
+multi-object delete; otherwise the typed refusal returns before the clock is read or a request is
+built. The descriptor's endpoint is the request and signing target. A 2xx answer is the whole
+outcome. -/
+def deleteObjects (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m]
     (bucket : String) (keys : Array String) : m (Except Failure Unit) := do
-  let timestamp ← client.clock
-  match Blob.S3.deleteObjects client.endpoint bucket keys with
-  | .error detail => pure (.error (.build detail))
-  | .ok request =>
-      match signRequest client timestamp request false with
-      | .error failure => pure (.error failure)
-      | .ok signed =>
-          match ← Blob.Transport.buffered signed with
-          | .error cause => pure (.error (.transport cause))
-          | .ok response =>
-              match checkBuffered response with
-              | .error failure => pure (.error failure)
-              | .ok _ => pure (.ok ())
+  match checkProviderOperation descriptor .multiObjectDelete with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      let timestamp ← client.clock
+      match Blob.S3.deleteObjects descriptor.endpoint bucket keys with
+      | .error detail => pure (.error (.build detail))
+      | .ok request =>
+          match signRequest client descriptor.endpoint timestamp request false with
+          | .error failure => pure (.error failure)
+          | .ok signed =>
+              match ← Blob.Transport.buffered signed with
+              | .error cause => pure (.error (.transport cause))
+              | .ok response =>
+                  match checkBuffered response with
+                  | .error failure => pure (.error failure)
+                  | .ok _ => pure (.ok ())
 
 /-- `PUT` a copy from `source` to `target` in the same bucket. S3 copies synchronously; a 2xx
 answer is the whole outcome. -/
@@ -459,7 +491,7 @@ def copyObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.copyObject client.endpoint source target with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      match signRequest client timestamp request false with
+      match signRequest client client.endpoint timestamp request false with
       | .error failure => pure (.error failure)
       | .ok signed =>
           match ← Blob.Transport.buffered signed with
@@ -478,7 +510,7 @@ def deleteObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.deleteObject client.endpoint object with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-    match signRequest client timestamp request false with
+    match signRequest client client.endpoint timestamp request false with
     | .error failure => pure (.error failure)
     | .ok signed =>
       match ← Blob.Transport.buffered signed with

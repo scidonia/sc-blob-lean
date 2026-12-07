@@ -51,6 +51,7 @@ def transportText : Blob.TransportError → String
 
 /-- An object operation's refusal. A service response keeps the provider's code and message. -/
 def objectFailureText : Blob.S3.Object.Failure → String
+  | .unsupported reason => s!"unsupported {repr reason}"
   | .transport cause => "transport " ++ transportText cause
   | .build detail => "request: " ++ detail
   | .sign detail => "signature: " ++ detail
