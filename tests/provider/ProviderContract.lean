@@ -97,6 +97,7 @@ private def awsSpec : ProviderSpec :=
     defaultStyle := none
     capabilities :=
       { listBuckets := .supported
+        createBucket := .supported
         multipartUpload := .supported
         presignGet := .supported
         presignPut := .supported
@@ -119,6 +120,7 @@ private def gcsSpec : ProviderSpec :=
     defaultStyle := none
     capabilities :=
       { listBuckets := .limited
+        createBucket := .supported
         multipartUpload := .supported
         presignGet := .supported
         presignPut := .supported
@@ -141,6 +143,7 @@ private def r2Spec : ProviderSpec :=
     defaultStyle := some .virtualHosted
     capabilities :=
       { listBuckets := .supported
+        createBucket := .supported
         multipartUpload := .supported
         presignGet := .supported
         presignPut := .supported
@@ -163,6 +166,7 @@ private def b2Spec : ProviderSpec :=
     defaultStyle := none
     capabilities :=
       { listBuckets := .supported
+        createBucket := .supported
         multipartUpload := .supported
         presignGet := .supported
         presignPut := .supported
@@ -187,6 +191,7 @@ private def hetznerSpec : ProviderSpec :=
     defaultStyle := some .virtualHosted
     capabilities :=
       { listBuckets := .supported
+        createBucket := .supported
         multipartUpload := .supported
         presignGet := .unverified
         presignPut := .unverified
@@ -202,7 +207,8 @@ private def allSpecs : Array ProviderSpec :=
 private def allStyles : Array AddressStyle := #[.path, .virtualHosted]
 
 private def allOperations : Array Operation :=
-  #[.listBuckets, .multipartUpload, .presignGet, .presignPut, .bucketAcl, .objectAcl]
+  #[.listBuckets, .createBucket, .multipartUpload, .presignGet, .presignPut, .bucketAcl,
+    .objectAcl]
 
 private def styleLabel : AddressStyle → String
   | .path => "path"
@@ -215,6 +221,7 @@ private def expectedPathStyle : AddressStyle → Bool
 private def capabilityOf (capabilities : Capabilities) (operation : Operation) : Support :=
   match operation with
   | .listBuckets => capabilities.listBuckets
+  | .createBucket => capabilities.createBucket
   | .multipartUpload => capabilities.multipartUpload
   | .presignGet => capabilities.presignGet
   | .presignPut => capabilities.presignPut
@@ -285,6 +292,8 @@ private def checkCapabilityFields (reporter : Reporter) (label : String)
     (expected actual : Capabilities) : IO Unit := do
   reporter.checkEq s!"{label}: listBuckets capability"
     expected.listBuckets actual.listBuckets
+  reporter.checkEq s!"{label}: createBucket capability"
+    expected.createBucket actual.createBucket
   reporter.checkEq s!"{label}: multipartUpload capability"
     expected.multipartUpload actual.multipartUpload
   reporter.checkEq s!"{label}: presignGet capability"

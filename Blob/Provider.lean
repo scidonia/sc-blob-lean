@@ -3,10 +3,10 @@
 
   A descriptor is pure data. It carries the provider's endpoint host pattern, how the SigV4
   scope region is chosen, which addressing styles the provider documents, the authentication
-  scheme, the capability values for `ListBuckets`, multipart upload, presigning, and ACLs, and
-  the material quirks that qualify those values. Resolving a descriptor yields an existing
-  `Blob.S3.Endpoint`, so the request builders in `Blob.S3` consume it without knowing which
-  provider produced it.
+  scheme, the capability values for `ListBuckets`, bucket creation, multipart upload,
+  presigning, and ACLs, and the material quirks that qualify those values. Resolving a
+  descriptor yields an existing `Blob.S3.Endpoint`, so the request builders in `Blob.S3`
+  consume it without knowing which provider produced it.
 
   The capability values are this release's evidence-backed statement, not a claim about what
   the provider protocol can ever do. `Support.unverified` means the official documentation
@@ -26,6 +26,7 @@
     virtual hosting and path-style requests
     <https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html>,
     ListBuckets <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>,
+    CreateBucket <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html>,
     presigned URLs
     <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>,
     Object Ownership
@@ -33,15 +34,17 @@
   * GCS XML API: request endpoints
     <https://docs.cloud.google.com/storage/docs/request-endpoints>, credential scope
     <https://docs.cloud.google.com/storage/docs/authentication/signatures>, GET Service
-    <https://docs.cloud.google.com/storage/docs/xml-api/get-service>, XML API methods
+    <https://docs.cloud.google.com/storage/docs/xml-api/get-service>, PUT Bucket creation
+    <https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create>, XML API methods
     <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>.
   * Cloudflare R2: S3 API compatibility <https://developers.cloudflare.com/r2/api/s3/api/>,
-    presigned URLs <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The
+    which lists `ListBuckets` and `CreateBucket` as implemented, presigned URLs
+    <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The
     SigV4 S3 API is distinct from the Bearer-token REST list route
     <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>.
   * Backblaze B2: S3-compatible API
-    <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>, ACL and
-    presign constraints
+    <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>, whose supported
+    calls include `ListBuckets` and `Create Bucket` (`PUT`), ACL and presign constraints
     <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>, restricted-key
     `listAllBucketNames` mapping
     <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
@@ -51,7 +54,8 @@
     virtual-host library example
     <https://docs.hetzner.com/storage/object-storage/getting-started/using-libraries/>,
     supported actions and exceptions
-    <https://docs.hetzner.com/storage/object-storage/supported-actions/>.
+    <https://docs.hetzner.com/storage/object-storage/supported-actions/>, which lists bucket
+    `Create`.
 -/
 import Blob.S3
 
@@ -146,6 +150,7 @@ deriving Repr, BEq, DecidableEq
 because providers differ in whether an object ACL is independent of the bucket ACL. -/
 inductive Operation where
   | listBuckets
+  | createBucket
   | multipartUpload
   | presignGet
   | presignPut
@@ -162,6 +167,7 @@ deriving Repr, BEq, DecidableEq
 /-- The capability values for the operations in scope. -/
 structure Capabilities where
   listBuckets : Support := .unverified
+  createBucket : Support := .unverified
   multipartUpload : Support := .unverified
   presignGet : Support := .unverified
   presignPut : Support := .unverified
@@ -174,6 +180,7 @@ namespace Capabilities
 /-- Look up one operation's capability. -/
 def support (capabilities : Capabilities) : Operation → Support
   | .listBuckets => capabilities.listBuckets
+  | .createBucket => capabilities.createBucket
   | .multipartUpload => capabilities.multipartUpload
   | .presignGet => capabilities.presignGet
   | .presignPut => capabilities.presignPut
@@ -343,8 +350,9 @@ addressing are documented
 explicit argument because neither is a universal default. A dotted bucket name addressed
 virtual-hosted over HTTPS can fail the wildcard certificate, so such a caller selects path
 style. `ListBuckets` is supported
-<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>; multipart operations
-are part of the S3 API
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>, and `CreateBucket`
+is supported <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html>;
+multipart operations are part of the S3 API
 <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html>. Presigned
 URLs have a seven-day maximum
 <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>. ACLs are
@@ -355,6 +363,7 @@ def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor
   build .aws (.parameterized "s3." ".amazonaws.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
       presignGet := .supported
       presignPut := .supported
@@ -379,7 +388,9 @@ by this descriptor
 <https://docs.cloud.google.com/storage/docs/request-endpoints>,
 <https://docs.cloud.google.com/storage/docs/authentication/signatures>. XML `GET Service`
 lists at most 1,000 buckets
-<https://docs.cloud.google.com/storage/docs/xml-api/get-service>; the XML API ACL methods are
+<https://docs.cloud.google.com/storage/docs/xml-api/get-service>, and a `PUT` request to the
+bucket creates it <https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create>;
+the XML API ACL methods are
 documented <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>. S3-compatible
 XML multipart uploads interoperate with Amazon S3
 <https://cloud.google.com/storage/docs/multipart-uploads>; signed URLs are usable only through
@@ -388,6 +399,7 @@ def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descr
   build .gcsXml (.fixed "storage.googleapis.com") none .callerSupplied location
     { path := .supported, virtualHosted := .supported, default := none }
     { listBuckets := .limited
+      createBucket := .supported
       multipartUpload := .supported
       presignGet := .supported
       presignPut := .supported
@@ -407,8 +419,10 @@ virtual-hosted (`<bucket>.<account-id>.r2.cloudflarestorage.com/<key>`) and path
 (`<account-id>.r2.cloudflarestorage.com/<bucket>/<key>`) addressing are documented, with
 virtual-hosted the default
 <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. `ListBuckets`, multipart
-upload, and ACL status come from the S3 API compatibility table
-<https://developers.cloudflare.com/r2/api/s3/api/>; GET/PUT presigning uses AWS SigV4
+upload, ACL status, and `CreateBucket` come from the S3 API compatibility table
+<https://developers.cloudflare.com/r2/api/s3/api/>; the table records that the ACL and
+Object Lock headers on `CreateBucket` are not implemented, and the bare `PUT` this client
+issues sends none of them. GET/PUT presigning uses AWS SigV4
 <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The separate REST `GET
 /accounts/{account_id}/r2/buckets` route uses an API token/Bearer
 <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>.
@@ -421,6 +435,7 @@ def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
     (.default "auto" #["", "us-east-1"]) "auto"
     { path := .supported, virtualHosted := .supported, default := some .virtualHosted }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
       presignGet := .supported
       presignPut := .supported
@@ -438,7 +453,9 @@ supplies the cluster/endpoint region. Matching the SigV4 scope region to the end
 is an **inference** from the endpoint form, not an explicit statement on the cited
 authentication page, so the descriptor's quirk labels it as inferred
 <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>. Path and
-virtual-host addressing are documented. `ListBuckets` is supported, but a restricted
+virtual-host addressing are documented. `Create Bucket` (`PUT`) is listed among the
+supported calls <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>.
+`ListBuckets` is supported, but a restricted
 application key additionally needs the `listAllBucketNames` capability
 <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
 Multipart upload and GET/PUT presigning are supported; presigned POST is not. ACLs are
@@ -448,6 +465,7 @@ def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor 
   build .b2 (.parameterized "s3." ".backblazeb2.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
       presignGet := .supported
       presignPut := .supported
@@ -474,7 +492,10 @@ Multipart upload is supported under the provider's documented limits: up to 5 GB
 supported: the official S3-compatible tools guide lists all buckets through the configured
 keys and endpoint, instructing `mc ls <alias_name>` and `s3cmd ls`
 <https://docs.hetzner.com/storage/object-storage/getting-started/using-s3-api-tools/>.
-Presigning and general ACL operations are **unverified** in the provider's operation
+Bucket `Create` is supported under the documented request limitations, which restrict the
+optional headers and XML body and do not affect the bare `PUT` this client issues
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. Presigning and general
+ACL operations are **unverified** in the provider's operation
 documentation and fail closed
 <https://docs.hetzner.com/storage/object-storage/supported-actions/>. The bucket-creation ACL
 values `private` and `public-read` do not establish a complete ACL API, so they are recorded
@@ -486,6 +507,7 @@ def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
     .callerSupplied location
     { path := .unverified, virtualHosted := .supported, default := some .virtualHosted }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
       presignGet := .unverified
       presignPut := .unverified
