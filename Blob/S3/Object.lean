@@ -164,6 +164,22 @@ private def checkBuffered (response : Http.Response) : Except Failure Http.Respo
   else
     .error (serviceFailure response.body)
 
+/-- A `DELETE` answer: a 2xx status is success, and so is the provider's absent-key answer, a
+`404` whose document decodes to exactly `NoSuchKey`. Every other non-success keeps its decoded
+provider failure, so `NoSuchBucket` stays a typed error even though it shares the `notFound`
+class. -/
+private def checkDeleteAnswer (response : Http.Response) : Except Failure Unit :=
+  if isSuccess response.status then
+    .ok ()
+  else
+    match serviceFailure response.body with
+    | .service parsed =>
+        if response.status.code == 404 && parsed.code == "NoSuchKey" then
+          .ok ()
+        else
+          .error (.service parsed)
+    | failure => .error failure
+
 private def buildGet (client : Blob.Client m) (object : ObjectRef)
     (options : GetOptions) : Except Failure Http.Request := do
   let request ←
@@ -453,8 +469,9 @@ def copyObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
               | .error failure => pure (.error failure)
               | .ok _ => pure (.ok ())
 
-/-- `DELETE` an object. S3 reports success for an absent key, so a 2xx answer is the whole
-outcome. -/
+/-- `DELETE` an object. A 2xx answer is success, and so is the absent-key answer some providers
+give, a `404` whose document decodes to `NoSuchKey`: repeating a delete is idempotent. A refused
+delete, including `NoSuchBucket`, stays the typed provider failure it is. -/
 def deleteObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
     (object : ObjectRef) : m (Except Failure Unit) := do
   let timestamp ← client.clock
@@ -466,9 +483,6 @@ def deleteObject (client : Blob.Client m) [Monad m] [Blob.Transport m]
     | .ok signed =>
       match ← Blob.Transport.buffered signed with
       | .error cause => pure (.error (.transport cause))
-      | .ok response =>
-        match checkBuffered response with
-        | .error failure => pure (.error failure)
-        | .ok _ => pure (.ok ())
+      | .ok response => pure (checkDeleteAnswer response)
 
 end Blob.S3.Object
