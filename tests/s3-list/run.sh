@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Compile the private listing peer, then build and run the public listing contract and the
-# decode-error propagation check. Each executable prints one PASS or FAIL line per case and
-# exits nonzero on a mismatch.
+# Compile the private listing peer, then build and run the public listing contract, the
+# decode-error propagation check, and the bucket capability table. Each executable prints one
+# PASS or FAIL line per case and exits nonzero on a mismatch.
 #
 # Run this from the repository root in the dev shell:
 #   nix develop path:$PWD -c tests/s3-list/run.sh
@@ -27,5 +27,10 @@ lake exe blob-s3-list-decode-errors "$artifacts/blob-s3-list-peer"
 # itself still refuses those bodies with its own parser category.
 cd "$repo_root"
 lake build Blob
+
+# The bucket capability table reads the provider descriptors directly: every descriptor
+# advertises ListBuckets and CreateBucket, and the operation gate accepts both.
+lake env lean --run tests/s3-list/BucketCapabilityTable.lean
+
 lake env lean --run tests/xml/S3MalformedDocument.lean
 lake env lean --run tests/xml/S3TruncatedListWithoutToken.lean
