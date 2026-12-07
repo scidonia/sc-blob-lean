@@ -9,8 +9,14 @@
   - R2: the S3 API at the account endpoint, SigV4 with an R2 access key.
   - Azure: Blob Storage with Shared Key, and a blob service SAS rendered for the same blob.
 
-  Every operation prints PASS or FAIL. No credential, access key, secret, or signed URL text is
-  printed; the SAS check prints only whether the rendered link carries a signature.
+  The retention and immutability probes use disposable resources the run script provisions:
+  `LIVE_GCS_RETENTION_BUCKET` names a temporary bucket with a retention period, and
+  `LIVE_AZURE_IMMUTABLE_CONTAINER` names a temporary container with a container immutability
+  policy. A fixture the environment does not provide prints an explicit SKIP and is not counted
+  as a check, so a skipped probe is visible rather than silently passing.
+
+  Every other operation prints PASS or FAIL. No credential, access key, secret, or signed URL
+  text is printed; the SAS check prints only whether the rendered link carries a signature.
 -/
 
 import Blob.S3
@@ -56,12 +62,26 @@ private def Reporter.check (reporter : Reporter) (label : String) (condition : B
 private def Reporter.note (_reporter : Reporter) (text : String) : StdM Unit :=
   liftM (n := StdM) (IO.println s!"NOTE {text}")
 
+/-- A case the environment does not exercise. It is neither a PASS nor a FAIL, and the summary
+does not count it as a check. -/
+private def Reporter.skip (_reporter : Reporter) (label : String) : StdM Unit :=
+  liftM (n := StdM) (IO.println s!"SKIP {label}")
+
 /-! ## Environment -/
 
 private def getEnv (name : String) : StdM String := do
   match ← liftM (IO.getEnv name) with
   | some value => pure value
   | none => liftM (IO.println s!"FAIL env {name}: missing"); pure ""
+
+/-- An optional environment value. A fixture the environment does not provide is skipped
+explicitly rather than reported as a missing variable. -/
+private def getEnvOpt (name : String) : StdM (Option String) :=
+  liftM (n := StdM) (IO.getEnv name)
+
+/-- Wait inside the Std.Async runtime. -/
+private def sleepMillis (millis : UInt32) : StdM Unit :=
+  liftM (n := StdM) (BaseIO.toIO (IO.sleep millis))
 
 private def pad (width : Nat) (n : Nat) : String :=
   let text := toString n
@@ -170,17 +190,27 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client copyTarget
 
-  -- retention: a delete inside the bucket's retention window must be refused (GCS only)
+  -- retention: a delete inside a disposable fixture bucket's retention window must be refused.
+  -- The run script creates that bucket with an unlocked retention period and clears it after.
   if provider == "gcs" then
-    let retObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/retention.txt" }
-    match ← Blob.S3.Object.putObject client retObj (.bytes probeBody) with
-    | .ok () =>
-        match ← Blob.S3.Object.deleteObject client retObj with
-        | .error (.service response) =>
-            reporter.check s!"{provider} retention refuses delete" (response.code == "RetentionPolicy")
-        | .error other => reporter.fail s!"{provider} retention delete" s!"{repr other}"
-        | .ok () => reporter.fail s!"{provider} retention refuses delete" "delete unexpectedly succeeded"
-    | .error error => reporter.fail s!"{provider} retention put" s!"{repr error}"
+    match ← getEnvOpt "LIVE_GCS_RETENTION_BUCKET" with
+    | none => reporter.skip "gcs retention (no disposable bucket fixture)"
+    | some fixtureBucket =>
+        if fixtureBucket.isEmpty then
+          reporter.skip "gcs retention (no disposable bucket fixture)"
+        else
+          let retObj : Blob.S3.ObjectRef :=
+            { bucket := fixtureBucket, key := "live-interop/retention.txt" }
+          match ← Blob.S3.Object.putObject client retObj (.bytes probeBody) with
+          | .ok () =>
+              match ← Blob.S3.Object.deleteObject client retObj with
+              | .error (.service response) =>
+                  reporter.check s!"{provider} retention refuses delete"
+                    (response.code == "RetentionPolicyNotMet")
+              | .error other => reporter.fail s!"{provider} retention delete" s!"{repr other}"
+              | .ok () =>
+                  reporter.fail s!"{provider} retention refuses delete" "delete unexpectedly succeeded"
+          | .error error => reporter.fail s!"{provider} retention put" s!"{repr error}"
 
   -- bucket head, location, V1 listing, and temporary bucket lifecycle
   match ← Blob.S3.Object.headBucket client bucket with
@@ -308,6 +338,129 @@ private def base64Decode (text : String) : ByteArray :=
 
 /-! ## Azure -/
 
+/-- Send one test-only Azure fixture request with Shared Key. The client exposes no raw request
+builder, so the harness signs with the same public signer the client uses. -/
+private def azFixtureRequest (credentials : Blob.Azure.Auth.Credentials)
+    (method : Http.Method) (url : Http.Url) (headers : Array (String × String))
+    (body : ByteArray := ByteArray.empty) :
+    StdM (Except Blob.Azure.Client.Failure Http.Response) := do
+  let mut built : Array Http.Header := #[]
+  for (name, value) in #[("x-ms-version", Blob.Azure.Client.apiVersion)] ++ headers do
+    match Http.Header.of? name value with
+    | .ok header => built := built.push header
+    | .error _ => return .error (.build s!"the fixture produced an invalid header {name}")
+  let seconds ← wallSeconds
+  match Blob.Azure.Auth.signSharedKey
+      { request := { method, url, headers := built, body }
+        credentials := credentials
+        epochSeconds := seconds } with
+  | .error detail => pure (.error (.sign detail))
+  | .ok signed =>
+      match ← Blob.Transport.buffered (Blob.Azure.Auth.SignedRequest.toHttpRequest signed) with
+      | .error cause => pure (.error (.transport cause))
+      | .ok response => pure (.ok response)
+
+/-- One raw `List Containers` page with an explicit `maxresults`, so a normal account reaches a
+continuation marker. The typed client exposes no page-size control. -/
+private def azListPageRaw (client : Blob.Azure.Client.Client StdM)
+    (credentials : Blob.Azure.Auth.Credentials) (namePrefix : String) :
+    StdM (Except Blob.Azure.Client.Failure Blob.Azure.Xml.ListContainersPage) := do
+  let base : Http.Url :=
+    { scheme := client.endpoint.scheme
+      host := client.endpoint.host
+      port := client.endpoint.port
+      path := "/" }
+  let url := base.withQuery "comp" "list"
+  let url := url.withQuery "prefix" namePrefix
+  let url := url.withQuery "maxresults" "1"
+  match ← azFixtureRequest credentials .get url #[] with
+  | .error failure => pure (.error failure)
+  | .ok response =>
+      if 200 ≤ response.status.code && response.status.code < 300 then
+        match Blob.Azure.Xml.parseListContainers response.body with
+        | .ok page => pure (.ok page)
+        | .error error => pure (.error (.xml response.status error))
+      else
+        pure (.error (.status response.status))
+
+/-- Two uniquely named disposable containers make a one-item page; the raw page's provider
+marker then drives the typed continuation. Both containers are removed afterwards. -/
+private def azMarkerRow (reporter : Reporter) (client : Blob.Azure.Client.Client StdM)
+    (credentials : Blob.Azure.Auth.Credentials) (suffix : String) : StdM Unit := do
+  let markerPrefix := "live-interop-marker-" ++ suffix
+  let first := markerPrefix ++ "-a"
+  let second := markerPrefix ++ "-b"
+  let mut created : Array String := #[]
+  for name in #[first, second] do
+    match ← Blob.Azure.Client.createContainer client name with
+    | .ok () => created := created.push name
+    | .error error => reporter.fail s!"azure marker container create ({name})" s!"{repr error}"
+  if created.size == 2 then
+    match ← azListPageRaw client credentials markerPrefix with
+    | .error error => reporter.fail "azure list marker raw page" s!"{repr error}"
+    | .ok page =>
+        reporter.check "azure list marker page size" (page.containers.size == 1)
+        reporter.check "azure list marker first fixture"
+          (page.containers.any fun container => container.name == first)
+        match page.nextMarker with
+        | none => reporter.fail "azure list marker nextMarker" "the provider returned no marker"
+        | some marker =>
+            reporter.check "azure list marker nextMarker present" (!marker.isEmpty)
+            match ← Blob.Azure.Client.listContainers client
+                { namePrefix := some markerPrefix, marker := some marker } with
+            | .error error => reporter.fail "azure list marker continuation" s!"{repr error}"
+            | .ok continued =>
+                reporter.check "azure list marker continuation page"
+                  (continued.containers.size == 1 &&
+                    continued.containers.all (fun container => container.name == second))
+                reporter.check "azure list marker continuation disjoint"
+                  (!(page.containers.any fun container =>
+                      continued.containers.any fun other => other.name == container.name))
+  else
+    reporter.fail "azure list marker fixture" "both fixture containers were not created"
+  for name in created do
+    match ← Blob.Azure.Client.deleteContainer client name with
+    | .ok () => reporter.pass s!"azure marker fixture delete ({name})"
+    | .error error => reporter.fail s!"azure marker fixture delete ({name})" s!"{repr error}"
+
+/-- Wait for a container immutability policy to take effect: each attempt writes a fresh blob and
+deletes it, and an exact `BlobImmutableDueToPolicy` refusal is the observation. A status-only
+refusal is reported as unverified, since another conflict is not proof of immutability. The
+provider documents activation taking up to 35 seconds, so the attempts are bounded. -/
+private partial def azAwaitImmutability (reporter : Reporter)
+    (client : Blob.Azure.Client.Client StdM) (blob : Blob.Azure.Client.BlobRef)
+    (attempts : Nat) : StdM Bool := do
+  if attempts == 0 then
+    pure false
+  else
+    match ← Blob.Azure.Client.putBlob client blob probeBody with
+    | .error error =>
+        reporter.fail "azure immutability put" s!"{repr error}"
+        pure false
+    | .ok () =>
+        match ← Blob.Azure.Client.deleteBlob client blob with
+        | .error (.service status response) =>
+            if status.code == 409 && response.code == "BlobImmutableDueToPolicy" then
+              pure true
+            else
+              reporter.fail "azure immutability delete"
+                s!"the provider refused with {status.code} {response.code}"
+              pure false
+        | .error (.status status) =>
+            if status.code == 409 then
+              reporter.fail "azure immutability delete"
+                s!"the provider refused with {status.code} but no BlobImmutableDueToPolicy code; immutability is unverified"
+            else
+              reporter.fail "azure immutability delete"
+                s!"the provider refused with {status.code}"
+            pure false
+        | .error other =>
+            reporter.fail "azure immutability delete" s!"{repr other}"
+            pure false
+        | .ok () =>
+            sleepMillis 5000
+            azAwaitImmutability reporter client blob (attempts - 1)
+
 private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   let endpoint : Blob.Azure.Client.Endpoint :=
     { scheme := "https", host := account ++ ".blob.core.windows.net", port := none }
@@ -317,6 +470,9 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   let client : Blob.Azure.Client.Client StdM :=
     { endpoint, auth := .sharedKey credentials, clock := wallSeconds }
   let blob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/probe.txt" }
+  let epoch ← wallSeconds
+  let millis ← liftM (n := StdM) (BaseIO.toIO IO.monoMsNow)
+  let fixtureSuffix := s!"{epoch}-{millis}"
 
   match ← Blob.Azure.Client.putBlob client blob probeBody with
   | .ok () => reporter.pass "azure put"
@@ -438,16 +594,21 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   | .error other => reporter.fail "azure delete missing" s!"{repr other}"
   | .ok () => reporter.note "azure delete missing 204"
 
-  -- immutability: a delete inside the policy window must be refused
-  let immBlob : Blob.Azure.Client.BlobRef := { container := "live-interop-immutable", blob := "retention.txt" }
-  match ← Blob.Azure.Client.putBlob client immBlob probeBody with
-  | .ok () =>
-      match ← Blob.Azure.Client.deleteBlob client immBlob with
-      | .error (.service status response) =>
-          reporter.note s!"azure immutability refuses delete with {status.code} {response.code}"
-      | .error other => reporter.fail "azure immutability delete" s!"{repr other}"
-      | .ok () => reporter.fail "azure immutability refuses delete" "delete unexpectedly succeeded"
-  | .error error => reporter.fail "azure immutability put" s!"{repr error}"
+  -- immutability: the run script provisions a disposable container with a container-scoped
+  -- immutability policy; a delete inside the retention window must be refused.
+  match ← getEnvOpt "LIVE_AZURE_IMMUTABLE_CONTAINER" with
+  | none => reporter.skip "azure immutability (no disposable container fixture)"
+  | some container =>
+      if container.isEmpty then
+        reporter.skip "azure immutability (no disposable container fixture)"
+      else
+        let immBlob : Blob.Azure.Client.BlobRef := { container, blob := "retention.txt" }
+        let refused ← azAwaitImmutability reporter client immBlob 10
+        if refused then
+          reporter.pass "azure immutability refuses delete"
+        else
+          reporter.fail "azure immutability refuses delete"
+            "the policy did not take effect within the bounded wait"
 
   -- container lifecycle (temporary)
   let tempContainer := "live-interop-temp"
@@ -462,6 +623,10 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
   match ← Blob.Azure.Client.listContainers client { namePrefix := some "interop" } with
   | .ok page => reporter.check "azure list prefix" (page.containers.any fun c => c.name == "interop")
   | .error error => reporter.fail "azure list prefix" s!"{repr error}"
+
+  -- container-list marker: a raw one-item page returns a provider marker, which the typed
+  -- client then consumes for the next page. Both fixture containers are removed afterwards.
+  azMarkerRow reporter client credentials fixtureSuffix
 
   -- service SAS actually honoured (render, parse, GET)
   let epoch ← wallSeconds
