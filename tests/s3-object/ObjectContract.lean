@@ -290,6 +290,11 @@ private def sourcePieces : Array ByteArray := #["hello".toUTF8, "world".toUTF8]
 private def sourceLength : Nat :=
   sourcePieces.foldl (fun total piece => total + piece.size) 0
 
+/-- The concatenation the source yields in order, so the expected body is derived from the
+pieces the source delivers rather than retyped. -/
+private def sourceBytes : ByteArray :=
+  sourcePieces.foldl (fun bytes piece => bytes.append piece) ByteArray.empty
+
 /-! ## GET streams -/
 
 /-- A GET hands back a live stream: the head is observable, two body pieces arrive in order,
@@ -467,6 +472,125 @@ private def expectService (reporter : Reporter) (label : String)
   | .ok _ => do
       reporter.fail s!"{label}: service failure" "the operation succeeded"
       pure false
+
+/-! ## Caller-supplied PUT conditions -/
+
+/-- The caller's own `Content-MD5` value. It is deliberately not the digest of the body the PUT
+carries, so a module that computed or replaced the field could not forward this value.
+Why: the contract must distinguish forwarding from computation. -/
+private def callerMd5 : String := "ZGVhZGJlZWY="
+
+/-- The caller's own `If-None-Match` value, kept exactly as supplied. -/
+private def callerIfNoneMatch : String := "\"etag-not-on-the-wire\""
+
+/-- A replayable body that counts the reader it opens. -/
+private def countingBytesSource (opens : IO.Ref Nat) (pieces : Array ByteArray) : Http.BodySource :=
+  { length := some (pieces.foldl (fun total piece => total + piece.size) 0)
+    openReader := do
+      opens.modify (· + 1)
+      let index ← IO.mkRef 0
+      pure { next := do
+        let i ← index.get
+        if h : i < pieces.size then
+          index.set (i + 1)
+          pure (.piece pieces[i])
+        else
+          pure .end } }
+
+/-- One PUT forwards the caller's `Content-MD5` and `If-None-Match` values verbatim, and both
+names join the signed headers. The caller's Content-MD5 is not the body's digest: forwarding it
+unchanged is the observable outcome, so a module that computed a digest would fail.
+Why: an integrity field and an ETag nonmatch precondition are only meaningful when the exact
+values the caller supplied reach the signed request. -/
+private def checkPutCallerConditions (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/put-conditions.txt"
+  withPeer reporter executable "put" capturePath fun peer => do
+    let client := objectClient peer.port
+    let options : S3.Object.PutOptions :=
+      { contentMd5 := some callerMd5, ifNoneMatch := some callerIfNoneMatch }
+    match ← runStd (S3.Object.putObject client objectRef (.bytes putBytes) options) with
+    | .error failure =>
+        reporter.fail "put conditions: operation succeeds" (reprStr failure)
+    | .ok () => do
+        let capture ← readCapture capturePath
+        reporter.checkEq "put conditions: peer captured method" "PUT" capture.method
+        reporter.checkEq "put conditions: peer captured target" "/bucket/key" capture.target
+        reporter.checkEq "put conditions: exact caller Content-MD5"
+          (some callerMd5) (header? capture "content-md5")
+        reporter.checkEq "put conditions: exact caller If-None-Match"
+          (some callerIfNoneMatch) (header? capture "if-none-match")
+        reporter.check "put conditions: signed content-md5"
+          (signed? capture "content-md5")
+        reporter.check "put conditions: signed if-none-match"
+          (signed? capture "if-none-match")
+        reporter.checkEq "put conditions: captured body" (hexOf putBytes) capture.bodyHex
+
+/-- A create-only precondition is the wildcard `*`, a distinct caller value from the entity-tag
+nonmatch precondition above. It reaches the signed PUT exactly, alongside the same caller-supplied
+integrity field and body, and joins the signed headers with it.
+Why: wildcard create-only semantics are only requested when the exact value the caller supplied
+reaches the signed request, and it must not be replaced by the ETag case. -/
+private def checkPutWildcardCondition (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/put-wildcard-conditions.txt"
+  withPeer reporter executable "put" capturePath fun peer => do
+    let client := objectClient peer.port
+    let options : S3.Object.PutOptions :=
+      { contentMd5 := some callerMd5, ifNoneMatch := some "*" }
+    match ← runStd (S3.Object.putObject client objectRef (.bytes putBytes) options) with
+    | .error failure =>
+        reporter.fail "put wildcard conditions: operation succeeds" (reprStr failure)
+    | .ok () => do
+        let capture ← readCapture capturePath
+        reporter.checkEq "put wildcard conditions: peer captured method" "PUT" capture.method
+        reporter.checkEq "put wildcard conditions: peer captured target" "/bucket/key"
+          capture.target
+        reporter.checkEq "put wildcard conditions: exact caller Content-MD5"
+          (some callerMd5) (header? capture "content-md5")
+        reporter.checkEq "put wildcard conditions: exact If-None-Match wildcard"
+          (some "*") (header? capture "if-none-match")
+        reporter.check "put wildcard conditions: signed content-md5"
+          (signed? capture "content-md5")
+        reporter.check "put wildcard conditions: signed if-none-match"
+          (signed? capture "if-none-match")
+        reporter.checkEq "put wildcard conditions: captured body"
+          (hexOf putBytes) capture.bodyHex
+
+/-- A source-backed PUT forwards the same two caller values without opening the source to hash
+it: the source is opened once for the send, the body is signed `UNSIGNED-PAYLOAD`, and the exact
+caller bytes arrive.
+Why: a streamed upload must not be read a second time just to compute a digest, and the caller's
+declared condition must survive the source form. -/
+private def checkSourcePutCallerConditions (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/put-source-conditions.txt"
+  withPeer reporter executable "put" capturePath fun peer => do
+    let client := objectClient peer.port
+    let opens ← IO.mkRef 0
+    let options : S3.Object.PutOptions :=
+      { contentMd5 := some callerMd5, ifNoneMatch := some callerIfNoneMatch }
+    match ← runStd
+        (S3.Object.putObject client objectRef
+          (.source (countingBytesSource opens sourcePieces)) options) with
+    | .error failure =>
+        reporter.fail "source put conditions: operation succeeds" (reprStr failure)
+    | .ok () => do
+        let capture ← readCapture capturePath
+        reporter.checkEq "source put conditions: peer captured method" "PUT" capture.method
+        reporter.checkEq "source put conditions: exact caller Content-MD5"
+          (some callerMd5) (header? capture "content-md5")
+        reporter.checkEq "source put conditions: exact caller If-None-Match"
+          (some callerIfNoneMatch) (header? capture "if-none-match")
+        reporter.check "source put conditions: signed content-md5"
+          (signed? capture "content-md5")
+        reporter.check "source put conditions: signed if-none-match"
+          (signed? capture "if-none-match")
+        reporter.checkEq "source put conditions: unsigned payload"
+          (some "UNSIGNED-PAYLOAD") (header? capture "x-amz-content-sha256")
+        reporter.checkEq "source put conditions: one source open" 1 (← opens.get)
+        reporter.checkEq "source put conditions: captured body"
+          (hexOf sourceBytes) capture.bodyHex
 
 /-! ## DELETE -/
 
@@ -883,6 +1007,146 @@ private def checkAwsGetTagging (reporter : Reporter) (executable captureDir : St
             (!(← fileExists decoyPath))
           reporter.checkEq "AWS tagging GET: clock read once" 1 (← reads.get)
 
+/-! ## Object and bucket ACLs -/
+
+/-- The fixed ACL document the descriptor peer returns verbatim for either ACL read. -/
+private def aclDocument : String :=
+  "<AccessControlPolicy><Owner><ID>owner-id</ID></Owner>"
+    ++ "<AccessControlList><Grant><Grantee><ID>grantee-id</ID></Grantee>"
+    ++ "<Permission>READ</Permission></Grant></AccessControlList>"
+    ++ "</AccessControlPolicy>"
+
+/-- The caller's own ACL document, which a write must send byte for byte. -/
+private def callerAclDocument : String :=
+  "<AccessControlPolicy><Owner><ID>caller-owner</ID></Owner></AccessControlPolicy>"
+
+/-- The target an object ACL operation writes: the object path followed by the bare `acl`
+sub-resource the documented APIs show, with no `=`. -/
+private def expectedObjectAclTarget : String := "/bucket/key?acl"
+
+/-- The target a bucket ACL operation writes: the bucket path followed by the bare `acl`
+sub-resource. -/
+private def expectedBucketAclTarget : String := "/bucket?acl"
+
+/-- The object `?acl` URL in the constructing-pair form the request is signed over; the wire
+target narrows it to the bare subresource. Its authority is the `Host` the request binds. -/
+private def objectAclUrl (endpoint : Blob.S3.Endpoint) : Http.Url :=
+  Blob.S3.withParams (Blob.S3.objectUrl endpoint objectRef) #[("acl", "")]
+
+/-- The bucket `?acl` URL in the constructing-pair form the request is signed over. -/
+private def bucketAclUrl (endpoint : Blob.S3.Endpoint) : Http.Url :=
+  Blob.S3.withParams (Blob.S3.bucketUrl endpoint controlBucket) #[("acl", "")]
+
+/-- The ACL subresource's canonical signing form, and the signer's refusal of raw query text.
+The wire target is the bare subresource while the signature is computed over the constructing
+pair, which SigV4 canonicalizes as `acl=`; the signer cannot sign the bare form directly, so a
+signed request whose wire target is bare can only come from signing the pair form first.
+Why: the documented APIs name the bare subresource on the wire, while the signature must still
+match what a provider reconstructs from it. -/
+private def checkAclCanonicalSigning (reporter : Reporter) (label : String) : IO Unit := do
+  reporter.checkEq s!"{label}: canonical subresource query" "acl="
+    (Blob.SigV4.canonicalQuery #[("acl", "")])
+  reporter.check s!"{label}: raw query text is not signable"
+    (match Blob.SigV4.queryPairs (Http.Query.raw "acl") with
+     | .error _ => true
+     | .ok _ => false)
+
+/-- One supported ACL read follows the descriptor's endpoint, names the `?acl` subresource,
+returns the provider's document verbatim, and reads the clock once; the decoy endpoint the
+client names receives nothing.
+Why: the ACL document must be read from the provider the descriptor names, and a read must not
+be diverted to the client's endpoint. -/
+private def checkAclRead (reporter : Reporter) (executable captureDir : String)
+    (resolved : Except Blob.Provider.Unsupported Blob.Provider.Descriptor)
+    (label captureName expectedTarget : String) (urlOf : Blob.S3.Endpoint → Http.Url)
+    (action : Blob.Client Blob.Transport.Std.StdM → Blob.Provider.Descriptor →
+      Blob.Transport.Std.StdM (Except S3.Object.Failure ByteArray)) : IO Unit := do
+  let descriptorPath := captureDir ++ "/" ++ captureName ++ "-descriptor.txt"
+  let decoyPath := captureDir ++ "/" ++ captureName ++ "-decoy.txt"
+  match resolved with
+  | .error refusal => reporter.fail s!"{label}: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
+      withTaggingPeers reporter executable "get-acl" descriptorPath decoyPath scope
+        fun descriptorPeer decoy => do
+          let descriptor := loopbackDescriptor resolved descriptorPeer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient (decoyEndpoint decoy.port) reads
+          match ← runStd (action client descriptor) with
+          | .error failure =>
+              reporter.fail s!"{label}: operation succeeds" (reprStr failure)
+          | .ok body =>
+              reporter.checkEq s!"{label}: provider document verbatim"
+                aclDocument (textOf body)
+          reporter.check s!"{label}: descriptor peer capture present"
+            (← fileExists descriptorPath)
+          let capture ← captureAt descriptorPath
+          reporter.checkEq s!"{label}: peer captured method" "GET" capture.method
+          reporter.checkEq s!"{label}: peer captured target" expectedTarget capture.target
+          checkAclCanonicalSigning reporter label
+          reporter.checkEq s!"{label}: Host binds the descriptor endpoint"
+            (some (Http.Wire.requestAuthority (urlOf descriptor.endpoint)))
+            (header? capture "host")
+          reporter.check s!"{label}: signed field host" (signed? capture "host")
+          reporter.checkEq s!"{label}: credential scope region matches descriptor"
+            (some true) capture.scopeMatchesRequestRegion
+          reporter.checkEq s!"{label}: credential scope service matches descriptor"
+            (some true) capture.scopeMatchesService
+          reporter.check s!"{label}: decoy peer captured nothing"
+            (!(← fileExists decoyPath))
+          reporter.checkEq s!"{label}: clock read once" 1 (← reads.get)
+
+/-- One supported ACL write follows the descriptor's endpoint, names the `?acl` subresource,
+sends the caller's document byte for byte as `application/xml` on the signed request, and reads
+the clock once; the decoy endpoint the client names receives nothing.
+Why: the provider named by the descriptor must receive the caller's exact document, and the
+write must not be diverted to the client's endpoint. -/
+private def checkAclWrite (reporter : Reporter) (executable captureDir : String)
+    (resolved : Except Blob.Provider.Unsupported Blob.Provider.Descriptor)
+    (label captureName expectedTarget : String) (urlOf : Blob.S3.Endpoint → Http.Url)
+    (action : Blob.Client Blob.Transport.Std.StdM → Blob.Provider.Descriptor →
+      Blob.Transport.Std.StdM (Except S3.Object.Failure Unit)) : IO Unit := do
+  let descriptorPath := captureDir ++ "/" ++ captureName ++ "-descriptor.txt"
+  let decoyPath := captureDir ++ "/" ++ captureName ++ "-decoy.txt"
+  match resolved with
+  | .error refusal => reporter.fail s!"{label}: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
+      withTaggingPeers reporter executable "put" descriptorPath decoyPath scope
+        fun descriptorPeer decoy => do
+          let descriptor := loopbackDescriptor resolved descriptorPeer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient (decoyEndpoint decoy.port) reads
+          match ← runStd (action client descriptor) with
+          | .error failure =>
+              reporter.fail s!"{label}: operation succeeds" (reprStr failure)
+          | .ok () => reporter.pass s!"{label}: operation succeeds"
+          reporter.check s!"{label}: descriptor peer capture present"
+            (← fileExists descriptorPath)
+          let capture ← captureAt descriptorPath
+          reporter.checkEq s!"{label}: peer captured method" "PUT" capture.method
+          reporter.checkEq s!"{label}: peer captured target" expectedTarget capture.target
+          checkAclCanonicalSigning reporter label
+          reporter.checkEq s!"{label}: Content-Type" (some "application/xml")
+            (header? capture "content-type")
+          reporter.check s!"{label}: signed content-type"
+            (signed? capture "content-type")
+          reporter.checkEq s!"{label}: Host binds the descriptor endpoint"
+            (some (Http.Wire.requestAuthority (urlOf descriptor.endpoint)))
+            (header? capture "host")
+          reporter.check s!"{label}: signed field host" (signed? capture "host")
+          reporter.checkEq s!"{label}: credential scope region matches descriptor"
+            (some true) capture.scopeMatchesRequestRegion
+          reporter.checkEq s!"{label}: credential scope service matches descriptor"
+            (some true) capture.scopeMatchesService
+          reporter.checkEq s!"{label}: caller document verbatim"
+            (hexOf callerAclDocument.toUTF8) capture.bodyHex
+          reporter.check s!"{label}: decoy peer captured nothing"
+            (!(← fileExists decoyPath))
+          reporter.checkEq s!"{label}: clock read once" 1 (← reads.get)
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -919,6 +1183,11 @@ def run (args : List String) : IO UInt32 := do
     { ifUnmodifiedSince := some epochSeconds }
   checkPutBytes reporter executable captureDir
   checkPutSource reporter executable captureDir
+  -- Why: the caller's integrity field and ETag nonmatch precondition must reach the signed request.
+  checkPutCallerConditions reporter executable captureDir
+  -- Why: the create-only wildcard is a distinct caller value that must reach the signed request.
+  checkPutWildcardCondition reporter executable captureDir
+  checkSourcePutCallerConditions reporter executable captureDir
   checkDelete reporter executable captureDir
   checkDeleteNoSuchKey reporter executable captureDir
   checkDeleteNoSuchBucket reporter executable captureDir
@@ -998,6 +1267,77 @@ def run (args : List String) : IO UInt32 := do
     (Blob.Provider.hetzner "fsn1" .virtualHosted)
     (.operation .hetzner .multiObjectDelete .unverified)
     fun client descriptor => S3.Object.deleteObjects client descriptor controlBucket controlKeys
+  -- Why: AWS documents bucket and object ACLs, so both read and write reach its descriptor
+  -- endpoint with the `?acl` subresource and the caller's own document.
+  checkAclRead reporter executable captureDir
+    (Blob.Provider.aws "us-east-1" .path)
+    "AWS object ACL GET" "aws-object-acl-get" expectedObjectAclTarget objectAclUrl
+    fun client descriptor => S3.Object.getObjectAcl client descriptor objectRef
+  checkAclWrite reporter executable captureDir
+    (Blob.Provider.aws "us-east-1" .path)
+    "AWS object ACL PUT" "aws-object-acl-put" expectedObjectAclTarget objectAclUrl
+    fun client descriptor =>
+      S3.Object.putObjectAcl client descriptor objectRef callerAclDocument.toUTF8
+  checkAclRead reporter executable captureDir
+    (Blob.Provider.aws "us-east-1" .path)
+    "AWS bucket ACL GET" "aws-bucket-acl-get" expectedBucketAclTarget bucketAclUrl
+    fun client descriptor => S3.Object.getBucketAcl client descriptor controlBucket
+  checkAclWrite reporter executable captureDir
+    (Blob.Provider.aws "us-east-1" .path)
+    "AWS bucket ACL PUT" "aws-bucket-acl-put" expectedBucketAclTarget bucketAclUrl
+    fun client descriptor =>
+      S3.Object.putBucketAcl client descriptor controlBucket callerAclDocument.toUTF8
+  -- Why: B2's bucket ACL is limited while its object ACL is unsupported. The bucket route must
+  -- still be built, addressed to the descriptor's endpoint, and signed; the object route must be
+  -- refused before any effect, so exchanging the two capability fields is observable.
+  checkAclRead reporter executable captureDir
+    (Blob.Provider.b2 "us-west-000" .path)
+    "B2 bucket ACL GET" "b2-bucket-acl-get" expectedBucketAclTarget bucketAclUrl
+    fun client descriptor => S3.Object.getBucketAcl client descriptor controlBucket
+  checkAclWrite reporter executable captureDir
+    (Blob.Provider.b2 "us-west-000" .path)
+    "B2 bucket ACL PUT" "b2-bucket-acl-put" expectedBucketAclTarget bucketAclUrl
+    fun client descriptor =>
+      S3.Object.putBucketAcl client descriptor controlBucket callerAclDocument.toUTF8
+  -- Why: R2 records no ACL implementation, so both object ACL routes fail closed before any
+  -- clock read or request.
+  checkRefused reporter executable captureDir
+    "R2 object ACL GET refused" "refuse-r2-object-acl-get"
+    (Blob.Provider.r2 "contract-account" .path)
+    (.operation .r2 .objectAcl .notImplemented)
+    fun client descriptor => S3.Object.getObjectAcl client descriptor objectRef
+  checkRefused reporter executable captureDir
+    "R2 object ACL PUT refused" "refuse-r2-object-acl-put"
+    (Blob.Provider.r2 "contract-account" .path)
+    (.operation .r2 .objectAcl .notImplemented)
+    fun client descriptor =>
+      S3.Object.putObjectAcl client descriptor objectRef callerAclDocument.toUTF8
+  -- Why: B2 records an object ACL as unsupported even though its bucket ACL is limited, so both
+  -- object routes fail closed before any clock read or request.
+  checkRefused reporter executable captureDir
+    "B2 object ACL GET refused" "refuse-b2-object-acl-get"
+    (Blob.Provider.b2 "us-west-000" .path)
+    (.operation .b2 .objectAcl .notImplemented)
+    fun client descriptor => S3.Object.getObjectAcl client descriptor objectRef
+  checkRefused reporter executable captureDir
+    "B2 object ACL PUT refused" "refuse-b2-object-acl-put"
+    (Blob.Provider.b2 "us-west-000" .path)
+    (.operation .b2 .objectAcl .notImplemented)
+    fun client descriptor =>
+      S3.Object.putObjectAcl client descriptor objectRef callerAclDocument.toUTF8
+  -- Why: Hetzner does not establish ACL support, so both bucket ACL routes fail closed before
+  -- any clock read or request.
+  checkRefused reporter executable captureDir
+    "Hetzner bucket ACL GET refused" "refuse-hetzner-bucket-acl-get"
+    (Blob.Provider.hetzner "fsn1" .virtualHosted)
+    (.operation .hetzner .bucketAcl .unverified)
+    fun client descriptor => S3.Object.getBucketAcl client descriptor controlBucket
+  checkRefused reporter executable captureDir
+    "Hetzner bucket ACL PUT refused" "refuse-hetzner-bucket-acl-put"
+    (Blob.Provider.hetzner "fsn1" .virtualHosted)
+    (.operation .hetzner .bucketAcl .unverified)
+    fun client descriptor =>
+      S3.Object.putBucketAcl client descriptor controlBucket callerAclDocument.toUTF8
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

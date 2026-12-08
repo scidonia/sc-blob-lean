@@ -172,6 +172,41 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .ok () => reporter.pass s!"{provider} put"
   | .error error => reporter.fail s!"{provider} put" s!"{repr error}"
 
+  -- C1: one PUT carries the caller's own Content-MD5 and If-None-Match values. The digest below
+  -- is computed by the caller for the probe body; the client forwards it and never recomputes
+  -- it.
+  let conditionStamp ← wallSeconds
+  let conditionObj : Blob.S3.ObjectRef :=
+    { bucket, key := s!"live-interop/conditions-{conditionStamp}.txt" }
+  match ← Blob.S3.Object.putObject client conditionObj (.bytes probeBody)
+      { contentMd5 := some "IInNfO3DXaQvBPpqQ44N5A=="
+        ifNoneMatch := some "\"not-the-current-etag\"" } with
+  | .ok () => reporter.pass s!"{provider} put content-md5/if-none-match"
+  | .error error =>
+      reporter.fail s!"{provider} put content-md5/if-none-match" s!"{repr error}"
+  match ← Blob.S3.Object.deleteObject client conditionObj with
+  | .ok () => pure ()
+  | .error error =>
+      reporter.fail s!"{provider} conditions cleanup" s!"{repr error}"
+
+  -- C1: exact `If-None-Match: *` is a distinct caller value that asks the provider to create the
+  -- object only while the key is absent. A fresh timestamped key is created with the caller's
+  -- Content-MD5 on the same request and removed during cleanup; success is the first PUT.
+  let starEpoch ← wallSeconds
+  let starMillis ← liftM (n := StdM) (BaseIO.toIO IO.monoMsNow)
+  let starObj : Blob.S3.ObjectRef :=
+    { bucket, key := s!"live-interop/if-none-match-star-{starEpoch}-{starMillis}.txt" }
+  match ← Blob.S3.Object.putObject client starObj (.bytes probeBody)
+      { contentMd5 := some "IInNfO3DXaQvBPpqQ44N5A=="
+        ifNoneMatch := some "*" } with
+  | .ok () => reporter.pass s!"{provider} put if-none-match star"
+  | .error error =>
+      reporter.fail s!"{provider} put if-none-match star" s!"{repr error}"
+  match ← Blob.S3.Object.deleteObject client starObj with
+  | .ok () => pure ()
+  | .error error =>
+      reporter.fail s!"{provider} if-none-match star cleanup" s!"{repr error}"
+
   -- HEAD
   match ← Blob.S3.Object.headObject client obj with
   | .ok metadata => reporter.pass s!"{provider} head ({metadata.etag})"
@@ -205,6 +240,48 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
                   #[(1, etag1), (2, etag2)] with
               | .ok () => reporter.pass s!"{provider} multipart complete"
               | .error error => reporter.fail s!"{provider} multipart complete" s!"{repr error}"
+
+  -- C4: UploadPartCopy binds the source object in x-amz-copy-source and the target part by its
+  -- upload ID and part number. GCS records the operation as unsupported, so its call is the
+  -- typed refusal before dispatch; R2 supports it, so its copy returns the quoted ETag. The
+  -- upload is aborted whether or not the copy succeeds, so a refused copy leaves nothing behind.
+  let copyStamp ← wallSeconds
+  let copyTarget : Blob.S3.ObjectRef :=
+    { bucket, key := s!"live-interop/part-copy-{copyStamp}.txt" }
+  let copyDescriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
+    if provider == "gcs" then Blob.Provider.gcsXml region .path
+    else Blob.Provider.r2 ((host.takeWhile (· != '.')).toString) .path
+  match copyDescriptor with
+  | .error refusal =>
+      reporter.fail s!"{provider} upload part copy descriptor" s!"{repr refusal}"
+  | .ok copyDescriptor =>
+      match ← Blob.S3.Multipart.createMultipartUpload client copyTarget with
+      | .error error =>
+          reporter.fail s!"{provider} upload part copy create" s!"{repr error}"
+      | .ok uploadId => do
+          if provider == "gcs" then
+            match ← Blob.S3.Multipart.uploadPartCopy client copyDescriptor copyTarget uploadId 1
+                obj with
+            | .error (.unsupported refusal) =>
+                let expected : Blob.Provider.Unsupported :=
+                  .operation .gcsXml .uploadPartCopy .notImplemented
+                reporter.check s!"{provider} upload part copy refused" (refusal == expected)
+            | .error error =>
+                reporter.fail s!"{provider} upload part copy" s!"{repr error}"
+            | .ok _ =>
+                reporter.fail s!"{provider} upload part copy" "expected the typed refusal"
+          else
+            match ← Blob.S3.Multipart.uploadPartCopy client copyDescriptor copyTarget uploadId 1
+                obj with
+            | .ok etag =>
+                reporter.check s!"{provider} upload part copy quoted ETag"
+                  (etag.startsWith "\"" && etag.endsWith "\"")
+            | .error error =>
+                reporter.fail s!"{provider} upload part copy" s!"{repr error}"
+          match ← Blob.S3.Multipart.abortMultipartUpload client copyTarget uploadId with
+          | .ok () => reporter.pass s!"{provider} upload part copy abort"
+          | .error error =>
+              reporter.fail s!"{provider} upload part copy abort" s!"{repr error}"
 
   -- Presign GET and PUT (signing only; no signed URL text printed)
   let epoch ← wallSeconds
@@ -378,6 +455,100 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
       else
           reporter.fail s!"{deleteManyLabel} fixture" "both probe objects were not created"
       deleteEach reporter client deleteManyLabel toClean
+
+      -- C2/C3: ACL reads are read-only. GCS documents both ACL reads, so each must return the
+      -- provider's document; R2 records no ACL implementation, so each call must be the typed
+      -- refusal before the clock or a request. The row targets are recorded without credentials
+      -- before any request so a write-back is auditable.
+      reporter.note s!"{provider} object ACL target s3://{bucket}/{obj.key}"
+      reporter.note s!"{provider} bucket ACL target s3://{bucket}"
+      if provider == "gcs" then do
+        -- C2: read the object's current ACL and, only when it is a parseable
+        -- `AccessControlPolicy`, write those exact bytes back. The read failure row stays
+        -- strict; the write row is environment-conditional when no policy snapshot is obtained,
+        -- so an unavailable ACL is never sent a fixed document.
+        match ← Blob.S3.Object.getObjectAcl client descriptor obj with
+        | .ok body =>
+            match Blob.Xml.parse body with
+            | .error error =>
+                reporter.fail s!"{provider} object ACL read"
+                  s!"the body is not a parseable XML document ({repr error})"
+                reporter.skip
+                  s!"{provider} object ACL write (environment-conditional/unverified: no parsed policy)"
+            | .ok root =>
+                reporter.check s!"{provider} object ACL read"
+                  (root.name == "AccessControlPolicy")
+                if root.name == "AccessControlPolicy" then do
+                  match ← Blob.S3.Object.putObjectAcl client descriptor obj body with
+                  | .ok () => reporter.pass s!"{provider} object ACL write"
+                  | .error error =>
+                      reporter.fail s!"{provider} object ACL write" s!"{repr error}"
+                else
+                  reporter.skip
+                    s!"{provider} object ACL write (environment-conditional/unverified: no AccessControlPolicy)"
+        | .error error =>
+            reporter.fail s!"{provider} object ACL read" s!"{repr error}"
+            reporter.skip
+              s!"{provider} object ACL write (environment-conditional/unverified: no ACL snapshot)"
+        -- C3: the same read/write-back for the bucket ACL.
+        match ← Blob.S3.Object.getBucketAcl client descriptor bucket with
+        | .ok body =>
+            match Blob.Xml.parse body with
+            | .error error =>
+                reporter.fail s!"{provider} bucket ACL read"
+                  s!"the body is not a parseable XML document ({repr error})"
+                reporter.skip
+                  s!"{provider} bucket ACL write (environment-conditional/unverified: no parsed policy)"
+            | .ok root =>
+                reporter.check s!"{provider} bucket ACL read"
+                  (root.name == "AccessControlPolicy")
+                if root.name == "AccessControlPolicy" then do
+                  match ← Blob.S3.Object.putBucketAcl client descriptor bucket body with
+                  | .ok () => reporter.pass s!"{provider} bucket ACL write"
+                  | .error error =>
+                      reporter.fail s!"{provider} bucket ACL write" s!"{repr error}"
+                else
+                  reporter.skip
+                    s!"{provider} bucket ACL write (environment-conditional/unverified: no AccessControlPolicy)"
+        | .error error =>
+            reporter.fail s!"{provider} bucket ACL read" s!"{repr error}"
+            reporter.skip
+              s!"{provider} bucket ACL write (environment-conditional/unverified: no ACL snapshot)"
+      else do
+        let expectedObjectRefusal : Blob.Provider.Unsupported :=
+          .operation .r2 .objectAcl .notImplemented
+        match ← Blob.S3.Object.getObjectAcl client descriptor obj with
+        | .error (.unsupported refusal) =>
+            reporter.check s!"{provider} object ACL read refused"
+              (refusal == expectedObjectRefusal)
+        | .error error => reporter.fail s!"{provider} object ACL read" s!"{repr error}"
+        | .ok _ => reporter.fail s!"{provider} object ACL read" "expected the typed refusal"
+        let expectedBucketRefusal : Blob.Provider.Unsupported :=
+          .operation .r2 .bucketAcl .notImplemented
+        match ← Blob.S3.Object.getBucketAcl client descriptor bucket with
+        | .error (.unsupported refusal) =>
+            reporter.check s!"{provider} bucket ACL read refused"
+              (refusal == expectedBucketRefusal)
+        | .error error => reporter.fail s!"{provider} bucket ACL read" s!"{repr error}"
+        | .ok _ => reporter.fail s!"{provider} bucket ACL read" "expected the typed refusal"
+        -- C2/C3: the writes are refused by the same gate before a request is built, with the
+        -- operation-specific exact typed refusal.
+        let expectedObjectWriteRefusal : Blob.Provider.Unsupported :=
+          .operation .r2 .objectAcl .notImplemented
+        match ← Blob.S3.Object.putObjectAcl client descriptor obj ByteArray.empty with
+        | .error (.unsupported refusal) =>
+            reporter.check s!"{provider} object ACL write refused"
+              (refusal == expectedObjectWriteRefusal)
+        | .error error => reporter.fail s!"{provider} object ACL write" s!"{repr error}"
+        | .ok () => reporter.fail s!"{provider} object ACL write" "expected the typed refusal"
+        let expectedBucketWriteRefusal : Blob.Provider.Unsupported :=
+          .operation .r2 .bucketAcl .notImplemented
+        match ← Blob.S3.Object.putBucketAcl client descriptor bucket ByteArray.empty with
+        | .error (.unsupported refusal) =>
+            reporter.check s!"{provider} bucket ACL write refused"
+              (refusal == expectedBucketWriteRefusal)
+        | .error error => reporter.fail s!"{provider} bucket ACL write" s!"{repr error}"
+        | .ok () => reporter.fail s!"{provider} bucket ACL write" "expected the typed refusal"
 
   -- DELETE
   match ← Blob.S3.Object.deleteObject client obj with
@@ -1092,6 +1263,11 @@ private def s3Surface (reporter : Reporter) (provider host region access secret 
 
   -- multipart listing and abort
   let partObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/parts.txt" }
+  -- C5: ListMultipartUploads is provider-gated. GCS and R2 record it as supported, so the
+  -- listing must carry the upload just created; the upload is aborted whether or not it does.
+  let uploadsDescriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
+    if provider == "gcs" then Blob.Provider.gcsXml region .path
+    else Blob.Provider.r2 ((host.takeWhile (· != '.')).toString) .path
   match ← Blob.S3.Multipart.createMultipartUpload client partObj with
   | .error error => reporter.fail s!"{provider} parts create" s!"{repr error}"
   | .ok uploadId =>
@@ -1101,6 +1277,18 @@ private def s3Surface (reporter : Reporter) (provider host region access secret 
           match ← Blob.S3.Multipart.listParts client partObj uploadId with
           | .ok page => reporter.check s!"{provider} list parts" (page.parts.size == 1)
           | .error error => reporter.fail s!"{provider} list parts" s!"{repr error}"
+          match uploadsDescriptor with
+          | .error refusal =>
+              reporter.fail s!"{provider} list multipart uploads descriptor"
+                s!"{repr refusal}"
+          | .ok uploadsDescriptor =>
+              match ← Blob.S3.Multipart.listMultipartUploads client uploadsDescriptor bucket with
+              | .ok page =>
+                  reporter.check s!"{provider} list multipart uploads"
+                    (page.uploads.any fun upload =>
+                      upload.key == partObj.key && upload.uploadId == uploadId)
+              | .error error =>
+                  reporter.fail s!"{provider} list multipart uploads" s!"{repr error}"
           match ← Blob.S3.Multipart.abortMultipartUpload client partObj uploadId with
           | .ok () => reporter.pass s!"{provider} abort multipart"
           | .error error => reporter.fail s!"{provider} abort multipart" s!"{repr error}"

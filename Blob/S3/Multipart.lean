@@ -16,23 +16,29 @@
   never truncated to fit, because dropping coverage would silently lose input bytes.
 
   The module also carries the signed lifecycle operations above the plan: create an upload,
-  upload one part, complete the upload, abort the upload, and read one ListParts page. Each
-  joins a request builder with the caller's signing client and the buffered transport, so the
-  clock, the credential, and the carrier come from the caller. A completion document is
-  serialized by the pinned `LexPat.Writer`, so its text is escaped and its size is bounded
-  before the request is sent. A part body is either whole bytes, which the signer digests,
-  or a replayable `Http.BodySource`, which is signed as `UNSIGNED-PAYLOAD` and is never opened or
-  materialized here. Every failure stays typed: a build or signer refusal, a transport refusal,
-  an undecodable error document or response document, or the provider's own error response.
+  upload one part, copy a source object into one part, complete the upload, abort the upload,
+  and read one ListParts page or one ListMultipartUploads page. Each joins a request builder
+  with the caller's signing client and the buffered transport, so the clock, the credential, and
+  the carrier come from the caller. Copying a source object into a part is gated by the
+  descriptor's `.uploadPartCopy` capability, and listing the bucket's in-progress uploads by
+  `.listMultipartUploads`; either refusal is decided before the clock or a request. A
+  completion document is serialized by the
+  pinned `LexPat.Writer`, so its text is escaped and its size is bounded before the request is
+  sent. A part body is either whole bytes, which the signer digests, or a replayable
+  `Http.BodySource`, which is signed as `UNSIGNED-PAYLOAD` and is never opened or materialized
+  here. Every failure stays typed: a capability refusal, a build or signer refusal, a transport
+  refusal, an undecodable error document or response document, or the provider's own error
+  response.
 
-  A ListParts result is one page. `isTruncated` with `nextPartNumberMarker` is that page's
-  continuation state; this module does not iterate pages or retry requests on the caller's
-  behalf.
+  A ListParts or ListMultipartUploads result is one page. `isTruncated` with the page's
+  continuation marker is that page's state; this module does not iterate pages or retry
+  requests on the caller's behalf.
 -/
 import Init.Data.List.Sort
 import Blob.S3
 import Blob.S3.Error
 import Blob.S3.Xml
+import Blob.Provider
 import Blob.Transport
 import Blob.Xml
 import LexPat.Writer
@@ -155,6 +161,37 @@ structure ListPartsOptions where
   maxParts : Option Nat := none
 deriving Repr, BEq, DecidableEq
 
+/-- One upload as a ListMultipartUploads page reports it. `initiated` is the provider's timestamp
+text, kept as received; `storageClass` is kept when the provider reports one. -/
+structure UploadSummary where
+  key : String
+  uploadId : String
+  initiated : String
+  storageClass : Option String := none
+deriving Repr, BEq
+
+/-- One ListMultipartUploads response page. `isTruncated` with `nextKeyMarker` and
+`nextUploadIdMarker` is that page's continuation state; an empty page is not. `commonPrefixes`
+carries the `Prefix` of each `CommonPrefixes` group. This value is one page, not an iterator. -/
+structure UploadsPage where
+  uploads : Array UploadSummary := #[]
+  commonPrefixes : Array String := #[]
+  isTruncated : Bool := false
+  nextKeyMarker : Option String := none
+  nextUploadIdMarker : Option String := none
+deriving Repr, BEq
+
+/-- The optional range and grouping a ListMultipartUploads request asks for. `keyMarker` with
+`uploadIdMarker` names the last upload the previous page returned; `keyPrefix` and `delimiter`
+select and group keys; `maxUploads` bounds the page. -/
+structure ListMultipartUploadsOptions where
+  keyPrefix : Option String := none
+  delimiter : Option String := none
+  keyMarker : Option String := none
+  uploadIdMarker : Option String := none
+  maxUploads : Option Nat := none
+deriving Repr, BEq, DecidableEq
+
 /-- The body of an UploadPart request. `bytes` is digested by the signer. `source` is replayable
 and is never opened, hashed, or materialized by this module; it is signed as `UNSIGNED-PAYLOAD`
 so the provider authenticates the request without the client reading the body. -/
@@ -165,6 +202,10 @@ inductive PartBody where
 /-- Why a multipart operation did not return a result. A provider error keeps the decoded class,
 code, and message; a document failure names the response the module could not decode. -/
 inductive Failure where
+  /-- The provider descriptor refuses the gated operation (`UploadPartCopy` or
+  `ListMultipartUploads`), naming the provider, operation, and reason. The refusal is returned
+  before the clock, request builder, signer, or transport. -/
+  | unsupported (reason : Blob.Provider.Unsupported)
   /-- The carrier did not complete the exchange. -/
   | transport (cause : Blob.TransportError)
   /-- The operation produced a request this module refused to build. -/
@@ -253,6 +294,20 @@ private def parseInitiateMultipartUploadResult (body : ByteArray) :
       "expected a non-empty upload identifier")
   pure uploadId
 
+/-- Decode an UploadPartCopy response onto its ETag. The ETag is kept exactly as received,
+quotes included, because a later completion sends it back that way. A missing or empty ETag is a
+malformed success response, not an empty result; `LastModified` and fields a provider adds are
+ignored. -/
+private def parseCopyPartResult (body : ByteArray) :
+    Except Blob.S3.Xml.Error String := do
+  let root ← liftXml (Blob.Xml.parse body)
+  if !isNamed root "CopyPartResult" then
+    throw (.unexpectedRoot "CopyPartResult" root.name)
+  let etag ← requireText root "ETag"
+  if etag.isEmpty then
+    throw (.invalidField "ETag" etag "expected a non-empty entity tag")
+  pure etag
+
 private def parsePartSummary (element : Blob.Xml.Element) :
     Except Blob.S3.Xml.Error PartSummary := do
   let partNumber ← requireNat element "PartNumber"
@@ -309,6 +364,88 @@ private def parseListPartsResult (body : ByteArray) :
     throw (.missingField "NextPartNumberMarker")
   pure { parts, isTruncated, nextPartNumberMarker }
 
+/-- The text of an optional element that is not a continuation marker. A missing element, or one
+whose text is only whitespace, counts as absent; otherwise the original text is returned. -/
+private def optionalText (parent : Blob.Xml.Element) (name : String) : Option String :=
+  match firstChild parent name with
+  | some child =>
+    if child.text.trimAscii.toString.isEmpty then none else some child.text
+  | none => none
+
+/-- The text of an optional continuation marker. A missing or exactly empty element is absent;
+every nonempty value is preserved exactly as parsed from the XML text, including a value that is
+only whitespace. -/
+private def markerText (parent : Blob.Xml.Element) (name : String) : Option String :=
+  match firstChild parent name with
+  | some child =>
+    if child.text.isEmpty then none else some child.text
+  | none => none
+
+private def parseUploadSummary (element : Blob.Xml.Element) :
+    Except Blob.S3.Xml.Error UploadSummary := do
+  let key ← requireText element "Key"
+  let uploadId ← requireText element "UploadId"
+  let initiated ← requireText element "Initiated"
+  if key.isEmpty then
+    throw (.invalidField "Key" key "expected a non-empty object key")
+  if uploadId.isEmpty then
+    throw (.invalidField "UploadId" uploadId
+      "expected a non-empty upload identifier")
+  let storageClass := optionalText element "StorageClass"
+  pure { key, uploadId, initiated, storageClass }
+
+private def collectUploadsFrom (children : Array Blob.Xml.Content) (index : Nat)
+    (result : Array UploadSummary) : Except Blob.S3.Xml.Error (Array UploadSummary) :=
+  if index < children.size then
+    match children[index]! with
+    | .element child =>
+      if isNamed child "Upload" then
+        match parseUploadSummary child with
+        | .error error => .error error
+        | .ok upload => collectUploadsFrom children (index + 1) (result.push upload)
+      else
+        collectUploadsFrom children (index + 1) result
+    | .text _ => collectUploadsFrom children (index + 1) result
+  else
+    .ok result
+
+private def collectCommonPrefixesFrom (children : Array Blob.Xml.Content) (index : Nat)
+    (result : Array String) : Except Blob.S3.Xml.Error (Array String) :=
+  if index < children.size then
+    match children[index]! with
+    | .element child =>
+      if isNamed child "CommonPrefixes" then
+        match firstChild child "Prefix" with
+        | some value =>
+            collectCommonPrefixesFrom children (index + 1) (result.push value.text)
+        | none => .error (.missingField "Prefix")
+      else
+        collectCommonPrefixesFrom children (index + 1) result
+    | .text _ => collectCommonPrefixesFrom children (index + 1) result
+  else
+    .ok result
+
+/-- Decode a ListMultipartUploads response onto one page. `IsTruncated` is required, and a
+truncated page must carry both `NextKeyMarker` and `NextUploadIdMarker`: the pair is the
+continuation state, and treating the listing as complete would silently stop short. `Bucket`,
+`KeyMarker`, `UploadIdMarker`, `Prefix`, `Delimiter`, `MaxUploads`, `EncodingType`, owner
+fields, and fields a provider adds are ignored. -/
+private def parseListMultipartUploadsResult (body : ByteArray) :
+    Except Blob.S3.Xml.Error UploadsPage := do
+  let root ← liftXml (Blob.Xml.parse body)
+  if !isNamed root "ListMultipartUploadsResult" then
+    throw (.unexpectedRoot "ListMultipartUploadsResult" root.name)
+  let uploads ← collectUploadsFrom root.children 0 #[]
+  let commonPrefixes ← collectCommonPrefixesFrom root.children 0 #[]
+  let isTruncated ← requireBool root "IsTruncated"
+  let nextKeyMarker := markerText root "NextKeyMarker"
+  let nextUploadIdMarker := markerText root "NextUploadIdMarker"
+  if isTruncated && nextKeyMarker.isNone then
+    throw (.missingField "NextKeyMarker")
+  if isTruncated && nextUploadIdMarker.isNone then
+    throw (.missingField "NextUploadIdMarker")
+  pure { uploads, commonPrefixes, isTruncated, nextKeyMarker, nextUploadIdMarker }
+
 private def uploadIdOf (body : ByteArray) : Except Failure String :=
   match parseInitiateMultipartUploadResult body with
   | .ok uploadId => .ok uploadId
@@ -325,8 +462,20 @@ private def etagOf (response : Http.Response) : Except Failure String :=
         .ok value
   | none => .error (.response "the UploadPart response did not carry an ETag header")
 
+/-- The UploadPartCopy ETag exactly as the response document carried it, quotes included. A
+document that is not a `CopyPartResult` or carries no ETag is a malformed success response. -/
+private def copyPartEtagOf (response : Http.Response) : Except Failure String :=
+  match parseCopyPartResult response.body with
+  | .ok etag => .ok etag
+  | .error cause => .error (.document cause)
+
 private def pageOf (response : Http.Response) : Except Failure PartsPage :=
   match parseListPartsResult response.body with
+  | .ok page => .ok page
+  | .error cause => .error (.document cause)
+
+private def uploadsPageOf (response : Http.Response) : Except Failure UploadsPage :=
+  match parseListMultipartUploadsResult response.body with
   | .ok page => .ok page
   | .error cause => .error (.document cause)
 
@@ -339,14 +488,15 @@ private def isSuccess (status : Http.Status) : Bool :=
 /-- Sign one request, naming the payload policy explicitly. A whole body is digested by the
 signer; a source selects `UNSIGNED-PAYLOAD`, because the signer never opens the source and this
 module must not either. -/
-private def signRequest (client : Blob.Client m) (timestamp : Blob.SigV4.Timestamp)
+private def signRequest (client : Blob.Client m) (endpoint : Endpoint)
+    (timestamp : Blob.SigV4.Timestamp)
     (request : Http.Request) (unsignedPayload : Bool) : Except Failure Http.Request :=
   match Blob.SigV4.signRequest
     { request
       credentials := client.credentials
       timestamp
-      region := client.endpoint.region
-      service := client.endpoint.service
+      region := endpoint.region
+      service := endpoint.service
       unsignedPayload } with
   | .ok request => pure request
   | .error detail => throw (.sign detail)
@@ -366,14 +516,19 @@ private def checkBuffered (response : Http.Response) : Except Failure Http.Respo
     .error (serviceFailure response.body)
 
 /-- Sign and carry one buffered request, then hand the successful response to `handle`. A build
-refusal is handled by the operation before this point; every remaining failure is typed here. -/
-private def bufferedExchange (client : Blob.Client m) [Monad m] [Blob.Transport m]
-    (request : Http.Request) (unsignedPayload : Bool)
-    (handle : Http.Response → Except Failure α) : m (Except Failure α) := do
+refusal is handled by the operation before this point; every remaining failure is typed here.
+`wire` rewrites the query of the signed request into its wire spelling. It runs after signing,
+so the signer only ever sees constructing pairs, and it is the identity by default because
+almost every operation sends its constructed query unchanged. -/
+private def bufferedExchange (client : Blob.Client m) (endpoint : Endpoint)
+    [Monad m] [Blob.Transport m] (request : Http.Request) (unsignedPayload : Bool)
+    (handle : Http.Response → Except Failure α)
+    (wire : Http.Query → Http.Query := id) : m (Except Failure α) := do
   let timestamp ← client.clock
-  match signRequest client timestamp request unsignedPayload with
+  match signRequest client endpoint timestamp request unsignedPayload with
   | .error failure => pure (.error failure)
   | .ok signed =>
+    let signed := { signed with url := { signed.url with query := wire signed.url.query } }
     match ← Blob.Transport.buffered signed with
     | .error cause => pure (.error (.transport cause))
     | .ok response =>
@@ -395,6 +550,69 @@ private def listPartsRequest (endpoint : Endpoint) (object : ObjectRef) (uploadI
        | none => #[])
   { method := .get
     url := Blob.S3.withParams (Blob.S3.objectUrl endpoint object) pairs }
+
+/-- The ListMultipartUploads request. S3 has no shared builder for this operation, so the
+request is constructed here from the bucket URL and the constructing query pairs that select
+and bound the page. -/
+private def listMultipartUploadsRequest (endpoint : Endpoint) (bucket : String)
+    (options : ListMultipartUploadsOptions) : Http.Request :=
+  let pairs : Array (String × String) :=
+    #[("uploads", "")] ++
+      (match options.keyPrefix with
+       | some value => #[("prefix", value)]
+       | none => #[]) ++
+      (match options.delimiter with
+       | some value => #[("delimiter", value)]
+       | none => #[]) ++
+      (match options.keyMarker with
+       | some value => #[("key-marker", value)]
+       | none => #[]) ++
+      (match options.uploadIdMarker with
+       | some value => #[("upload-id-marker", value)]
+       | none => #[]) ++
+      (match options.maxUploads with
+       | some value => #[("max-uploads", toString value)]
+       | none => #[])
+  { method := .get
+    url := Blob.S3.withParams (Blob.S3.bucketUrl endpoint bucket) pairs }
+
+/-- The wire spelling of a signed ListMultipartUploads target. The signature was computed over
+the constructing pairs, where the value-less subresource canonicalizes as `uploads=`. The
+documented API spells that subresource as the bare component `uploads`; only the wire spelling
+changes, and every other option pair keeps the percent-encoded form `Query.render` writes, so
+the canonical request the provider reconstructs from the received target still matches. -/
+private def bareUploadsQuery (query : Http.Query) : Http.Query :=
+  match query with
+  | .params pairs =>
+    .raw <| String.intercalate "&" <| pairs.toList.map fun (name, value) =>
+      let encodedName := Http.percentEncode name
+      if name == "uploads" && value.isEmpty then encodedName
+      else encodedName ++ "=" ++ Http.percentEncode value
+  | .empty => .empty
+  | .raw _ => query
+
+/-- The UploadPartCopy request. S3 has no shared builder for this operation, so the request is
+constructed here from the target object's URL, the constructing query pairs that bind the part
+to its upload, and the encoded `x-amz-copy-source` header. The source is encoded once — the
+bucket as a path segment and the key as a path — exactly as `Blob.S3.copyObject` does. -/
+private def uploadPartCopyRequest (endpoint : Endpoint) (object : ObjectRef)
+    (uploadId : String) (partNumber : Nat) (source : ObjectRef) :
+    Except Failure Http.Request := do
+  if partNumber == 0 || partNumber > maximumPartCount then
+    throw (.build s!"part number {partNumber} is outside 1..{maximumPartCount}")
+  let pairs : Array (String × String) :=
+    #[("partNumber", toString partNumber), ("uploadId", uploadId)]
+  let copySource :=
+    "/" ++ Http.encodePathSegment source.bucket ++ "/" ++ Http.encodePath source.key
+  let header ←
+    match Header.of? "x-amz-copy-source" copySource with
+    | .ok header => pure header
+    | .error _ =>
+        throw (.build "the operation produced an invalid x-amz-copy-source header")
+  pure
+    { method := .put
+      url := Blob.S3.withParams (Blob.S3.objectUrl endpoint object) pairs
+      headers := #[header] }
 
 /-- Why the completion document could not be produced. The writer refuses a name, a character,
 a repeated attribute, or a document past its byte limit; each refusal is a request this module
@@ -464,7 +682,7 @@ def createMultipartUpload (client : Blob.Client m) [Monad m] [Blob.Transport m]
   match Blob.S3.createMultipartUpload client.endpoint object contentType with
   | .error detail => pure (.error (.build detail))
   | .ok request =>
-      bufferedExchange client request false fun response => uploadIdOf response.body
+      bufferedExchange client client.endpoint request false fun response => uploadIdOf response.body
 
 /-- Upload one part. The ETag is returned exactly as received, quotes included. There is no
 automatic retry: a caller retries a failed part by invoking this operation again, and a
@@ -476,12 +694,33 @@ def uploadPart (client : Blob.Client m) [Monad m] [Blob.Transport m]
   | .bytes data =>
       match Blob.S3.uploadPart client.endpoint object uploadId partNumber data with
       | .error detail => pure (.error (.build detail))
-      | .ok request => bufferedExchange client request false etagOf
+      | .ok request => bufferedExchange client client.endpoint request false etagOf
   | .source source =>
       match Blob.S3.uploadPart client.endpoint object uploadId partNumber .empty with
       | .error detail => pure (.error (.build detail))
       | .ok request =>
-          bufferedExchange client { request with bodySource := some source } true etagOf
+          bufferedExchange client client.endpoint
+            { request with bodySource := some source } true etagOf
+
+/-- Copy a source object's bytes into the identified part of an upload. The source is bound by
+the encoded `x-amz-copy-source` header and the target by the upload identifier and part number;
+both reach the canonical request because they are part of the request before it is signed. The
+descriptor must support `UploadPartCopy`; an unsupported or unverified provider returns its
+typed refusal before the clock is read or a request is built, and the descriptor's endpoint is
+the request and signing target. The ETag is returned exactly as received, quotes included, so a
+later completion sends it back that way. Nothing here retries: a caller retries a failed copy by
+invoking this operation again. -/
+def uploadPartCopy (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m]
+    (object : ObjectRef) (uploadId : String) (partNumber : Nat) (source : ObjectRef) :
+    m (Except Failure String) := do
+  match descriptor.checkOperation .uploadPartCopy with
+  | .error reason => pure (.error (.unsupported reason))
+  | .ok () => do
+      match uploadPartCopyRequest descriptor.endpoint object uploadId partNumber source with
+      | .error failure => pure (.error failure)
+      | .ok request =>
+          bufferedExchange client descriptor.endpoint request false copyPartEtagOf
 
 /-- Complete the identified multipart upload. The parts are sent sorted by ascending part
 number, because the provider joins them in document order, and every ETag is sent exactly as
@@ -491,14 +730,14 @@ def completeMultipartUpload (client : Blob.Client m) [Monad m] [Blob.Transport m
     m (Except Failure Unit) := do
   match completeMultipartUploadRequest client.endpoint object uploadId parts with
   | .error failure => pure (.error failure)
-  | .ok request => bufferedExchange client request false fun _ => .ok ()
+  | .ok request => bufferedExchange client client.endpoint request false fun _ => .ok ()
 
 /-- Abort the identified multipart upload. Only a 2xx provider response is success. -/
 def abortMultipartUpload (client : Blob.Client m) [Monad m] [Blob.Transport m]
     (object : ObjectRef) (uploadId : String) : m (Except Failure Unit) := do
   match Blob.S3.abortMultipartUpload client.endpoint object uploadId with
   | .error detail => pure (.error (.build detail))
-  | .ok request => bufferedExchange client request false fun _ => .ok ()
+  | .ok request => bufferedExchange client client.endpoint request false fun _ => .ok ()
 
 /-- Request one ListParts page. The result is that page alone: a truncated page reports
 `isTruncated` and `nextPartNumberMarker` for the caller, and this operation does not fetch the
@@ -506,7 +745,25 @@ next one. -/
 def listParts (client : Blob.Client m) [Monad m] [Blob.Transport m]
     (object : ObjectRef) (uploadId : String) (options : ListPartsOptions := {}) :
     m (Except Failure PartsPage) := do
-  bufferedExchange client
+  bufferedExchange client client.endpoint
     (listPartsRequest client.endpoint object uploadId options) false pageOf
+
+/-- Request one ListMultipartUploads page for the bucket. The descriptor must support
+`ListMultipartUploads`; an unsupported or unverified provider returns its typed refusal before
+the clock is read or a request is built, and the descriptor's endpoint is the request and
+signing target. The request is signed over its constructing pairs and only then narrowed to the
+documented bare `?uploads` wire spelling. The result is that page alone: a truncated page
+reports `isTruncated` and the marker pair for the caller, and this operation does not fetch the
+next one. -/
+def listMultipartUploads (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m] (bucket : String)
+    (options : ListMultipartUploadsOptions := {}) :
+    m (Except Failure UploadsPage) := do
+  match descriptor.checkOperation .listMultipartUploads with
+  | .error reason => pure (.error (.unsupported reason))
+  | .ok () =>
+      bufferedExchange client descriptor.endpoint
+        (listMultipartUploadsRequest descriptor.endpoint bucket options) false uploadsPageOf
+        bareUploadsQuery
 
 end Blob.S3.Multipart

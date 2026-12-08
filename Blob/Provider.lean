@@ -4,9 +4,10 @@
   A descriptor is pure data. It carries the provider's endpoint host pattern, how the SigV4
   scope region is chosen, which addressing styles the provider documents, the authentication
   scheme, the capability values for `ListBuckets`, bucket creation, multipart upload,
-  presigning, ACLs, object tagging, and multi-object delete, and the material quirks that
-  qualify those values. Resolving a descriptor yields an existing `Blob.S3.Endpoint`, so the
-  request builders in `Blob.S3` consume it without knowing which provider produced it.
+  `UploadPartCopy`, `ListMultipartUploads`, presigning, ACLs, object tagging, and multi-object
+  delete, and the material quirks that qualify those values. Resolving a descriptor yields an
+  existing `Blob.S3.Endpoint`, so the request builders in `Blob.S3` consume it without knowing
+  which provider produced it.
 
   The capability values are this release's evidence-backed statement, not a claim about what
   the provider protocol can ever do. `Support.unverified` means the available evidence does not
@@ -29,6 +30,9 @@
     <https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html>,
     ListBuckets <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>,
     CreateBucket <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html>,
+    UploadPartCopy <https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html>,
+    ListMultipartUploads
+    <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html>,
     presigned URLs
     <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>,
     Object Ownership
@@ -38,15 +42,21 @@
     <https://docs.cloud.google.com/storage/docs/authentication/signatures>, GET Service
     <https://docs.cloud.google.com/storage/docs/xml-api/get-service>, PUT Bucket creation
     <https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create>, XML API methods
-    <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>.
+    <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>, list multipart
+    uploads <https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-uploads>, multipart
+    uploads <https://cloud.google.com/storage/docs/multipart-uploads>, and the migration
+    differences from Amazon S3 <https://cloud.google.com/storage/docs/migrating>.
   * Cloudflare R2: S3 API compatibility <https://developers.cloudflare.com/r2/api/s3/api/>,
-    which lists `ListBuckets` and `CreateBucket` as implemented, presigned URLs
+    which lists `ListBuckets`, `CreateBucket`, `UploadPartCopy`, and `ListMultipartUploads` as
+    implemented, presigned URLs
     <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The
     SigV4 S3 API is distinct from the Bearer-token REST list route
     <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>.
   * Backblaze B2: S3-compatible API
     <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>, whose supported
-    calls include `ListBuckets` and `Create Bucket` (`PUT`), ACL and presign constraints
+    calls include `ListBuckets`, `Create Bucket` (`PUT`), and `List Multipart Uploads`, S3
+    Upload Part Copy <https://www.backblaze.com/apidocs/s3-upload-part-copy>, ACL and presign
+    constraints
     <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>, restricted-key
     `listAllBucketNames` mapping
     <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
@@ -154,11 +164,17 @@ deriving Repr, BEq, DecidableEq
 /-- One operation whose provider support is recorded. Bucket and object ACLs are separate
 because providers differ in whether an object ACL is independent of the bucket ACL. Object
 tagging is the object `?tagging` subresource read and write; multi-object delete is the
-bucket `POST ?delete` request. -/
+bucket `POST ?delete` request. `UploadPartCopy` is separate from the multipart lifecycle
+because providers differ in whether a part can be copied from a source object, and a provider
+that supports multipart upload need not support copying into a part. `ListMultipartUploads` is
+the bucket `GET ?uploads` listing of in-progress uploads, separate again because a provider
+that supports the lifecycle need not support listing what is in progress. -/
 inductive Operation where
   | listBuckets
   | createBucket
   | multipartUpload
+  | uploadPartCopy
+  | listMultipartUploads
   | presignGet
   | presignPut
   | bucketAcl
@@ -178,6 +194,8 @@ structure Capabilities where
   listBuckets : Support := .unverified
   createBucket : Support := .unverified
   multipartUpload : Support := .unverified
+  uploadPartCopy : Support := .unverified
+  listMultipartUploads : Support := .unverified
   presignGet : Support := .unverified
   presignPut : Support := .unverified
   bucketAcl : Support := .unverified
@@ -193,6 +211,8 @@ def support (capabilities : Capabilities) : Operation → Support
   | .listBuckets => capabilities.listBuckets
   | .createBucket => capabilities.createBucket
   | .multipartUpload => capabilities.multipartUpload
+  | .uploadPartCopy => capabilities.uploadPartCopy
+  | .listMultipartUploads => capabilities.listMultipartUploads
   | .presignGet => capabilities.presignGet
   | .presignPut => capabilities.presignPut
   | .bucketAcl => capabilities.bucketAcl
@@ -365,8 +385,10 @@ virtual-hosted over HTTPS can fail the wildcard certificate, so such a caller se
 style. `ListBuckets` is supported
 <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>, and `CreateBucket`
 is supported <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html>;
-multipart operations are part of the S3 API
-<https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html>. Presigned
+multipart operations, including `UploadPartCopy` and `ListMultipartUploads`, are part of the S3
+API <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html>,
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html>,
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html>. Presigned
 URLs have a seven-day maximum
 <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>. ACLs are
 supported by the provider API, but Object Ownership or bucket configuration can disable them,
@@ -384,6 +406,8 @@ def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor
     { listBuckets := .supported
       createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .supported
+      listMultipartUploads := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .supported
@@ -415,7 +439,15 @@ the XML API ACL methods are
 documented <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>. S3-compatible
 XML multipart uploads interoperate with Amazon S3
 <https://cloud.google.com/storage/docs/multipart-uploads>; signed URLs are usable only through
-XML API endpoints <https://cloud.google.com/storage/docs/access-control/signed-urls>. Object
+XML API endpoints <https://cloud.google.com/storage/docs/access-control/signed-urls>.
+`UploadPartCopy` is `.unsupported`: the XML API does not implement it, Google documents that a
+tool switching from single-part copy to it fails with `NotImplemented`
+<https://cloud.google.com/storage/docs/migrating>, and a live XML API call answered with that
+error code. `ListMultipartUploads` is `.supported`: the XML API documents listing a bucket's
+in-progress multipart uploads
+<https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-uploads>, and the XML multipart
+uploads interoperate with Amazon S3
+<https://cloud.google.com/storage/docs/multipart-uploads>. Object
 tagging is `.unsupported`: the XML API method list has no object-tagging operation, its `tagging`
 parameter is documented for bucket labels, and Cloud Storage states that tags cannot be applied
 to objects <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>,
@@ -431,6 +463,8 @@ def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descr
     { listBuckets := .limited
       createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .unsupported
+      listMultipartUploads := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .supported
@@ -452,7 +486,9 @@ virtual-hosted (`<bucket>.<account-id>.r2.cloudflarestorage.com/<key>`) and path
 virtual-hosted the default
 <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. `ListBuckets`, multipart
 upload, ACL status, and `CreateBucket` come from the S3 API compatibility table
-<https://developers.cloudflare.com/r2/api/s3/api/>; the table records that the ACL and
+<https://developers.cloudflare.com/r2/api/s3/api/>; the table records `UploadPartCopy` and
+`ListMultipartUploads` as implemented, and a live row completed the copy; the table records
+that the ACL and
 Object Lock headers on `CreateBucket` are not implemented, and the bare `PUT` this client
 issues sends none of them. GET/PUT presigning uses AWS SigV4
 <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The separate REST `GET
@@ -473,6 +509,8 @@ def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
     { listBuckets := .supported
       createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .supported
+      listMultipartUploads := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .unsupported
@@ -496,9 +534,11 @@ supported calls <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compat
 `ListBuckets` is supported, but a restricted
 application key additionally needs the `listAllBucketNames` capability
 <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
-Multipart upload and GET/PUT presigning are supported; presigned POST is not. ACLs are
-limited to the bucket-level `private`/`public-read` values, and an object ACL is not
-independent of the bucket ACL <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>.
+Multipart upload, `List Multipart Uploads`, and GET/PUT presigning are supported; presigned POST
+is not <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>. S3 Upload Part
+Copy is documented <https://www.backblaze.com/apidocs/s3-upload-part-copy>. ACLs are limited to
+the bucket-level `private`/`public-read` values, and an object ACL is not independent of the
+bucket ACL <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>.
 Object tagging is listed among the unsupported features, so it is `.unsupported`
 <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>. `Delete Objects` (`POST`) is
 among the supported calls, so multi-object delete is `.supported`
@@ -509,6 +549,8 @@ def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor 
     { listBuckets := .supported
       createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .supported
+      listMultipartUploads := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .limited
@@ -545,7 +587,13 @@ documentation and fail closed
 values `private` and `public-read` do not establish a complete ACL API, so they are recorded
 as a creation-only quirk, not as ACL support
 <https://docs.hetzner.com/storage/object-storage/supported-actions/>. The supported-actions
-page records bucket `Tagging` as a notable exception and does not mention object tagging or a
+page lists `CopyObject` only within the same bucket and does not mention `UploadPartCopy`, so
+that capability is `.unverified`
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The supported-actions
+page does not mention `ListMultipartUploads`, so that capability is `.unverified` and fails
+closed rather than being advertised
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The same page records
+bucket `Tagging` as a notable exception and does not mention object tagging or a
 multi-object delete action. Neither capability is established for objects, so both are
 `.unverified` and fail closed
 <https://docs.hetzner.com/storage/object-storage/supported-actions/>. -/
@@ -557,6 +605,8 @@ def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
     { listBuckets := .supported
       createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .unverified
+      listMultipartUploads := .unverified
       presignGet := .unverified
       presignPut := .unverified
       bucketAcl := .unverified

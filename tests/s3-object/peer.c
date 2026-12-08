@@ -39,6 +39,7 @@
  *   delete-objects          200, empty body (a multi-object delete answer)
  *   put-tagging             200, empty body, after reading the declared tag-set body
  *   get-tagging             200 with a fixed `<Tagging>` tag-set document
+ *   get-acl                 200 with a fixed `<AccessControlPolicy>` document
  *   error-501               501 with a NotImplemented `<Error>` document
  *   error-404               404 with a NoSuchKey `<Error>` document
  *   error-404-no-such-bucket 404 with a NoSuchBucket `<Error>` document
@@ -122,7 +123,8 @@ static char *trim(char *text) {
 static int observed_header(const char *name) {
   static const char *names[] = {
       "host", "range", "if-match", "if-none-match", "if-modified-since",
-      "if-unmodified-since", "content-type", "content-length"};
+      "if-unmodified-since", "content-type", "content-length", "content-md5",
+      "x-amz-content-sha256"};
   for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcasecmp(name, names[i]) == 0)
       return 1;
@@ -476,6 +478,21 @@ int main(int argc, char **argv) {
       status = -1;
     else if ((status = send_all(client, head, (size_t)head_length)) == 0)
       status = send_all(client, tagging, sizeof tagging - 1);
+  } else if (strcmp(mode, "get-acl") == 0) {
+    static const char acl[] =
+        "<AccessControlPolicy><Owner><ID>owner-id</ID></Owner>"
+        "<AccessControlList><Grant><Grantee><ID>grantee-id</ID></Grantee>"
+        "<Permission>READ</Permission></Grant></AccessControlList>"
+        "</AccessControlPolicy>";
+    char head[256];
+    int head_length = snprintf(head, sizeof head,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+        "Content-Length: %zu\r\n\r\n",
+        sizeof acl - 1);
+    if (head_length < 0 || (size_t)head_length >= sizeof head)
+      status = -1;
+    else if ((status = send_all(client, head, (size_t)head_length)) == 0)
+      status = send_all(client, acl, sizeof acl - 1);
   } else if (strcmp(mode, "error-301-permanent-redirect") == 0) {
     status = respond_error(client, 301, "Moved Permanently", "PermanentRedirect",
                            "The bucket is not served from this region; use its region endpoint.");

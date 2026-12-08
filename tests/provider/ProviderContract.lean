@@ -19,8 +19,9 @@
   region, SigV4 scope, address-style policy, capability values, and material quirks. Supported
   bucket and object URLs parse to the documented scheme, host, port, and percent-encoded path.
   A capability or style this release does not advertise returns the exact typed `Unsupported`
-  refusal naming the provider and operation or style. The object-tagging and multi-object delete
-  values, including their typed refusals, are checked for every descriptor. Hetzner
+  refusal naming the provider and operation or style. The object-tagging, multi-object delete,
+  and `ListMultipartUploads` values, including their typed refusals, are checked for every
+  descriptor. Hetzner
   `ListBuckets` and multipart are supported; a downstream `.path` style attempt for the
   supported multipart operation returns the exact `.addressStyle .hetzner .path .unverified`
   refusal without building or sending a request, which the peer's request count confirms. The
@@ -100,6 +101,8 @@ private def awsSpec : ProviderSpec :=
       { listBuckets := .supported
         createBucket := .supported
         multipartUpload := .supported
+        uploadPartCopy := .supported
+        listMultipartUploads := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .supported
@@ -125,6 +128,8 @@ private def gcsSpec : ProviderSpec :=
       { listBuckets := .limited
         createBucket := .supported
         multipartUpload := .supported
+        uploadPartCopy := .unsupported
+        listMultipartUploads := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .supported
@@ -150,6 +155,8 @@ private def r2Spec : ProviderSpec :=
       { listBuckets := .supported
         createBucket := .supported
         multipartUpload := .supported
+        uploadPartCopy := .supported
+        listMultipartUploads := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .unsupported
@@ -175,6 +182,8 @@ private def b2Spec : ProviderSpec :=
       { listBuckets := .supported
         createBucket := .supported
         multipartUpload := .supported
+        uploadPartCopy := .supported
+        listMultipartUploads := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .limited
@@ -202,6 +211,8 @@ private def hetznerSpec : ProviderSpec :=
       { listBuckets := .supported
         createBucket := .supported
         multipartUpload := .supported
+        uploadPartCopy := .unverified
+        listMultipartUploads := .unverified
         presignGet := .unverified
         presignPut := .unverified
         bucketAcl := .unverified
@@ -218,8 +229,8 @@ private def allSpecs : Array ProviderSpec :=
 private def allStyles : Array AddressStyle := #[.path, .virtualHosted]
 
 private def allOperations : Array Operation :=
-  #[.listBuckets, .createBucket, .multipartUpload, .presignGet, .presignPut, .bucketAcl,
-    .objectAcl, .objectTagging, .multiObjectDelete]
+  #[.listBuckets, .createBucket, .multipartUpload, .uploadPartCopy, .listMultipartUploads,
+    .presignGet, .presignPut, .bucketAcl, .objectAcl, .objectTagging, .multiObjectDelete]
 
 private def styleLabel : AddressStyle → String
   | .path => "path"
@@ -234,6 +245,8 @@ private def capabilityOf (capabilities : Capabilities) (operation : Operation) :
   | .listBuckets => capabilities.listBuckets
   | .createBucket => capabilities.createBucket
   | .multipartUpload => capabilities.multipartUpload
+  | .uploadPartCopy => capabilities.uploadPartCopy
+  | .listMultipartUploads => capabilities.listMultipartUploads
   | .presignGet => capabilities.presignGet
   | .presignPut => capabilities.presignPut
   | .bucketAcl => capabilities.bucketAcl
@@ -309,6 +322,8 @@ private def checkCapabilityFields (reporter : Reporter) (label : String)
     expected.createBucket actual.createBucket
   reporter.checkEq s!"{label}: multipartUpload capability"
     expected.multipartUpload actual.multipartUpload
+  reporter.checkEq s!"{label}: listMultipartUploads capability"
+    expected.listMultipartUploads actual.listMultipartUploads
   reporter.checkEq s!"{label}: presignGet capability"
     expected.presignGet actual.presignGet
   reporter.checkEq s!"{label}: presignPut capability"
