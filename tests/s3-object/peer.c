@@ -40,6 +40,7 @@
  *   put-tagging             200, empty body, after reading the declared tag-set body
  *   get-tagging             200 with a fixed `<Tagging>` tag-set document
  *   get-acl                 200 with a fixed `<AccessControlPolicy>` document
+ *   get-versions            200 with a fixed `<ListVersionsResult>` version-list document
  *   error-501               501 with a NotImplemented `<Error>` document
  *   error-404               404 with a NoSuchKey `<Error>` document
  *   error-404-no-such-bucket 404 with a NoSuchBucket `<Error>` document
@@ -493,6 +494,21 @@ int main(int argc, char **argv) {
       status = -1;
     else if ((status = send_all(client, head, (size_t)head_length)) == 0)
       status = send_all(client, acl, sizeof acl - 1);
+  } else if (strcmp(mode, "get-versions") == 0) {
+    static const char versions[] =
+        "<ListVersionsResult><Version><Key>versioned.txt</Key>"
+        "<VersionId>opaque-version-b</VersionId><IsLatest>true</IsLatest></Version>"
+        "<Version><Key>versioned.txt</Key><VersionId>opaque-version-a</VersionId>"
+        "<IsLatest>false</IsLatest></Version></ListVersionsResult>";
+    char head[256];
+    int head_length = snprintf(head, sizeof head,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+        "Content-Length: %zu\r\n\r\n",
+        sizeof versions - 1);
+    if (head_length < 0 || (size_t)head_length >= sizeof head)
+      status = -1;
+    else if ((status = send_all(client, head, (size_t)head_length)) == 0)
+      status = send_all(client, versions, sizeof versions - 1);
   } else if (strcmp(mode, "error-301-permanent-redirect") == 0) {
     status = respond_error(client, 301, "Moved Permanently", "PermanentRedirect",
                            "The bucket is not served from this region; use its region endpoint.");

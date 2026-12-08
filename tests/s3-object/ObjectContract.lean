@@ -1147,6 +1147,82 @@ private def checkAclWrite (reporter : Reporter) (executable captureDir : String)
             (!(← fileExists decoyPath))
           reporter.checkEq s!"{label}: clock read once" 1 (← reads.get)
 
+/-! ## Object version listing -/
+
+/-- The fixed `<ListVersionsResult>` document both peers answer a version-list `GET` with: two
+versions of the same key, each binding its `Key` to its own opaque `VersionId`, so the returned
+document is asserted whole rather than by token presence. -/
+private def versionListDocument : String :=
+  "<ListVersionsResult><Version><Key>versioned.txt</Key>"
+    ++ "<VersionId>opaque-version-b</VersionId><IsLatest>true</IsLatest></Version>"
+    ++ "<Version><Key>versioned.txt</Key><VersionId>opaque-version-a</VersionId>"
+    ++ "<IsLatest>false</IsLatest></Version></ListVersionsResult>"
+
+/-- The target a version-list request writes on the wire: the bucket path followed by the
+empty-valued `versions` sub-resource pair, which the query renderer spells `versions=`. -/
+private def expectedVersionTarget : String := "/bucket?versions="
+
+/-- Run one version-listing scenario against the descriptor peer, which answers and captures a
+successful version-list document, and a decoy peer the client's endpoint names. Both peers would
+serve the same document, so only where the request arrived tells a descriptor-bound call from a
+client-bound one. -/
+private def withVersionPeers (reporter : Reporter) (executable : String)
+    (descriptorPath decoyPath : String) (scope : Option (String × String × String))
+    (body : Peer → Peer → IO Unit) : IO Unit :=
+  withPeerScoped reporter executable "get-versions" decoyPath none fun decoy =>
+    withPeerScoped reporter executable "get-versions" descriptorPath scope fun descriptor =>
+      body descriptor decoy
+
+/-- GCS XML documents the bucket `GET ?versions` listing, so a downstream caller reads the
+provider's document verbatim from the descriptor's endpoint: the descriptor peer observes
+`GET /bucket?versions=` and answers the fixed document, while the decoy endpoint the client
+names receives nothing, and the clock is read once.
+Why: the version-list route must reach the provider the descriptor names, and the response is
+the provider's document rather than a parsed projection. -/
+private def checkGcsVersionListing (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let descriptorPath := captureDir ++ "/gcs-versions-descriptor.txt"
+  let decoyPath := captureDir ++ "/gcs-versions-decoy.txt"
+  match Blob.Provider.gcsXml "us" .path with
+  | .error refusal =>
+      reporter.fail "GCS version listing: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
+      withVersionPeers reporter executable descriptorPath decoyPath scope
+        fun descriptorPeer decoy => do
+          let descriptor := loopbackDescriptor resolved descriptorPeer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient (decoyEndpoint decoy.port) reads
+          match ← runStd
+              (S3.Object.listObjectVersions client descriptor controlBucket) with
+          | .error failure =>
+              reporter.fail "GCS version listing: operation succeeds" (reprStr failure)
+          | .ok body =>
+              reporter.checkEq "GCS version listing: response document verbatim"
+                versionListDocument (textOf body)
+          reporter.check "GCS version listing: descriptor peer capture present"
+            (← fileExists descriptorPath)
+          let capture ← captureAt descriptorPath
+          reporter.checkEq "GCS version listing: peer captured method" "GET" capture.method
+          reporter.checkEq "GCS version listing: peer captured target"
+            expectedVersionTarget capture.target
+          reporter.check "GCS version listing: decoy peer captured nothing"
+            (!(← fileExists decoyPath))
+          reporter.checkEq "GCS version listing: clock read once" 1 (← reads.get)
+
+/-- R2 records its S3 endpoint's answer to the version listing as a typed `NotImplemented`, so
+the call is refused before the clock is read or a request is built.
+Why: an unimplemented provider route must fail closed rather than send a request the provider
+would answer with an error. -/
+private def checkR2VersionListingRefused (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  checkRefused reporter executable captureDir
+    "R2 version listing refused" "refuse-r2-versions"
+    (Blob.Provider.r2 "contract-account" .path)
+    (.operation .r2 .listObjectVersions .notImplemented)
+    fun client descriptor => S3.Object.listObjectVersions client descriptor controlBucket
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -1197,6 +1273,12 @@ def run (args : List String) : IO UInt32 := do
   checkWrongRegionRedirect reporter executable captureDir
   -- Why: the control proves the peer and clock observe effects before any refusal is read.
   checkMultiDeleteControl reporter executable captureDir
+  -- Why: GCS XML documents the version listing, so the call must follow the descriptor's
+  -- endpoint and return the provider's exact document.
+  checkGcsVersionListing reporter executable captureDir
+  -- Why: R2 records a typed `NotImplemented` for the version listing, so the call is refused
+  -- before any clock read or request.
+  checkR2VersionListingRefused reporter executable captureDir
   -- Why: AWS documents object tagging, so both calls must reach the descriptor's endpoint.
   checkAwsPutTagging reporter executable captureDir
   checkAwsGetTagging reporter executable captureDir
