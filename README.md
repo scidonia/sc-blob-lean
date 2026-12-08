@@ -8,9 +8,9 @@ is a separate backend behind a shared interface.
 
 **Status: client surface in progress.** The library contains the pure crypto primitives, the
 SigV4 signer, S3 request builders, the transport capability, the object/list/multipart
-operations, and the high-level `Blob.S3.Client` facade. The retry/redirect driver (roadmap B8)
-and the provider descriptors (roadmap B9) have not landed, and the facade does not claim them;
-Azure (roadmap B13/B15) is a separate backend. `SPIKE.md` records what was measured, the
+operations, and the high-level `Blob.S3.Client` facade. The retry/redirect decisions (roadmap
+B8) and the provider descriptors (roadmap B9) have landed as pure modules, but the facade does
+not claim either; Azure (roadmap B13/B15) is a separate backend. `SPIKE.md` records what was measured, the
 provider matrix, the verification plan, and the overlap with other Scidonia libraries.
 `ROADMAP.md` is the dependency plan for the delivery items.
 
@@ -22,6 +22,8 @@ Blob/SigV4.lean       canonicalization, header signing, presigning
 Blob/S3.lean          endpoints, URLs, operation request builders
 Blob/S3/              object, list, multipart, presign, and response decoding
 Blob/Transport.lean   buffered/streaming transport capability, signing client
+Blob/Provider.lean    provider descriptors: endpoint, capability values, retention status
+Blob/Driver.lean      retry/redirect decisions
 Blob/Client.lean      high-level S3 client facade over the operation modules
 examples/s3/          facade conformance check and loopback example
 check/SpikeCheck.lean vectors and request-render checks
@@ -70,8 +72,9 @@ nix develop path:$PWD -c bash -c 'cd examples/s3 && lake build'
 nix develop path:$PWD -c examples/s3/run.sh
 ```
 
-The retry/redirect driver (roadmap B8) and provider descriptors (roadmap B9) are roadmap
-dependencies of the full B14 outcome and are not part of this surface. The facade delegates only
+The retry/redirect decisions (roadmap B8) and provider descriptors (roadmap B9) have landed as
+pure modules; they remain roadmap dependencies of the full B14 outcome and are not claimed by
+this facade. The facade delegates only
 to the landed B4–B7 operations; it carries no retry or provider behavior, and this slice does not
 represent the full roadmap outcome as delivered.
 
