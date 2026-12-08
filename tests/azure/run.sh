@@ -26,12 +26,16 @@ cc -O2 -std=c11 -Wall -Wextra \
 fixtures="$repo_root/tests/azure/fixtures"
 
 cd "$repo_root/tests/azure"
-lake build blob-azure-contract
+lake build blob-azure-contract blob-azure-listblobs-contract
 
 status=0
 lake exe blob-azure-contract \
   "$artifacts/blob-azure-peer" "$artifacts" "$fixtures" || status=$?
 echo "azure-contract exit status: $status"
+
+lake exe blob-azure-listblobs-contract \
+  "$artifacts/blob-azure-peer" "$artifacts" "$fixtures" || status=$?
+echo "azure-listblobs-contract exit status: $status"
 
 # The opacity probe is its own target. Its expected rejection is a compile error, so its build
 # status and diagnostic are reported verbatim and are not piped through a filter.

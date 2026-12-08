@@ -1,0 +1,16 @@
+<EnumerationResults ServiceEndpoint="http://127.0.0.1/" ContainerName="photos">
+  <Prefix>albums/</Prefix>
+  <Delimiter>/</Delimiter>
+  <Blobs>
+    <Blob>
+      <Name>albums/2026/photo.jpg</Name>
+      <Properties>
+        <Content-Length>13</Content-Length>
+      </Properties>
+    </Blob>
+    <BlobPrefix>
+      <Name>albums/2026/</Name>
+    </BlobPrefix>
+  </Blobs>
+  <NextMarker>page-after-albums</NextMarker>
+</EnumerationResults>

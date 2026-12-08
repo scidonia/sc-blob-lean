@@ -1,0 +1,9 @@
+<EnumerationResults ServiceEndpoint="http://127.0.0.1/" ContainerName="photos">
+  <Marker>opaque-cursor-2</Marker>
+  <Blobs>
+    <Blob>
+      <Name>photos/second-page.txt</Name>
+    </Blob>
+  </Blobs>
+  <NextMarker></NextMarker>
+</EnumerationResults>
