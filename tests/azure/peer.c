@@ -42,6 +42,12 @@
  *   blocks            three 201 answers: two block stages then one block-list commit
  *   create            201
  *   list              page 1 then page 2 from the container fixtures
+ *   list-blobs-prefix-delimiter
+ *                     200 with the fixed prefix/delimiter List Blobs page
+ *   list-blobs-continuation
+ *                     200 with page 1 then page 2 of the continuation fixtures
+ *   list-blobs-versions
+ *                     200 with the fixed versioned List Blobs page
  *   delete-container  204
  *   error-404         404 with the fixed BlobNotFound document
  *   error-404-empty   404 with no body and no provider document
@@ -561,6 +567,31 @@ static int respond_for(int fd, const char *mode, int index, const char *fixtures
     const char *name = index == 0 ? "containers-page-1.xml" : "containers-page-2.xml";
     size_t length = 0;
     if (load_fixture(fixtures, name, g_fixture, sizeof g_fixture, &length) != 0)
+      return -1;
+    return respond_meta(fd, 200, "OK", "Content-Type: application/xml\r\n",
+                        (long)length, g_fixture, length);
+  }
+  if (strcmp(mode, "list-blobs-prefix-delimiter") == 0) {
+    size_t length = 0;
+    if (load_fixture(fixtures, "list-blobs-prefix-delimiter.xml", g_fixture,
+                     sizeof g_fixture, &length) != 0)
+      return -1;
+    return respond_meta(fd, 200, "OK", "Content-Type: application/xml\r\n",
+                        (long)length, g_fixture, length);
+  }
+  if (strcmp(mode, "list-blobs-continuation") == 0) {
+    const char *name = index == 0 ? "list-blobs-continuation-page-1.xml"
+                                  : "list-blobs-continuation-page-2.xml";
+    size_t length = 0;
+    if (load_fixture(fixtures, name, g_fixture, sizeof g_fixture, &length) != 0)
+      return -1;
+    return respond_meta(fd, 200, "OK", "Content-Type: application/xml\r\n",
+                        (long)length, g_fixture, length);
+  }
+  if (strcmp(mode, "list-blobs-versions") == 0) {
+    size_t length = 0;
+    if (load_fixture(fixtures, "list-blobs-versions.xml", g_fixture,
+                     sizeof g_fixture, &length) != 0)
       return -1;
     return respond_meta(fd, 200, "OK", "Content-Type: application/xml\r\n",
                         (long)length, g_fixture, length);

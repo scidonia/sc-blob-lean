@@ -38,6 +38,12 @@ lean_exe «blob-azure-contract» where
   root := `ClientContract
   moreLinkArgs := #["-lssl", "-lcrypto"]
 
+/-- The List Blobs public-route contract. It drives the facade's one-page listing through the
+same loopback peer, with its own fixtures and peer modes. -/
+lean_exe «blob-azure-listblobs-contract» where
+  root := `ListBlobsContract
+  moreLinkArgs := #["-lssl", "-lcrypto"]
+
 /-- The structural opacity probe. Built by name: a satisfied guard leaves no message, and a
 guard that does not hold is a compile error reported by `run.sh`. -/
 lean_exe «blob-azure-sasurl-probe» where

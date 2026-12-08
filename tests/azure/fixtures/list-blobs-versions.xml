@@ -1,0 +1,14 @@
+<EnumerationResults ServiceEndpoint="http://127.0.0.1/" ContainerName="photos">
+  <Blobs>
+    <Blob>
+      <Name>photos/probe.txt</Name>
+      <VersionId>v:older/opaque</VersionId>
+    </Blob>
+    <Blob>
+      <Name>photos/probe.txt</Name>
+      <VersionId>v:current/opaque</VersionId>
+      <IsCurrentVersion>true</IsCurrentVersion>
+    </Blob>
+  </Blobs>
+  <NextMarker></NextMarker>
+</EnumerationResults>

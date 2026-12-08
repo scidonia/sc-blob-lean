@@ -767,6 +767,30 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
                             reporter.fail "azure sas live get"
                               "a local failure occurred before a provider answer"
 
+  -- list blobs: the prefix listing reports the probe object
+  match ← Blob.Azure.Client.listBlobs client "interop"
+      { namePrefix := some "live-interop/" } with
+  | .ok page =>
+      reporter.check "azure list blobs prefix includes probe"
+        (page.blobs.any fun row => row.name == "live-interop/probe.txt")
+  | .error error => reporter.fail "azure list blobs" s!"{repr error}"
+
+  -- list blob versions: the probe has two writes (the original and the SAS precondition), so a
+  -- versioning-enabled account reports at least two distinct version ids and a current row.
+  match ← Blob.Azure.Client.listBlobs client "interop"
+      { namePrefix := some "live-interop/probe.txt", includeVersions := true } with
+  | .ok page =>
+      let rows := page.blobs.filter fun row => row.name == "live-interop/probe.txt"
+      let versionIds := rows.filterMap fun row => row.versionId
+      let distinct := versionIds.foldl
+        (fun (seen : Array String) id =>
+          if seen.any (fun other => other == id) then seen else seen.push id) #[]
+      reporter.check "azure list blob versions"
+        (rows.all (fun row => row.versionId.isSome) &&
+          distinct.size >= 2 &&
+          rows.any (fun row => row.isCurrentVersion == some true))
+  | .error error => reporter.fail "azure list blob versions" s!"{repr error}"
+
   -- Remove the probe object after the direct SAS attempt.
   match ← Blob.Azure.Client.deleteBlob client blob with
   | .ok () => reporter.pass "azure delete"

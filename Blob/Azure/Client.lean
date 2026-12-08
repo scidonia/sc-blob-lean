@@ -9,10 +9,11 @@
   cannot, because service SAS does not authorize `List Containers`.
 
   The operations are Azure's own vocabulary, not S3's. A container is created, listed, and
-  deleted at the service endpoint; a blob is read, written, inspected, deleted, or uploaded in
-  blocks. `ListBuckets` is an S3 operation with no Azure equivalent, so asking this backend for
-  one fails closed with `Unsupported` before any request is built. The same typed refusal covers
-  authentication forms this client does not implement, so no request is guessed.
+  deleted at the service endpoint; a blob is read, written, inspected, deleted, listed one page
+  at a time, or uploaded in blocks. `ListBuckets` is an S3 operation with no Azure equivalent, so
+  asking this backend for one fails closed with `Unsupported` before any request is built. The
+  same typed refusal covers authentication forms this client does not implement, so no request
+  is guessed.
 
   Two properties are load-bearing:
 
@@ -227,6 +228,18 @@ structure ListContainersOptions where
   marker : Option String := none
 deriving Repr
 
+/-- The options of a `List Blobs` request. `namePrefix` narrows the names and is sent as the
+`prefix` query field, `delimiter` groups them into common prefixes, and `marker` is the
+`nextMarker` a previous page returned; each is sent under its own query field. `includeVersions`
+sends `include=versions`, so the page carries the blob versions the account has enabled, not
+only the current one. -/
+structure ListBlobsOptions where
+  namePrefix : Option String := none
+  delimiter : Option String := none
+  marker : Option String := none
+  includeVersions : Bool := false
+deriving Repr
+
 /-! ## Service-SAS URLs -/
 
 /-- The fields of the supported `2012-02-12` blob service SAS. Start and expiry are supplied in
@@ -282,6 +295,7 @@ structure Capabilities where
   uploadBlocks : Bool := true
   createContainer : Bool := true
   listContainers : Bool := true
+  listBlobs : Bool := true
   deleteContainer : Bool := true
   listBuckets : Bool := false
   sharedKey : Bool := true
@@ -1311,6 +1325,39 @@ def listContainers {m : Type → Type} [Monad m] [Blob.Transport m] (client : Cl
           | .error failure => pure (.error failure)
           | .ok response =>
               match Blob.Azure.Xml.parseListContainers response.body with
+              | .ok page => pure (.ok page)
+              | .error error => pure (.error (.xml response.status error))
+
+/-- One page of `List Blobs`, `GET /<container>?restype=container&comp=list`. `prefix`,
+`delimiter`, and `marker` are sent under those query fields, and `include=versions` is added
+when the caller requests versions. The returned `nextMarker` is the value for the next page's
+`marker`; this operation sends one page and never follows the marker itself. The response's
+`<Blob>` rows and `<BlobPrefix>` names are decoded separately, because the service promises no
+order between the two. Container operations require Shared Key, so a service-SAS client is
+refused before a request is built. -/
+def listBlobs {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
+    (container : String) (options : ListBlobsOptions := {}) :
+    m (Except Failure Blob.Azure.Xml.ListBlobsPage) := do
+  match containerMode client with
+  | .error failure => pure (.error failure)
+  | .ok mode =>
+      let mut url := (containerUrl client.endpoint container).withQuery "restype" "container"
+      url := url.withQuery "comp" "list"
+      if let some namePrefix := options.namePrefix then
+        url := url.withQuery "prefix" namePrefix
+      if let some delimiter := options.delimiter then
+        url := url.withQuery "delimiter" delimiter
+      if let some marker := options.marker then
+        url := url.withQuery "marker" marker
+      if options.includeVersions then
+        url := url.withQuery "include" "versions"
+      match buildRequest .get url #[] with
+      | .error failure => pure (.error failure)
+      | .ok request =>
+          match ← sendBuffered client mode request with
+          | .error failure => pure (.error failure)
+          | .ok response =>
+              match Blob.Azure.Xml.parseListBlobs response.body with
               | .ok page => pure (.ok page)
               | .error error => pure (.error (.xml response.status error))
 
