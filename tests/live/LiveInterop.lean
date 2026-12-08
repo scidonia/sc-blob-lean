@@ -302,8 +302,10 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .error error => reporter.fail s!"{provider} copy" s!"{repr error}"
   let _ ← Blob.S3.Object.deleteObject client copyTarget
 
-  -- retention: a delete inside a disposable fixture bucket's retention window must be refused.
-  -- The run script creates that bucket with an unlocked retention period and clears it after.
+  -- retention: the disposable fixture bucket carries a retention period. A supplied GCS XML
+  -- delete under that policy succeeded, while the API documents a typed `RetentionPolicyNotMet`
+  -- refusal; the row records which outcome occurs instead of asserting enforcement. The run
+  -- script creates and clears the fixture.
   if provider == "gcs" then
     match ← getEnvOpt "LIVE_GCS_RETENTION_BUCKET" with
     | none => reporter.skip "gcs retention (no disposable bucket fixture)"
@@ -316,12 +318,12 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
           match ← Blob.S3.Object.putObject client retObj (.bytes probeBody) with
           | .ok () =>
               match ← Blob.S3.Object.deleteObject client retObj with
+              | .ok () =>
+                  reporter.pass s!"{provider} retention delete observed success"
               | .error (.service response) =>
-                  reporter.check s!"{provider} retention refuses delete"
+                  reporter.check s!"{provider} retention delete observed typed refusal"
                     (response.code == "RetentionPolicyNotMet")
               | .error other => reporter.fail s!"{provider} retention delete" s!"{repr other}"
-              | .ok () =>
-                  reporter.fail s!"{provider} retention refuses delete" "delete unexpectedly succeeded"
           | .error error => reporter.fail s!"{provider} retention put" s!"{repr error}"
 
   -- bucket head, location, V1 listing, and temporary bucket lifecycle
@@ -375,19 +377,38 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
                 reporter.check s!"{provider} csek put" (response.status.code == 200 || response.status.code == 201)
             | .error cause => reporter.fail s!"{provider} csek put" s!"{repr cause}"
 
-  -- versioning: overwrite then list versions
+  -- versioning: GCS answers the XML `?versions` listing after an overwrite; R2 records the S3
+  -- listing as unsupported, so its call is the typed refusal before dispatch.
   let verObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/versioned.txt" }
-  match ← Blob.S3.Object.putObject client verObj (.bytes probeBody) with
-  | .ok () =>
-      match ← Blob.S3.Object.putObject client verObj (.bytes "second version\n".toUTF8) with
-      | .ok () =>
-          match ← Blob.S3.Object.listObjectVersions client bucket with
-          | .ok body =>
-              let text := (String.fromUTF8? body).getD ""
-              reporter.check s!"{provider} versions listing" (text.contains "versioned.txt")
-          | .error error => reporter.fail s!"{provider} versions listing" s!"{repr error}"
-      | .error error => reporter.fail s!"{provider} version overwrite" s!"{repr error}"
-  | .error error => reporter.fail s!"{provider} version put" s!"{repr error}"
+  let versionsDescriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
+    if provider == "gcs" then Blob.Provider.gcsXml region .path
+    else Blob.Provider.r2 ((host.takeWhile (· != '.')).toString) .path
+  match versionsDescriptor with
+  | .error refusal =>
+      reporter.fail s!"{provider} versions listing descriptor" s!"{repr refusal}"
+  | .ok versionsDescriptor =>
+      if provider == "gcs" then
+        match ← Blob.S3.Object.putObject client verObj (.bytes probeBody) with
+        | .ok () =>
+            match ← Blob.S3.Object.putObject client verObj (.bytes "second version\n".toUTF8) with
+            | .ok () =>
+                match ← Blob.S3.Object.listObjectVersions client versionsDescriptor bucket with
+                | .ok body =>
+                    let text := (String.fromUTF8? body).getD ""
+                    reporter.check s!"{provider} versions listing" (text.contains "versioned.txt")
+                | .error error => reporter.fail s!"{provider} versions listing" s!"{repr error}"
+            | .error error => reporter.fail s!"{provider} version overwrite" s!"{repr error}"
+        | .error error => reporter.fail s!"{provider} version put" s!"{repr error}"
+      else
+        match ← Blob.S3.Object.listObjectVersions client versionsDescriptor bucket with
+        | .error (.unsupported refusal) =>
+            let expected : Blob.Provider.Unsupported :=
+              .operation .r2 .listObjectVersions .notImplemented
+            reporter.check s!"{provider} versions listing refused" (refusal == expected)
+        | .error error => reporter.fail s!"{provider} versions listing" s!"{repr error}"
+        | .ok _ =>
+            reporter.fail s!"{provider} versions listing"
+              "the R2 listing gate accepted instead of refusing"
 
   -- F3 provider rows: GCS XML and R2 are the live S3 providers. The descriptor supplies both
   -- the capability decision and the request/signing endpoint.

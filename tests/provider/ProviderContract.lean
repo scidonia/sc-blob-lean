@@ -20,8 +20,8 @@
   bucket and object URLs parse to the documented scheme, host, port, and percent-encoded path.
   A capability or style this release does not advertise returns the exact typed `Unsupported`
   refusal naming the provider and operation or style. The object-tagging, multi-object delete,
-  and `ListMultipartUploads` values, including their typed refusals, are checked for every
-  descriptor. Hetzner
+  `ListMultipartUploads`, `ListObjectVersions`, and retention values, including their typed
+  refusals, are checked for every descriptor. Hetzner
   `ListBuckets` and multipart are supported; a downstream `.path` style attempt for the
   supported multipart operation returns the exact `.addressStyle .hetzner .path .unverified`
   refusal without building or sending a request, which the peer's request count confirms. The
@@ -103,12 +103,14 @@ private def awsSpec : ProviderSpec :=
         multipartUpload := .supported
         uploadPartCopy := .supported
         listMultipartUploads := .supported
+        listObjectVersions := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .supported
         objectAcl := .supported
         objectTagging := .supported
-        multiObjectDelete := .unverified }
+        multiObjectDelete := .unverified
+        retention := .supported }
     quirks :=
       { presignMaxLifetimeSeconds := some 604800
         dottedBucketVirtualHostTlsRisk := true
@@ -130,12 +132,14 @@ private def gcsSpec : ProviderSpec :=
         multipartUpload := .supported
         uploadPartCopy := .unsupported
         listMultipartUploads := .supported
+        listObjectVersions := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .supported
         objectAcl := .supported
         objectTagging := .unsupported
-        multiObjectDelete := .unverified }
+        multiObjectDelete := .unverified
+        retention := .unverified }
     quirks :=
       { listBucketsMaxResults := some 1000
         domainNamedBucketVirtualHostUnsupported := true
@@ -157,12 +161,14 @@ private def r2Spec : ProviderSpec :=
         multipartUpload := .supported
         uploadPartCopy := .supported
         listMultipartUploads := .supported
+        listObjectVersions := .unsupported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .unsupported
         objectAcl := .unsupported
         objectTagging := .unsupported
-        multiObjectDelete := .supported }
+        multiObjectDelete := .supported
+        retention := .unsupported }
     quirks :=
       { listBucketsDiffersFromRestBearerRoute := true
         reusedMultipartPartReplaces := true
@@ -184,12 +190,14 @@ private def b2Spec : ProviderSpec :=
         multipartUpload := .supported
         uploadPartCopy := .supported
         listMultipartUploads := .supported
+        listObjectVersions := .supported
         presignGet := .supported
         presignPut := .supported
         bucketAcl := .limited
         objectAcl := .unsupported
         objectTagging := .unsupported
-        multiObjectDelete := .supported }
+        multiObjectDelete := .supported
+        retention := .limited }
     quirks :=
       { listBucketsRestrictedKeyPermission := some "listAllBucketNames"
         formPostUploadUnsupported := true
@@ -213,12 +221,14 @@ private def hetznerSpec : ProviderSpec :=
         multipartUpload := .supported
         uploadPartCopy := .unverified
         listMultipartUploads := .unverified
+        listObjectVersions := .supported
         presignGet := .unverified
         presignPut := .unverified
         bucketAcl := .unverified
         objectAcl := .unverified
         objectTagging := .unverified
-        multiObjectDelete := .unverified }
+        multiObjectDelete := .unverified
+        retention := .limited }
     quirks :=
       { multipartLimitsApply := true
         bucketCreationAclValues := #["private", "public-read"] } }
@@ -230,7 +240,8 @@ private def allStyles : Array AddressStyle := #[.path, .virtualHosted]
 
 private def allOperations : Array Operation :=
   #[.listBuckets, .createBucket, .multipartUpload, .uploadPartCopy, .listMultipartUploads,
-    .presignGet, .presignPut, .bucketAcl, .objectAcl, .objectTagging, .multiObjectDelete]
+    .listObjectVersions, .presignGet, .presignPut, .bucketAcl, .objectAcl, .objectTagging,
+    .multiObjectDelete]
 
 private def styleLabel : AddressStyle → String
   | .path => "path"
@@ -247,6 +258,7 @@ private def capabilityOf (capabilities : Capabilities) (operation : Operation) :
   | .multipartUpload => capabilities.multipartUpload
   | .uploadPartCopy => capabilities.uploadPartCopy
   | .listMultipartUploads => capabilities.listMultipartUploads
+  | .listObjectVersions => capabilities.listObjectVersions
   | .presignGet => capabilities.presignGet
   | .presignPut => capabilities.presignPut
   | .bucketAcl => capabilities.bucketAcl
@@ -324,6 +336,8 @@ private def checkCapabilityFields (reporter : Reporter) (label : String)
     expected.multipartUpload actual.multipartUpload
   reporter.checkEq s!"{label}: listMultipartUploads capability"
     expected.listMultipartUploads actual.listMultipartUploads
+  reporter.checkEq s!"{label}: listObjectVersions capability"
+    expected.listObjectVersions actual.listObjectVersions
   reporter.checkEq s!"{label}: presignGet capability"
     expected.presignGet actual.presignGet
   reporter.checkEq s!"{label}: presignPut capability"
@@ -336,6 +350,8 @@ private def checkCapabilityFields (reporter : Reporter) (label : String)
     expected.objectTagging actual.objectTagging
   reporter.checkEq s!"{label}: multiObjectDelete capability"
     expected.multiObjectDelete actual.multiObjectDelete
+  reporter.checkEq s!"{label}: retention feature"
+    expected.retention actual.retention
 
 private def checkQuirkFields (reporter : Reporter) (label : String)
     (expected actual : Quirks) : IO Unit := do
@@ -832,6 +848,9 @@ private def checkNetwork (reporter : Reporter) (executable : String) : IO Unit :
             checkRefusal reporter "network: R2 bucket ACL is not implemented"
               r2Descriptor .bucketAcl
               (.operation .r2 .bucketAcl .notImplemented)
+            checkRefusal reporter "network: R2 version listing is not implemented"
+              r2Descriptor .listObjectVersions
+              (.operation .r2 .listObjectVersions .notImplemented)
         let hetzner ←
           match constructFor hetznerSpec .virtualHosted with
           | .error refusal => do
