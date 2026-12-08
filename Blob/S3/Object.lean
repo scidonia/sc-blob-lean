@@ -16,7 +16,16 @@
     the signer's `UNSIGNED-PAYLOAD` policy, because this module never opens, hashes, or
     materializes a source; the whole-body form lets the signer digest the array it already has.
   * Every header the operation adds is attached before signing, so `Range`, the conditional
-    fields, the content type, and `x-amz-meta-*` are part of the canonical request.
+    fields, the content type, and `x-amz-meta-*` are part of the canonical request. A `PUT` also
+    forwards a caller-supplied `Content-MD5` verbatim; the module never computes one.
+
+  The object and bucket ACL routes name the `?acl` subresource. The wire target is the bare
+  `?acl` subresource the documented APIs show. SigV4 canonicalizes a value-less subresource as
+  the pair `acl=`, so each request is signed in the constructing pair form and the signed
+  request's target is then narrowed to that spelling. A read returns the provider's document
+  verbatim; a write sends the caller's document verbatim. Both are decided by the descriptor's
+  `.objectAcl` or `.bucketAcl` capability before any effect, and both use the descriptor's
+  endpoint.
 
   Failure is one typed value: a provider capability this release refuses before any effect, a
   transport refusal, a builder or signer refusal, an undecodable error document, or the
@@ -91,10 +100,19 @@ inductive PutBody where
   | source (source : Http.BodySource)
 
 /-- The optional headers a `PUT` carries. A metadata name is the suffix after `x-amz-meta-`; the
-prefix is added here, so a caller cannot accidentally sign a header outside that namespace. -/
+prefix is added here, so a caller cannot accidentally sign a header outside that namespace.
+
+`contentMd5` is the caller's own `Content-MD5` field, forwarded verbatim: this module never
+computes a digest, and a source-backed body is never opened to produce one. `ifNoneMatch` is
+forwarded verbatim as well: `*` requests create-only semantics, while an entity-tag value is a
+nonmatch precondition that the current tag must not match. The client never evaluates the
+condition itself; both values join the canonical request because every header is added before
+signing. -/
 structure PutOptions where
   contentType : Option String := none
   metadata : Array (String × String) := #[]
+  contentMd5 : Option String := none
+  ifNoneMatch : Option String := none
 deriving Repr
 
 /-! ## Helpers -/
@@ -228,7 +246,48 @@ private def buildPut (client : Blob.Client m) (object : ObjectRef) (body : PutBo
     | .source source => { base with bodySource := some source }
   for field in options.metadata do
     request ← addHeader request ("x-amz-meta-" ++ field.1) field.2
+  if let some value := options.contentMd5 then
+    request ← addHeader request "Content-MD5" value
+  if let some value := options.ifNoneMatch then
+    request ← addHeader request "If-None-Match" value
   pure request
+
+/-- The ACL subresource in the constructing pair form the signer canonicalizes: the name `acl`
+with an empty value, which SigV4 writes as `acl=`. -/
+private def aclSigningUrl (url : Http.Url) : Http.Url :=
+  Blob.S3.withParams url #[("acl", "")]
+
+/-- Sign an ACL request and narrow its target to the bare `?acl` subresource the documented APIs
+show. The signature was computed over the constructing pair `acl=`, which is how SigV4
+canonicalizes a value-less subresource; only the wire spelling changes, so the canonical request
+the provider reconstructs from the received target still matches. -/
+private def signAclRequest (client : Blob.Client m) (endpoint : Blob.S3.Endpoint)
+    (timestamp : Blob.SigV4.Timestamp) (request : Http.Request) :
+    Except Failure Http.Request := do
+  let signed ← signRequest client endpoint timestamp request false
+  pure { signed with url := { signed.url with query := .raw "acl" } }
+
+/-- A `GET ?acl` request: the ACL document's location, whose body is returned verbatim. The URL
+is the constructing pair form the signer canonicalizes; `signAclRequest` narrows the signed
+target to the bare subresource. -/
+private def getAclRequest (url : Http.Url) : Http.Request :=
+  { method := .get, url := aclSigningUrl url }
+
+/-- A `PUT ?acl` request carrying the caller's ACL document as the whole body. The document is
+sent verbatim; this module neither parses nor serializes it. The URL is the constructing pair
+form the signer canonicalizes; `signAclRequest` narrows the signed target to the bare
+subresource. -/
+private def putAclRequest (url : Http.Url) (acl : ByteArray) :
+    Except Failure Http.Request := do
+  let header ←
+    match Header.of? "Content-Type" "application/xml" with
+    | .ok header => pure header
+    | .error _ => throw (.build "the operation produced an invalid Content-Type header")
+  pure
+    { method := .put
+      url := aclSigningUrl url
+      headers := #[header]
+      body := acl }
 
 /-- Read an error response's stream to completion. The body of an `<Error>` document is small;
 the only reason to read it here is to decode the provider's code and message. -/
@@ -458,6 +517,96 @@ def getObjectTagging (client : Blob.Client m) (descriptor : Blob.Provider.Descri
                   match checkBuffered response with
                   | .error failure => pure (.error failure)
                   | .ok _ => pure (.ok response.body)
+
+/-- `GET ?acl` on an object: the ACL document verbatim. The descriptor must support object
+ACLs; otherwise the typed refusal returns before the clock is read or a request is built. The
+descriptor's endpoint is the request and signing target. -/
+def getObjectAcl (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m] (object : ObjectRef) : m (Except Failure ByteArray) := do
+  match checkProviderOperation descriptor .objectAcl with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      let timestamp ← client.clock
+      let request := getAclRequest (Blob.S3.objectUrl descriptor.endpoint object)
+      match signAclRequest client descriptor.endpoint timestamp request with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok response.body)
+
+/-- `PUT ?acl` on an object: replace its ACL from the caller's document. The body is sent
+verbatim, because its structure is the provider's; nothing here parses, validates, or rewrites
+it. The descriptor must support object ACLs; otherwise the typed refusal returns before the
+clock is read or a request is built. The descriptor's endpoint is the request and signing
+target. A 2xx answer is the whole outcome. -/
+def putObjectAcl (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m] (object : ObjectRef) (acl : ByteArray) :
+    m (Except Failure Unit) := do
+  match checkProviderOperation descriptor .objectAcl with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      match putAclRequest (Blob.S3.objectUrl descriptor.endpoint object) acl with
+      | .error failure => pure (.error failure)
+      | .ok request => do
+          let timestamp ← client.clock
+          match signAclRequest client descriptor.endpoint timestamp request with
+          | .error failure => pure (.error failure)
+          | .ok signed =>
+              match ← Blob.Transport.buffered signed with
+              | .error cause => pure (.error (.transport cause))
+              | .ok response =>
+                  match checkBuffered response with
+                  | .error failure => pure (.error failure)
+                  | .ok _ => pure (.ok ())
+
+/-- `GET ?acl` on a bucket: the ACL document verbatim. The descriptor must support bucket ACLs;
+otherwise the typed refusal returns before the clock is read or a request is built. The
+descriptor's endpoint is the request and signing target. -/
+def getBucketAcl (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m] (bucket : String) : m (Except Failure ByteArray) := do
+  match checkProviderOperation descriptor .bucketAcl with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      let timestamp ← client.clock
+      let request := getAclRequest (Blob.S3.bucketUrl descriptor.endpoint bucket)
+      match signAclRequest client descriptor.endpoint timestamp request with
+      | .error failure => pure (.error failure)
+      | .ok signed =>
+          match ← Blob.Transport.buffered signed with
+          | .error cause => pure (.error (.transport cause))
+          | .ok response =>
+              match checkBuffered response with
+              | .error failure => pure (.error failure)
+              | .ok _ => pure (.ok response.body)
+
+/-- `PUT ?acl` on a bucket: replace its ACL from the caller's document. The body is sent
+verbatim, because its structure is the provider's; nothing here parses, validates, or rewrites
+it. The descriptor must support bucket ACLs; otherwise the typed refusal returns before the
+clock is read or a request is built. The descriptor's endpoint is the request and signing
+target. A 2xx answer is the whole outcome. -/
+def putBucketAcl (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m] (bucket : String) (acl : ByteArray) :
+    m (Except Failure Unit) := do
+  match checkProviderOperation descriptor .bucketAcl with
+  | .error failure => pure (.error failure)
+  | .ok () => do
+      match putAclRequest (Blob.S3.bucketUrl descriptor.endpoint bucket) acl with
+      | .error failure => pure (.error failure)
+      | .ok request => do
+          let timestamp ← client.clock
+          match signAclRequest client descriptor.endpoint timestamp request with
+          | .error failure => pure (.error failure)
+          | .ok signed =>
+              match ← Blob.Transport.buffered signed with
+              | .error cause => pure (.error (.transport cause))
+              | .ok response =>
+                  match checkBuffered response with
+                  | .error failure => pure (.error failure)
+                  | .ok _ => pure (.ok ())
 
 /-- `POST ?delete`: delete several keys in one request. The descriptor must support
 multi-object delete; otherwise the typed refusal returns before the clock is read or a request is

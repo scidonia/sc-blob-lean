@@ -11,6 +11,7 @@
  *   METHOD <method>
  *   TARGET <request-target>
  *   HEADER <lowercased-name> <value>      (only the headers this contract observes)
+ *   SIGNED <lowercased-name>              (one per SignedHeaders entry)
  *   LENGTH <received body bytes>
  *   BODY <lowercase hex of the received body>
  *
@@ -18,12 +19,17 @@
  * `<capture-path>.2`. Every other mode serves one connection and writes `<capture-path>`.
  *
  * The capture never includes Authorization, the signature, the credential scope, the access
- * key, or a session token: those headers are neither observed nor written.
+ * key, or a session token: only the SignedHeaders *names* are extracted from Authorization,
+ * and nothing else in it is observed or written.
  *
  * Modes:
  *   create                    200 InitiateMultipartUploadResult, UploadId `upload-123`
  *   create-error              503 InternalError `temporary create failure`
  *   upload                    200 ETag `"etag-part-7"`
+ *   upload-part-copy          200 CopyPartResult whose ETag `"etag-copy-part-3"` differs from
+ *                             the ETag response header, so the XML decode is observable
+ *   error-501                 501 NotImplemented `<Error>` document, the answer an unimplemented
+ *                             operation receives if it reaches the service
  *   upload-retry              first 503 InternalError `temporary part failure`, then 200
  *                             ETag `"etag-part-8"`
  *   complete                  200 OK with an empty body
@@ -32,6 +38,24 @@
  *   list-parts                200 one truncated page with parts 3 and 4 and next marker 4
  *   list-parts-missing-marker 200 truncated page without NextPartNumberMarker
  *   list-parts-error          404 NoSuchUpload `The specified upload does not exist.`
+ *   list-uploads              200 one truncated uploads page with an upload row, a common
+ *                             prefix, and both continuation markers
+ *   list-uploads-missing-next-key
+ *                             200 truncated uploads page without NextKeyMarker
+ *   list-uploads-missing-next-upload-id
+ *                             200 truncated uploads page without NextUploadIdMarker
+ *   list-uploads-space-only-next-key
+ *                             200 truncated uploads page whose NextKeyMarker is exactly one
+ *                             space
+ *   list-uploads-space-only-next-upload-id
+ *                             200 truncated uploads page whose NextUploadIdMarker is exactly
+ *                             one space
+ *   list-uploads-nontruncated-missing-markers
+ *                             200 complete uploads page with neither continuation-marker
+ *                             element
+ *   list-uploads-nontruncated-empty-markers
+ *                             200 complete uploads page whose continuation-marker elements are
+ *                             both explicitly empty
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -108,7 +132,7 @@ static char *trim(char *text) {
    captured. */
 static int observed_header(const char *name) {
   static const char *names[] = {"content-type", "content-length",
-                                "x-amz-content-sha256"};
+                                "x-amz-content-sha256", "x-amz-copy-source"};
   for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcasecmp(name, names[i]) == 0)
       return 1;
@@ -137,6 +161,31 @@ static int read_body(int fd, const unsigned char *buffer, size_t head_length,
   }
   *received = got;
   return 0;
+}
+
+/* Emit only the SignedHeaders names carried by an Authorization value. The credential,
+   signature, and scope are deliberately never written. */
+static void emit_signed_headers(FILE *out, const char *authorization) {
+  const char *at = strstr(authorization, "SignedHeaders=");
+  if (at == NULL)
+    return;
+  at += strlen("SignedHeaders=");
+  const char *end = strchr(at, ',');
+  size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
+  char names[2048];
+  if (length >= sizeof names)
+    length = sizeof names - 1;
+  memcpy(names, at, length);
+  names[length] = '\0';
+  char *save = NULL;
+  for (char *token = strtok_r(names, ";", &save); token != NULL;
+       token = strtok_r(NULL, ";", &save)) {
+    char *name = trim(token);
+    if (*name == '\0')
+      continue;
+    lowercase(name);
+    fprintf(out, "SIGNED %s\n", name);
+  }
 }
 
 /* Parse the request line and fields, writing the safe capture as it goes. Returns 0 on a
@@ -181,7 +230,9 @@ static int observe_request(FILE *out, const unsigned char *buffer,
     *colon = '\0';
     char *name = trim(line);
     char *value = trim(colon + 1);
-    if (observed_header(name)) {
+    if (strcasecmp(name, "Authorization") == 0) {
+      emit_signed_headers(out, value);
+    } else if (observed_header(name)) {
       lowercase(name);
       fprintf(out, "HEADER %s %s\n", name, value);
       if (strcmp(name, "content-length") == 0) {
@@ -252,6 +303,10 @@ static const char *const create_document =
     "<UploadId>upload-123</UploadId>"
     "</InitiateMultipartUploadResult>";
 
+static const char *const copy_part_document =
+    "<CopyPartResult><ETag>\"etag-copy-part-3\"</ETag>"
+    "<LastModified>2024-01-02T03:04:05.000Z</LastModified></CopyPartResult>";
+
 static const char *const list_parts_document =
     "<ListPartsResult>"
     "<Bucket>bucket</Bucket><Key>key</Key><UploadId>upload-123</UploadId>"
@@ -276,6 +331,85 @@ static const char *const list_parts_missing_marker_document =
     "<ETag>\"etag-part-3\"</ETag><Size>5242880</Size></Part>"
     "</ListPartsResult>";
 
+static const char *const list_uploads_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<KeyMarker>after-key</KeyMarker>"
+    "<UploadIdMarker>after-upload</UploadIdMarker>"
+    "<NextKeyMarker>next-key</NextKeyMarker>"
+    "<NextUploadIdMarker>next-upload</NextUploadIdMarker>"
+    "<Prefix>prefix</Prefix>"
+    "<Delimiter>.</Delimiter>"
+    "<MaxUploads>7</MaxUploads>"
+    "<IsTruncated>true</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "<CommonPrefixes><Prefix>prefix.group.</Prefix></CommonPrefixes>"
+    "</ListMultipartUploadsResult>";
+
+static const char *const list_uploads_missing_next_key_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<NextUploadIdMarker>next-upload</NextUploadIdMarker>"
+    "<IsTruncated>true</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "</ListMultipartUploadsResult>";
+
+static const char *const list_uploads_missing_next_upload_id_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<NextKeyMarker>next-key</NextKeyMarker>"
+    "<IsTruncated>true</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "</ListMultipartUploadsResult>";
+
+static const char *const list_uploads_space_only_next_key_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<NextKeyMarker> </NextKeyMarker>"
+    "<NextUploadIdMarker>next-upload</NextUploadIdMarker>"
+    "<IsTruncated>true</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "</ListMultipartUploadsResult>";
+
+static const char *const list_uploads_space_only_next_upload_id_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<NextKeyMarker>next-key</NextKeyMarker>"
+    "<NextUploadIdMarker> </NextUploadIdMarker>"
+    "<IsTruncated>true</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "</ListMultipartUploadsResult>";
+
+static const char *const list_uploads_nontruncated_missing_markers_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<IsTruncated>false</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "</ListMultipartUploadsResult>";
+
+static const char *const list_uploads_nontruncated_empty_markers_document =
+    "<ListMultipartUploadsResult>"
+    "<Bucket>bucket</Bucket>"
+    "<NextKeyMarker></NextKeyMarker>"
+    "<NextUploadIdMarker></NextUploadIdMarker>"
+    "<IsTruncated>false</IsTruncated>"
+    "<Upload><Key>prefix.item</Key><UploadId>upload-42</UploadId>"
+    "<Initiated>2024-01-02T03:04:05.000Z</Initiated>"
+    "<StorageClass>STANDARD</StorageClass></Upload>"
+    "</ListMultipartUploadsResult>";
+
 /* Answer the request the peer just captured. `attempt` is 1 for single-request modes and for
    the first `upload-retry` exchange, and 2 for the retry. */
 static int respond_for_mode(int fd, const char *mode, int attempt) {
@@ -290,6 +424,23 @@ static int respond_for_mode(int fd, const char *mode, int attempt) {
     return respond(fd, "HTTP/1.1 200 OK\r\n"
                        "ETag: \"etag-part-7\"\r\n"
                        "Content-Length: 0\r\n\r\n");
+  }
+  if (strcmp(mode, "upload-part-copy") == 0) {
+    char head[512];
+    int head_length = snprintf(
+        head, sizeof head,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
+        "ETag: \"header-etag-not-the-result\"\r\nContent-Length: %zu\r\n\r\n",
+        strlen(copy_part_document));
+    if (head_length < 0 || (size_t)head_length >= sizeof head)
+      return -1;
+    if (send_all(fd, head, (size_t)head_length) != 0)
+      return -1;
+    return send_all(fd, copy_part_document, strlen(copy_part_document));
+  }
+  if (strcmp(mode, "error-501") == 0) {
+    return respond_error(fd, 501, "Not Implemented", "NotImplemented",
+                         "This provider does not implement the operation.");
   }
   if (strcmp(mode, "upload-retry") == 0) {
     if (attempt == 1)
@@ -315,6 +466,27 @@ static int respond_for_mode(int fd, const char *mode, int attempt) {
   }
   if (strcmp(mode, "list-parts-missing-marker") == 0) {
     return respond_document(fd, list_parts_missing_marker_document);
+  }
+  if (strcmp(mode, "list-uploads") == 0) {
+    return respond_document(fd, list_uploads_document);
+  }
+  if (strcmp(mode, "list-uploads-missing-next-key") == 0) {
+    return respond_document(fd, list_uploads_missing_next_key_document);
+  }
+  if (strcmp(mode, "list-uploads-missing-next-upload-id") == 0) {
+    return respond_document(fd, list_uploads_missing_next_upload_id_document);
+  }
+  if (strcmp(mode, "list-uploads-space-only-next-key") == 0) {
+    return respond_document(fd, list_uploads_space_only_next_key_document);
+  }
+  if (strcmp(mode, "list-uploads-space-only-next-upload-id") == 0) {
+    return respond_document(fd, list_uploads_space_only_next_upload_id_document);
+  }
+  if (strcmp(mode, "list-uploads-nontruncated-missing-markers") == 0) {
+    return respond_document(fd, list_uploads_nontruncated_missing_markers_document);
+  }
+  if (strcmp(mode, "list-uploads-nontruncated-empty-markers") == 0) {
+    return respond_document(fd, list_uploads_nontruncated_empty_markers_document);
   }
   fprintf(stderr, "peer: unknown mode %s\n", mode);
   return -1;

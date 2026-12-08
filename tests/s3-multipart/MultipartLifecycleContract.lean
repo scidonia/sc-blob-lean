@@ -2,7 +2,7 @@
   The signed multipart lifecycle behavior of `Blob.S3.Multipart`.
 
   A downstream consumer imports the public multipart module and the `Std.Async` adapter, builds
-  a fixed-clock client, and calls `createMultipartUpload`, `uploadPart`,
+  a fixed-clock client, and calls `createMultipartUpload`, `uploadPart`, `uploadPartCopy`,
   `completeMultipartUpload`, `abortMultipartUpload`, and `listParts` over actual TCP loopback to
   the scripted peer in `peer.c`. The peer binds only `127.0.0.1` on an ephemeral port and writes
   a capture of the method, target, observed headers, and received body of every request it
@@ -116,6 +116,8 @@ structure Capture where
   method : String := ""
   target : String := ""
   headers : Array (String × String) := #[]
+  /-- The lowercased field names the request's `SignedHeaders` carried. -/
+  signed : Array String := #[]
   length : Nat := 0
   bodyHex : String := ""
 deriving Repr
@@ -139,6 +141,7 @@ private def parseCapture (text : String) : Capture :=
         | "HEADER" =>
             let (name, value) := splitFirst rest
             capture := { capture with headers := capture.headers.push (name.toLower, value) }
+        | "SIGNED" => capture := { capture with signed := capture.signed.push rest.toLower }
         | "LENGTH" => capture := { capture with length := rest.toNat?.getD 0 }
         | "BODY" => capture := { capture with bodyHex := rest }
         | _ => pure ()
@@ -180,6 +183,9 @@ private def header? (capture : Capture) (name : String) : Option String :=
   capture.headers.findSome? fun field =>
     if field.1 == name then some field.2 else none
 
+private def signed? (capture : Capture) (name : String) : Bool :=
+  capture.signed.any fun field => field == name
+
 /-! ## Client, peer values, and helpers -/
 
 private def objectRef : S3.ObjectRef := { bucket := "bucket", key := "key" }
@@ -198,6 +204,42 @@ private def lifecycleClientAt (port : Nat) (timestamp : SigV4.Timestamp) :
 
 private def lifecycleClient (port : Nat) : Blob.Client Blob.Transport.Std.StdM :=
   lifecycleClientAt port { date := "20240101", time := "000000" }
+
+/-- The descriptor resolves and its endpoint is redirected to the loopback peer, keeping the
+provider and capability values it was built with. Path style keeps a leaked request on
+`127.0.0.1` for every provider. -/
+private def loopbackDescriptor (descriptor : Blob.Provider.Descriptor) (port : Nat) :
+    Blob.Provider.Descriptor :=
+  { descriptor with
+    endpoint :=
+      { descriptor.endpoint with
+        scheme := "http"
+        host := "127.0.0.1"
+        port := some port
+        pathStyle := true } }
+
+/-- A client over `endpoint` whose credential and clock are the caller's: the clock counts each
+read, so a refusal that returns before the clock leaves the counter at zero. -/
+private def countingClockClient (endpoint : Blob.S3.Endpoint) (reads : IO.Ref Nat) :
+    Blob.Client Blob.Transport.Std.StdM :=
+  { endpoint := endpoint
+    credentials :=
+      { accessKeyId := "AKIDEXAMPLE"
+        secretAccessKey := "contract-secret-value" }
+    clock := do
+      reads.modify (· + 1)
+      pure { date := "20240101", time := "000000" } }
+
+/-- Whether the peer wrote a capture at `path`. A missing file is the only absence: any other
+read failure is rethrown rather than reported as "the peer captured nothing". -/
+private def fileExists (path : String) : IO Bool := do
+  try
+    let _ ← IO.FS.readFile path
+    pure true
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure false
+    | _ => throw error
 
 private def stdConfig : TransportStd.Config :=
   { deadline := some (Std.Time.Millisecond.Offset.ofNat 10000) }
@@ -671,6 +713,398 @@ private def checkListPartsProviderFailure (reporter : Reporter)
           #[("uploadId", "upload-123"), ("part-number-marker", "2"), ("max-parts", "2")]
         checkEmptyBody reporter "list parts failure" capture
 
+/-! ## Upload a copied part -/
+
+/-- The source object a copied part names. Its key carries a space and a separator, so the
+single encoding the header requires is observable. -/
+private def copySourceObject : S3.ObjectRef :=
+  { bucket := "source-bucket", key := "source key/copy.txt" }
+
+/-- The encoded `x-amz-copy-source` value, derived from the same public encoding the copy rule
+uses: the bucket as one path segment and the key as a path. -/
+private def expectedCopySource : String :=
+  "/" ++ Http.encodePathSegment copySourceObject.bucket ++ "/"
+    ++ Http.encodePath copySourceObject.key
+
+/-- UploadPartCopy binds the source in the encoded `x-amz-copy-source` header and the target
+part in its upload identifier and part number; both reach the signed request. The returned ETag
+is the XML document's value, quotes included, not the differing ETag response header. The AWS
+descriptor supports the operation, so the request follows the descriptor's endpoint and reads
+the clock once, which also shows the same peer and counter a refusal case reports on are
+observable when an effect does occur.
+Why: a copied part must be attributed to the right source and target part, and its ETag must be
+the one a later completion echoes. -/
+private def checkUploadPartCopy (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/upload-part-copy.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "copy part: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "upload-part-copy" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let reads ← IO.mkRef 0
+        let client := countingClockClient descriptor.endpoint reads
+        match ← runStd
+            (uploadPartCopy client descriptor objectRef "upload-123" 3 copySourceObject) with
+        | .error failure =>
+            reporter.fail "copy part: exact quoted XML ETag"
+              s!"expected .ok \"\\\"etag-copy-part-3\\\"\", got error {reprStr failure}"
+        | .ok etag => do
+            reporter.check "copy part: peer capture present" (← fileExists capturePath)
+            let capture ← readCapture capturePath
+            reporter.checkEq "copy part: exact quoted XML ETag" "\"etag-copy-part-3\"" etag
+            checkRequest reporter "copy part" capture "PUT" "/bucket/key"
+              #[("partNumber", "3"), ("uploadId", "upload-123")]
+            reporter.checkEq "copy part: encoded x-amz-copy-source"
+              (some expectedCopySource) (header? capture "x-amz-copy-source")
+            reporter.check "copy part: signed x-amz-copy-source"
+              (signed? capture "x-amz-copy-source")
+            reporter.check "copy part: signed host" (signed? capture "host")
+            checkEmptyBody reporter "copy part" capture
+            reporter.checkEq "copy part: clock read once" 1 (← reads.get)
+
+/-- A GCS descriptor records `UploadPartCopy` as not implemented, so the copy returns that exact
+typed refusal before the clock is read or a request is built. The counter and the peer are the
+same ones the AWS case in this file shows respond to a copy, so an untouched clock and an absent
+capture are observations rather than assumptions.
+Why: a provider that does not implement a part copy must fail closed with its own typed reason
+instead of sending a request another provider would accept. -/
+private def checkUploadPartCopyRefused (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/upload-part-copy-refused.txt"
+  match Blob.Provider.gcsXml "europe-west1" .path with
+  | .error refusal =>
+      reporter.fail "copy part refused: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "error-501" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let reads ← IO.mkRef 0
+        let client := countingClockClient descriptor.endpoint reads
+        let outcome ← runStd
+          (uploadPartCopy client descriptor objectRef "upload-123" 3 copySourceObject)
+        let expected : Blob.Provider.Unsupported :=
+          .operation .gcsXml .uploadPartCopy .notImplemented
+        match outcome with
+        | .error (.unsupported refusal) =>
+            reporter.checkEq "copy part refused: exact provider, operation, and reason"
+              expected refusal
+        | .error failure =>
+            reporter.fail "copy part refused: typed unsupported refusal" (reprStr failure)
+        | .ok _ =>
+            reporter.fail "copy part refused: typed unsupported refusal"
+              "the operation succeeded"
+        reporter.checkEq "copy part refused: clock untouched" 0 (← reads.get)
+        reporter.check "copy part refused: no request reached the peer"
+          (!(← fileExists capturePath))
+
+/-! ## List uploads -/
+
+/-- The raw query components of the captured target, exactly as they reached the wire, or
+`none` when the target carried no `?` at all. Unlike `splitTarget`, nothing is normalized: the
+constructing-pair spelling stays `name=`. -/
+private def rawQueryComponents (target : String) : Option (Array String) :=
+  match target.splitOn "?" with
+  | [] => none
+  | [_path] => some #[]
+  | _path :: query :: _ => some (query.splitOn "&").toArray
+
+/-- The raw query components that name the `uploads` subresource. A bare subresource is the
+single component `uploads`; the constructing-pair spelling `uploads=`, an encoded value, or a
+duplicate is a different component list, so the whole list is what the check compares. -/
+private def uploadsWireComponents (target : String) : Array String :=
+  match rawQueryComponents target with
+  | none => #[]
+  | some components =>
+      components.filter fun component =>
+        match component.splitOn "=" with
+        | name :: _ => name == "uploads"
+        | [] => false
+
+private def listUploadsOptions : ListMultipartUploadsOptions :=
+  { keyPrefix := some "prefix"
+    delimiter := some "."
+    keyMarker := some "after-key"
+    uploadIdMarker := some "after-upload"
+    maxUploads := some 7 }
+
+private def expectedUpload : UploadSummary :=
+  { key := "prefix.item"
+    uploadId := "upload-42"
+    initiated := "2024-01-02T03:04:05.000Z"
+    storageClass := some "STANDARD" }
+
+/-- One ListMultipartUploads page carries the single in-progress upload with its exact
+identifier, raw `Initiated` timestamp and storage class, the common prefix, both continuation
+markers and the truncated flag. The descriptor's capability permits the operation, so the
+signed GET names the bucket and binds each of the five options to its own query field, sends
+no body, and the raw target spells the subresource as the bare component `uploads`. The AWS
+descriptor reads the clock once and the peer capture exists, the same two detectors the
+refusal case below reports on.
+Why: a page's continuation state and grouped keys belong to the page, and the documented
+`GET /?uploads` subresource must not be sent as `uploads=`. -/
+private def checkListUploadsPage (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let reads ← IO.mkRef 0
+        let client := countingClockClient descriptor.endpoint reads
+        match ← runStd
+            (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+        | .error failure =>
+            reporter.fail "list uploads: exact truncated page"
+              s!"expected the truncated page, got error {reprStr failure}"
+        | .ok page => do
+            reporter.check "list uploads: peer capture present" (← fileExists capturePath)
+            reporter.checkEq "list uploads: isTruncated" true page.isTruncated
+            reporter.checkEq "list uploads: nextKeyMarker" (some "next-key")
+              page.nextKeyMarker
+            reporter.checkEq "list uploads: nextUploadIdMarker" (some "next-upload")
+              page.nextUploadIdMarker
+            reporter.checkEq "list uploads: common prefixes" #["prefix.group."]
+              page.commonPrefixes
+            reporter.checkEq "list uploads: upload records" #[expectedUpload] page.uploads
+            let capture ← readCapture capturePath
+            checkRequest reporter "list uploads" capture "GET" "/bucket"
+              #[("uploads", ""), ("prefix", "prefix"), ("delimiter", "."),
+                ("key-marker", "after-key"), ("upload-id-marker", "after-upload"),
+                ("max-uploads", "7")]
+            checkEmptyBody reporter "list uploads" capture
+            reporter.checkEq "list uploads: raw uploads subresource is bare" #["uploads"]
+              (uploadsWireComponents capture.target)
+            reporter.checkEq "list uploads: clock read once" 1 (← reads.get)
+
+/-- A truncated uploads page without `NextKeyMarker` is refused with the exact document error
+naming that field, not returned as a page whose continuation is unusable.
+Why: silently returning a truncated listing without the key continuation would stop a caller
+that follows the markers. -/
+private def checkListUploadsMissingKeyMarker (reporter : Reporter)
+    (executable captureDir : String) : IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-missing-next-key.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads truncated without key marker: descriptor resolves"
+        (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads-missing-next-key" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let reads ← IO.mkRef 0
+        let client := countingClockClient descriptor.endpoint reads
+        match ← runStd (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+        | .error (.document (.missingField name)) =>
+            reporter.checkEq
+              "list uploads truncated without key marker: exact document failure"
+              "NextKeyMarker" name
+        | .error failure =>
+            reporter.fail "list uploads truncated without key marker: exact document failure"
+              (reprStr failure)
+        | .ok page =>
+            reporter.fail "list uploads truncated without key marker: exact document failure"
+              s!"the operation returned the page {repr page}"
+
+/-- A truncated uploads page without `NextUploadIdMarker` is refused with the exact document
+error naming that field, not returned as a page whose continuation is unusable.
+Why: the upload-identifier marker is half the continuation pair, and a page missing it cannot
+be followed. -/
+private def checkListUploadsMissingUploadIdMarker (reporter : Reporter)
+    (executable captureDir : String) : IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-missing-next-upload-id.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads truncated without upload id marker: descriptor resolves"
+        (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads-missing-next-upload-id" capturePath
+        fun peer => do
+          let descriptor := loopbackDescriptor resolved peer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient descriptor.endpoint reads
+          match ← runStd
+              (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+          | .error (.document (.missingField name)) =>
+              reporter.checkEq
+                "list uploads truncated without upload id marker: exact document failure"
+                "NextUploadIdMarker" name
+          | .error failure =>
+              reporter.fail
+                "list uploads truncated without upload id marker: exact document failure"
+                (reprStr failure)
+          | .ok page =>
+              reporter.fail
+                "list uploads truncated without upload id marker: exact document failure"
+                s!"the operation returned the page {repr page}"
+
+/-- A truncated page whose `NextKeyMarker` is the single character `" "` must return that
+marker exactly: a nonempty object-key marker is continuation data even when its only character
+is a space, and trimming it would turn a continuable page into one whose continuation state is
+unusable.
+Why: a caller that follows the returned markers would otherwise stop at a page the provider
+marked as truncated. -/
+private def checkListUploadsSpaceOnlyKeyMarker (reporter : Reporter)
+    (executable captureDir : String) : IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-space-only-next-key.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads space-only key marker: descriptor resolves"
+        (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads-space-only-next-key" capturePath
+        fun peer => do
+          let descriptor := loopbackDescriptor resolved peer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient descriptor.endpoint reads
+          match ← runStd
+              (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+          | .error failure =>
+              reporter.fail "list uploads space-only key marker: nextKeyMarker"
+                s!"expected some \" \", got error {reprStr failure}"
+          | .ok page => do
+              reporter.checkEq "list uploads space-only key marker: isTruncated" true
+                page.isTruncated
+              reporter.checkEq "list uploads space-only key marker: nextKeyMarker"
+                (some " ") page.nextKeyMarker
+              reporter.checkEq "list uploads space-only key marker: nextUploadIdMarker"
+                (some "next-upload") page.nextUploadIdMarker
+              reporter.checkEq "list uploads space-only key marker: upload records"
+                #[expectedUpload] page.uploads
+              reporter.checkEq "list uploads space-only key marker: clock read once" 1
+                (← reads.get)
+
+/-- A truncated page whose `NextUploadIdMarker` is the single character `" "` must return that
+marker exactly: the upload-identifier marker is nonempty continuation data and must not be
+normalized away.
+Why: the marker pair is the page's continuation state, so dropping half of it stops a caller
+that the provider said should continue. -/
+private def checkListUploadsSpaceOnlyUploadIdMarker (reporter : Reporter)
+    (executable captureDir : String) : IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-space-only-next-upload-id.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads space-only upload id marker: descriptor resolves"
+        (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads-space-only-next-upload-id" capturePath
+        fun peer => do
+          let descriptor := loopbackDescriptor resolved peer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient descriptor.endpoint reads
+          match ← runStd
+              (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+          | .error failure =>
+              reporter.fail "list uploads space-only upload id marker: nextUploadIdMarker"
+                s!"expected some \" \", got error {reprStr failure}"
+          | .ok page => do
+              reporter.checkEq "list uploads space-only upload id marker: isTruncated" true
+                page.isTruncated
+              reporter.checkEq "list uploads space-only upload id marker: nextKeyMarker"
+                (some "next-key") page.nextKeyMarker
+              reporter.checkEq "list uploads space-only upload id marker: nextUploadIdMarker"
+                (some " ") page.nextUploadIdMarker
+              reporter.checkEq "list uploads space-only upload id marker: upload records"
+                #[expectedUpload] page.uploads
+              reporter.checkEq "list uploads space-only upload id marker: clock read once" 1
+                (← reads.get)
+
+/-- A complete page that omits both continuation-marker elements is still a valid page: the
+provider reporting `IsTruncated=false` makes the absent markers decode as `none`, and the
+operation returns the page rather than refusing it.
+Why: the marker pair is the continuation state of a truncated page, so a complete page must not
+be rejected only because a provider left the optional elements out. -/
+private def checkListUploadsNonTruncatedMissingMarkers (reporter : Reporter)
+    (executable captureDir : String) : IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-nontruncated-missing-markers.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads non-truncated missing markers: descriptor resolves"
+        (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads-nontruncated-missing-markers" capturePath
+        fun peer => do
+          let descriptor := loopbackDescriptor resolved peer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient descriptor.endpoint reads
+          match ← runStd
+              (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+          | .error failure =>
+              reporter.fail "list uploads non-truncated missing markers: exact complete page"
+                s!"expected the non-truncated page, got error {reprStr failure}"
+          | .ok page => do
+              reporter.checkEq "list uploads non-truncated missing markers: isTruncated" false
+                page.isTruncated
+              reporter.checkEq "list uploads non-truncated missing markers: nextKeyMarker"
+                (none : Option String) page.nextKeyMarker
+              reporter.checkEq "list uploads non-truncated missing markers: nextUploadIdMarker"
+                (none : Option String) page.nextUploadIdMarker
+
+/-- A complete page whose continuation-marker elements are present but explicitly empty carries
+no continuation state: both markers decode as `none`, not as the empty string.
+Why: an element with no text names no continuation position, so treating it as a value would
+hand a caller a marker it cannot use. -/
+private def checkListUploadsNonTruncatedEmptyMarkers (reporter : Reporter)
+    (executable captureDir : String) : IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-nontruncated-empty-markers.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "list uploads non-truncated empty markers: descriptor resolves"
+        (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads-nontruncated-empty-markers" capturePath
+        fun peer => do
+          let descriptor := loopbackDescriptor resolved peer.port
+          let reads ← IO.mkRef 0
+          let client := countingClockClient descriptor.endpoint reads
+          match ← runStd
+              (listMultipartUploads client descriptor "bucket" listUploadsOptions) with
+          | .error failure =>
+              reporter.fail "list uploads non-truncated empty markers: exact complete page"
+                s!"expected the non-truncated page, got error {reprStr failure}"
+          | .ok page => do
+              reporter.checkEq "list uploads non-truncated empty markers: isTruncated" false
+                page.isTruncated
+              reporter.checkEq "list uploads non-truncated empty markers: nextKeyMarker"
+                (none : Option String) page.nextKeyMarker
+              reporter.checkEq "list uploads non-truncated empty markers: nextUploadIdMarker"
+                (none : Option String) page.nextUploadIdMarker
+
+/-- A Hetzner descriptor records `ListMultipartUploads` as unverified, so the listing returns
+that exact typed refusal before the clock is read or a request is built. The valid-response
+peer and the counted clock are the ones the AWS case in this file shows respond to the same
+call, so an untouched clock and an absent capture are observations rather than assumptions.
+Why: a provider whose documentation does not establish the operation must fail closed with its
+own typed reason instead of sending a request another provider would accept. -/
+private def checkListUploadsRefused (reporter : Reporter) (executable captureDir : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/list-uploads-refused.txt"
+  match Blob.Provider.hetzner "fsn1" with
+  | .error refusal =>
+      reporter.fail "list uploads refused: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "list-uploads" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let reads ← IO.mkRef 0
+        let client := countingClockClient descriptor.endpoint reads
+        let outcome ← runStd
+          (listMultipartUploads client descriptor "bucket" listUploadsOptions)
+        let expected : Blob.Provider.Unsupported :=
+          .operation .hetzner .listMultipartUploads .unverified
+        match outcome with
+        | .error (.unsupported refusal) =>
+            reporter.checkEq "list uploads refused: exact provider, operation, and reason"
+              expected refusal
+        | .error failure =>
+            reporter.fail "list uploads refused: typed unsupported refusal" (reprStr failure)
+        | .ok _ =>
+            reporter.fail "list uploads refused: typed unsupported refusal"
+              "the operation succeeded"
+        reporter.checkEq "list uploads refused: clock untouched" 0 (← reads.get)
+        reporter.check "list uploads refused: no request reached the peer"
+          (!(← fileExists capturePath))
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -699,6 +1133,16 @@ def run (args : List String) : IO UInt32 := do
   checkListPartsPage reporter executable captureDir
   checkListPartsMissingMarker reporter executable captureDir
   checkListPartsProviderFailure reporter executable captureDir
+  checkUploadPartCopy reporter executable captureDir
+  checkUploadPartCopyRefused reporter executable captureDir
+  checkListUploadsPage reporter executable captureDir
+  checkListUploadsMissingKeyMarker reporter executable captureDir
+  checkListUploadsMissingUploadIdMarker reporter executable captureDir
+  checkListUploadsSpaceOnlyKeyMarker reporter executable captureDir
+  checkListUploadsSpaceOnlyUploadIdMarker reporter executable captureDir
+  checkListUploadsNonTruncatedMissingMarkers reporter executable captureDir
+  checkListUploadsNonTruncatedEmptyMarkers reporter executable captureDir
+  checkListUploadsRefused reporter executable captureDir
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then
