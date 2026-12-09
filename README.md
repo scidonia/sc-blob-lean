@@ -1,131 +1,174 @@
-# sc-blob
+# sc-blob-lean
 
-A Lean 4 client for S3-compatible object storage, with client-side formal verification.
+A blob-storage client for Lean 4, built on `sc-http-lean` and independent of any particular
+runtime.
 
-The target providers are AWS S3, Google Cloud Storage (XML API), Azure Blob, Cloudflare R2,
-Backblaze B2, and Hetzner Object Storage. Five speak the S3 wire protocol; Azure does not, and
-is a separate backend behind a shared interface.
+- **S3-compatible core**: AWS S3, Google Cloud Storage (XML API), Cloudflare R2, Backblaze B2,
+  and Hetzner Object Storage.
+- **Azure Blob Storage**: a separate backend, because Azure is not S3-compatible. It covers
+  Shared Key, service SAS, block blobs, and customer-provided keys.
+- **Pure Lean crypto**: SHA-256, HMAC-SHA256, base64, and SigV4 header signing and presigning.
+- **Transport-agnostic**: operations are generic over `Blob.Transport`, with shipped adapters
+  for `Std.Async` (`blob-transport-std`) and LeanIn (`blob-transport-leanin`). The core imports
+  neither runtime.
+- **Kernel-checked invariants**: client-side theorems are checked by Lean's kernel, with an
+  axiom audit limited to `propext`, `Classical.choice`, and `Quot.sound`.
 
-**Status: client surface in progress.** The library contains the pure crypto primitives, the
-SigV4 signer, S3 request builders, the transport capability, the object/list/multipart
-operations, and the high-level `Blob.S3.Client` facade. The retry/redirect driver (roadmap B8)
-and the provider descriptors (roadmap B9) have not landed, and the facade does not claim them;
-Azure (roadmap B13/B15) is a separate backend. `SPIKE.md` records what was measured, the
-provider matrix, the verification plan, and the overlap with other Scidonia libraries.
-`ROADMAP.md` is the dependency plan for the delivery items.
+## Status (v0.1.0)
 
-## Layout
+| Provider | Protocol | Status |
+| --- | --- | --- |
+| AWS S3 | S3 | Descriptors and request surface; not live-verified in v0.1.0 |
+| Google Cloud Storage | S3-compatible XML | Live-exercised for core operations; CSEK, multi-delete, and retention unverified |
+| Cloudflare R2 | S3-compatible | Live-exercised for core operations |
+| Backblaze B2 | S3-compatible | Descriptors and request surface; not live-verified in v0.1.0 |
+| Hetzner Object Storage | S3-compatible | Descriptors and request surface; not live-verified in v0.1.0 |
+| Azure Blob Storage | Native Azure REST | Live-exercised for blobs, containers, listing, SAS, and customer-provided keys |
 
-```text
-Blob/Crypto.lean      SHA-256, HMAC-SHA256, hex, base64
-Blob/SigV4.lean       canonicalization, header signing, presigning
-Blob/S3.lean          endpoints, URLs, operation request builders
-Blob/S3/              object, list, multipart, presign, and response decoding
-Blob/Transport.lean   buffered/streaming transport capability, signing client
-Blob/Client.lean      high-level S3 client facade over the operation modules
-examples/s3/          facade conformance check and loopback example
-check/SpikeCheck.lean vectors and request-render checks
-SPIKE.md              findings, design, provider matrix, verification plan
-```
+### Verified
 
-## Build and check
+- Pure Lean SHA-256, HMAC-SHA256, and base64; SigV4 header signing and presigning against the
+  published AWS vectors.
+- The repository gate: `lake build`, the vector and request-render checks, both kernel axiom
+  audits, and the scripted loopback contract suites.
+- The manual loopback S3 smoke against RustFS: bucket create/list, object put/get/head/delete,
+  prefix listing, multipart upload/complete/read, and presigned GET/PUT including an elapsed-link
+  refusal (16/16 rows).
+- Manual live exercises with real credentials: GCS XML and Cloudflare R2 for objects,
+  listings, multipart, presigning, missing-key codes, tag and ACL refusal behavior, and
+  region-scope behavior; Azure for blobs, containers, versioned listing, Shared Key, service SAS,
+  delete-missing mapping, customer-provided keys (PUT/GET), and retention/immutability
+  observations.
 
-Every command runs through the flake; no activated shell is required.
+### Not verified
+
+- AWS, Backblaze B2, and Hetzner have no live runs in v0.1.0. Capability values the provider
+  documentation does not establish remain `unverified`.
+- GCS customer-provided keys are `unverified`: the signature-valid PUT returns a generic 400
+  `ExcessHeaderValues`, which establishes neither support nor refusal. Azure customer-provided
+  keys are supported and verified.
+- GCS multi-object delete is `unverified`; the provider refuses the documented request. R2 and B2
+  are declared `supported`. R2's latest live attempt returned an authorization error on the
+  supplied token, so that path is not re-verified here. AWS multi-object delete is `unverified`
+  because the documented request needs a checksum header this client does not add.
+- GCS bucket retention is an `unverified` provider-feature status: the policy is visible, but the
+  S3 XML delete is not refused. Azure retention was observed working. Retention is a feature
+  fact, not an operation this client issues.
+- The adapters carry HTTP/1.1. `sc-http-lean` also provides one-shot HTTP/2 and TLS
+  post-handshake authentication, which this library does not use yet.
+- There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
+  provider credentials.
+
+## Features
+
+- **Objects**: put (whole or replayable source body), get with a live body stream, head, delete;
+  caller-supplied `Content-MD5` and `If-None-Match` on PUT.
+- **Listings**: prefix, delimiter, continuation tokens, and version listing on S3 providers;
+  Azure blob listing with version fields.
+- **Multipart**: create, upload, complete, abort, and list parts; upload part copy; list
+  multipart uploads. Operations that not every provider implements are descriptor-gated.
+- **Presigned URLs**: presigned GET and PUT with an explicit instant and lifetime.
+- **Tags, ACLs, and multi-object delete**: descriptor-gated, with typed refusals where a provider
+  does not support the operation.
+- **Azure**: containers and blobs, block upload, listing with versions, Shared Key and service
+  SAS authentication, and customer-provided keys over HTTPS.
+- **Typed failures**: transport, build, signing, decode, service, and unsupported-operation
+  failures stay distinguishable; a capability check refuses before a request is sent.
+
+## Build
+
+Every command runs through the flake; no activated shell is needed.
 
 ```bash
 nix develop path:$PWD -c lake build
 nix develop path:$PWD -c bash -c 'lake build blob-spike-check && lake exe blob-spike-check'
+nix develop path:$PWD -c tests/gate/run.sh
 ```
 
-`lake build` compiles the library and its theorems. The check executable is not a default
-target; it prints one `PASS`/`FAIL` line per case and exits nonzero on a mismatch.
+`lake build` compiles the library and its theorems. The check executable prints one `PASS`/`FAIL`
+line per case and exits nonzero on a mismatch. The gate adds both axiom audits, the IAM and
+SigV4 vectors, and the loopback contract suites.
 
-## S3 client facade and example
+The manual loopback exercise against a real S3-compatible server (RustFS, temporary data,
+non-production credentials, no cloud endpoint) is separate:
 
-`Blob.S3.Client` is the high-level surface over the landed operations. Its object
-(`getObject`, `headObject`, `putObject`, `deleteObject`), listing (`listObjectsV2`,
-`startCursor`, `nextPage`), and multipart (`planMultipart`, `createMultipartUpload`,
-`uploadPart`, `completeMultipartUpload`, `abortMultipartUpload`, `listParts`) entries are the
-landed functions under one namespace, with the same signatures and typed errors. `presignGet`
-and `presignPut` build a link from the client's endpoint and credential and an explicit epoch
-second; they read no clock and send nothing.
+```bash
+nix develop path:$PWD -c tests/s3-smoke/run.sh
+```
 
-The caller supplies the `Blob.Client` (endpoint including region, credential, clock effect) and
-the `Blob.Transport` instance. The facade adds no retry, redirect policy, provider branch,
-hidden clock, or error conversion. `Blob.lean` re-exports the module, and the root library still
-imports no adapter.
+## Use
 
-The `examples/s3` package is a separate downstream Lake package. `FacadeConformance.lean`
-imports only `Blob` and checks at compile time that each facade entry is definitionally its
-landed operation with the same result and error types. `Client.lean` runs a PUT, GET, and LIST
-round trip for one object through the facade, then renders explicit-instant presigned GET and
-PUT links. Its only network is the scripted peer in `peer.c`, bound to `127.0.0.1` on an
-ephemeral port; the peer stores the PUT bytes and serves them to GET and a matching listing. The
-presigned links are rendered but never sent or printed.
+Depend on the library from a Lake package:
 
-Build the conformance check and the example, then run the loopback round trip:
+```lean
+require blob from git "https://github.com/scidonia/sc-blob-lean.git" @ "v0.1.0"
+
+-- One transport adapter, in the package that runs the client:
+require «blob-transport-std» from git "https://github.com/scidonia/sc-blob-lean.git" @ "v0.1.0" / "packages/transport-std"
+```
+
+Use `packages/transport-leanin` instead of `packages/transport-std` for the LeanIn adapter. The
+core package itself imports no adapter.
+
+The compiled `examples/s3` and `examples/azure` packages show the wiring: a facade conformance
+check, a loopback PUT/GET/LIST round trip, rendered presigned links, and the Azure facade route.
+They build with the same flake:
 
 ```bash
 nix develop path:$PWD -c bash -c 'cd examples/s3 && lake build'
 nix develop path:$PWD -c examples/s3/run.sh
 ```
 
-The retry/redirect driver (roadmap B8) and provider descriptors (roadmap B9) are roadmap
-dependencies of the full B14 outcome and are not part of this surface. The facade delegates only
-to the landed B4–B7 operations; it carries no retry or provider behavior, and this slice does not
-represent the full roadmap outcome as delivered.
+## Modules
 
-## Manual local S3 smoke
-
-The `tests/s3-smoke` package is a manual end-to-end exercise against RustFS 1.0.1 from the locked
-nixpkgs input. It runs the service on loopback with temporary data and non-production test
-credentials; S3 traffic goes only to that local server. It uses no cloud credentials and is not
-part of the default `lake build` or CI.
-
-Run it from the repository root:
-
-```bash
-nix develop path:$PWD -c tests/s3-smoke/run.sh
+```text
+Blob/Crypto.lean        SHA-256, HMAC-SHA256, hex, base64
+Blob/SigV4.lean         canonical request, header signing, presigning
+Blob/Provider.lean      provider descriptors: endpoint, capability values, feature status
+Blob/Transport.lean     buffered/streaming transport seam and signing client
+Blob/S3.lean            endpoints, URLs, operation request builders
+Blob/S3/                object, list, multipart, presign, XML decoding, errors
+Blob/Client.lean        high-level S3 client facade
+Blob/Azure/             native Azure Blob backend: client, facade, XML, CSEK, auth
+Blob/Driver.lean        retry and redirect decisions
+Blob/Proof/             kernel-checked invariants and axiom-audited theorems
+packages/               Std.Async and LeanIn transport adapters
 ```
-
-## Dependency
-
-The package pins `sc-http-lean` at tag `v0.11.0`:
-
-```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.11.0"
-```
-
-`lake-manifest.json` records the peeled commit
-`d3648cf651880d97af92c22ba94886f9bd43c6f9`; the annotated tag object is
-`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`. The pin includes the v0.5.1 `sc_tls` v0.3.0 TLS
-change and upstream #53's early-response exchange; the blob client does not adopt the early
-response yet.
-
-XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
-`dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is
-not yet published). The package does not carry its own XML parser or writer. Move to the tag when
-available.
-
-The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
-binding to `urlblob`. That project is reference reading only for provider URL patterns and
-range semantics. It also does not depend on `scidonia-cloud-lean`; both clients sit on
-`sc-http-lean`, and shared behavior belongs upstream there.
 
 ## Design constraints
 
 - The core is pure: no `IO`, socket, clock, randomness, or TLS. A clock is an effect supplied by
-  the caller through `Client.clock`.
-- Operations produce `Http.Request` values; signing and decoding are pure transformations.
-- The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities, so
-  `Std.Async` and LeanIn adapters live outside the core.
-- `sc-http-lean` v0.11.0 carries request bodies either as a whole `ByteArray` or as a replayable
-  `BodySource` with a declared length. The S3 object PUT (`PutBody`) and multipart part upload
-  (`PartBody`) accept either form; other S3 operations remain whole-body only. A whole body is
-  digested by the signer, while a source is left unopened and unhashed: its declared length
-  supplies `Content-Length` and the request is signed as `UNSIGNED-PAYLOAD`. A source-taking
-  operation must select that policy explicitly, because `signRequest` refuses a source without an
-  explicit payload hash or `UNSIGNED-PAYLOAD` and must not silently sign the empty body.
+  the caller through the signing client.
+- Operations produce `Http.Request` values; signing and response decoding are pure
+  transformations.
+- The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities. The
+  adapters own every effect.
+- An S3 object PUT and a multipart part upload accept either a whole `ByteArray` or a replayable
+  body source with a declared length. A source is signed as `UNSIGNED-PAYLOAD` and its declared
+  length supplies `Content-Length`; the signer refuses a source without an explicit payload hash
+  or `UNSIGNED-PAYLOAD`.
 - Common-format parsers are dependencies, not in-tree code. XML uses `lexpat`; JSON uses Lean's
-  `Json` or a dedicated library. A minimal bounded serializer for one fixed protocol document is
-  the only exception when no maintained writer exists.
+  `Json` or a dedicated library.
+
+## Dependencies
+
+The package pins `sc-http-lean` at tag `v0.12.0`:
+
+```lean
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
+```
+
+`lake-manifest.json` records the peeled commit
+`d58f3c419be5b82794a45f9854973884f56051c0`; the annotated tag object is
+`b7dbbe322f46a56cff6462dab8514259f6152ecb`.
+
+XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
+`dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is
+not yet published).
+
+The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
+binding to a Python blob library.
+
+## License
+
+Apache License 2.0. See `LICENSE` and `NOTICE`; the copyright holder is Scidonia Limited.

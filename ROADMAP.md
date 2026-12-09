@@ -1,4 +1,4 @@
-# Roadmap: an S3-compatible blob client in Lean
+# Roadmap: a blob client in Lean with an S3-compatible core and an Azure backend
 
 This is the dependency plan for the library described in `SPIKE.md`. It names observable
 outcomes, owned paths, shared interfaces, and the evidence that proves each item. The JSON block
@@ -7,7 +7,7 @@ at the end is the plan of record.
 ## Start now
 
 Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
-current pin is `v0.6.0`. The upstream issues that remain open do not block the first usable
+current pin is `v0.12.0` (see `AGENTS.md`). The upstream issues that remain open do not block the first usable
 client; each has a local fallback, and several are throughput or robustness improvements rather
 than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
 are byte-for-byte equivalent; #35 and #40 close in `v0.5.0` and are adopted by C2 and C3; #33

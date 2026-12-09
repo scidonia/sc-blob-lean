@@ -51,6 +51,7 @@ def transportText : Blob.TransportError → String
 
 /-- An object operation's refusal. A service response keeps the provider's code and message. -/
 def objectFailureText : Blob.S3.Object.Failure → String
+  | .unsupported reason => s!"unsupported {repr reason}"
   | .transport cause => "transport " ++ transportText cause
   | .build detail => "request: " ++ detail
   | .sign detail => "signature: " ++ detail
@@ -434,6 +435,11 @@ def run (args : List String) : IO Bool := do
   let partTwo := "part-two-tail\n".toUTF8
   let multipartBody := partOne.append partTwo
   let pastEpoch := 946684800
+  -- The presigned GET reads the whole multipart object (about 5 MiB) into memory for the byte
+  -- comparison, so this row raises the assembled-body bound. The ordinary object read uses the
+  -- streaming route and keeps the default bound.
+  let presignReadConfig : TransportStd.Config :=
+    { limits := { maxBodyBytes := 8 * 1024 * 1024 } }
 
   -- The client secret that a successful run used is not reported, and neither is the server's.
   let reporter ← Reporter.new #[accessKey, clientSecret, secretKey]
@@ -547,8 +553,10 @@ def run (args : List String) : IO Bool := do
     | .error error => abort "presigned.get" (presignFailureText error)
     | .ok presigned => do
         let request ← presignedRequest "presigned.get" .get presigned
-        match ← Blob.Transport.Std.runStd {} (Blob.Transport.buffered request) with
-        | .error _ => abort "presigned.get" "the loopback transport refused the presigned GET"
+        match ← Blob.Transport.Std.runStd presignReadConfig (Blob.Transport.buffered request) with
+        | .error cause =>
+            abort "presigned.get"
+              ("the loopback transport refused the presigned GET: " ++ transportText cause)
         | .ok response => do
             let _ ← requireSuccess "presigned.get" response
             if response.body != multipartBody then
@@ -566,9 +574,10 @@ def run (args : List String) : IO Bool := do
     | .error error => abort "presigned.expired_get" (presignFailureText error)
     | .ok presigned => do
         let request ← presignedRequest "presigned.expired_get" .get presigned
-        match ← Blob.Transport.Std.runStd {} (Blob.Transport.buffered request) with
-        | .error _ =>
-            abort "presigned.expired_get" "the loopback transport refused the expired GET"
+        match ← Blob.Transport.Std.runStd presignReadConfig (Blob.Transport.buffered request) with
+        | .error cause =>
+            abort "presigned.expired_get"
+              ("the loopback transport refused the expired GET: " ++ transportText cause)
         | .ok response => do
             if succeeded response then
               abort "presigned.expired_get" "the server served a link whose lifetime had elapsed"

@@ -2,7 +2,7 @@
   The high-level Azure Blob Storage client surface.
 
   This module names, through one facade over `Blob.Azure.Client.Client m`, the Azure-native
-  operations the backend implements: block-blob get, head, put, delete, and block upload;
+  operations the backend implements: block-blob get, head, put, delete, list, and block upload;
   container create, delete, and list; and the supported blob service-SAS URL builder. Every
   operation forwards to the landed `Blob.Azure.Client` operation, so its result type, its typed
   `Failure` and `Unsupported` outcomes, and the layers those outcomes preserve are exactly
@@ -11,15 +11,20 @@
   is retried, redirected, timed, retyped, or decoded a second time.
 
   The caller still supplies the service endpoint, the authorization form, the clock effect
-  Shared Key signs with, and the `Blob.Transport` instance. A service-SAS URL is bearer
-  material: it redacts itself in `Repr`, and `SasUrl.render` is the only way to obtain the link
-  text.
+  Shared Key signs with, and the `Blob.Transport` instance. The blob read and write take the
+  client's per-operation options with defaults, so a call that supplies none is unchanged; a
+  supplied customer-provided AES-256 key becomes that operation's `x-ms-encryption-*` headers
+  only when the request target is HTTPS, and any other scheme is refused with the typed
+  `Failure.build "customer-provided keys require HTTPS"` before a request is built. The key
+  value redacts its octets in `Repr`. A service-SAS URL is bearer material: it redacts itself in
+  `Repr`, and `SasUrl.render` is the only way to obtain the link text.
 
   The names here are Azure's own vocabulary, not S3 compatibility. The S3-only operations have
-  no entry: there is no `ListBuckets`, object listing, or multipart upload. The landed
-  capability value still records container listing as the bucket-listing replacement and
-  `ListBuckets` as refused, and asking the backend directly for the S3 operation returns the
-  typed `Unsupported` outcome.
+  no entry: there is no `ListBuckets` or multipart upload. Blob listing is the Azure `listBlobs`
+  operation, one page at a time with the server's continuation marker. The landed capability
+  value still records container listing as the bucket-listing replacement and `ListBuckets` as
+  refused, and asking the backend directly for the S3 operation returns the typed `Unsupported`
+  outcome.
 
   The module imports only the runtime-neutral Azure client and its XML result types. It names
   no runtime adapter, so the transport stays caller-supplied.
@@ -64,6 +69,26 @@ abbrev GetResult (m : Type → Type) := Blob.Azure.Client.GetResult m
 the stage and the commit. -/
 abbrev Block := Blob.Azure.Client.Block
 
+/-- One AES-256 customer-provided encryption key. Its decoded octets are private and `Repr`
+names only the value. -/
+abbrev CustomerProvidedKey := Blob.Azure.Client.CustomerProvidedKey
+
+namespace CustomerProvidedKey
+
+/-- Construct a key from its 32 decoded octets. -/
+def ofBytes (bytes : ByteArray) : Except String CustomerProvidedKey :=
+  Blob.Azure.Client.CustomerProvidedKey.ofBytes bytes
+
+end CustomerProvidedKey
+
+/-- The optional headers a `GET Blob` carries: range, conditionals, and a customer-provided key.
+The key is accepted only when the request target is HTTPS. -/
+abbrev GetBlobOptions := Blob.Azure.Client.GetBlobOptions
+
+/-- The optional headers a `PUT Blob` carries: content type, metadata, and a customer-provided
+key. The key is accepted only when the request target is HTTPS. -/
+abbrev PutBlobOptions := Blob.Azure.Client.PutBlobOptions
+
 /-- The options of a `List Containers` request: an optional name prefix and continuation
 marker. -/
 abbrev ListContainersOptions := Blob.Azure.Client.ListContainersOptions
@@ -74,6 +99,18 @@ abbrev ContainerSummary := Blob.Azure.Xml.ContainerSummary
 /-- One page of `List Containers`. `nextMarker` is the server's continuation marker: send it
 back as `marker` for the next page; its absence means the listing is complete. -/
 abbrev ListContainersPage := Blob.Azure.Xml.ListContainersPage
+
+/-- The options of a `List Blobs` request: an optional prefix, delimiter, and continuation
+marker, plus whether the page includes blob versions. -/
+abbrev ListBlobsOptions := Blob.Azure.Client.ListBlobsOptions
+
+/-- One blob a `List Blobs` page reports, with its optional version identifier and currentness
+flag. -/
+abbrev BlobSummary := Blob.Azure.Xml.BlobSummary
+
+/-- One page of `List Blobs`: the `<Blob>` rows, the `<BlobPrefix>` names the delimiter
+produced, and the server's continuation marker. -/
+abbrev ListBlobsPage := Blob.Azure.Xml.ListBlobsPage
 
 /-- The fields of the supported `2012-02-12` blob service SAS. -/
 abbrev ServiceSasOptions := Blob.Azure.Client.ServiceSasOptions
@@ -106,13 +143,17 @@ end SasUrl
 
 /-! ## Blob operations -/
 
-/-- `GET` a blob. On success the body is a live stream the caller owns. A completed service-SAS
-non-success returns only status; transport or error-body read failures remain the backend's fixed,
-redacted transport failure. -/
+/-- `GET` a blob. On success the body is a live stream the caller owns. A supplied
+customer-provided key contributes its three `x-ms-encryption-*` headers when the request target
+is HTTPS; on any other scheme the read is refused with the typed
+`Failure.build "customer-provided keys require HTTPS"` before a request is built. A completed
+service-SAS non-success returns only status; transport or error-body read failures remain the
+backend's fixed, redacted transport failure. -/
 def getBlob {m : Type → Type} [Monad m] [Blob.Transport m]
-    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef) :
+    (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
+    (options : Blob.Azure.Client.GetBlobOptions := {}) :
     m (Except Blob.Azure.Client.Failure (Blob.Azure.Client.GetResult m)) :=
-  Blob.Azure.Client.getBlob client blob
+  Blob.Azure.Client.getBlob client blob options
 
 /-- `HEAD` a blob. A Shared Key non-success keeps the provider's error document only when the
 response carried one; otherwise it is the status alone. A completed service-SAS non-success is
@@ -123,11 +164,14 @@ def headBlob {m : Type → Type} [Monad m] [Blob.Transport m]
   Blob.Azure.Client.headBlob client blob
 
 /-- `PUT` a blob in one request, with the body carried whole and its exact byte count in
-`Content-Length`. -/
+`Content-Length`. A supplied customer-provided key contributes its three `x-ms-encryption-*`
+headers when the request target is HTTPS; on any other scheme the write is refused with the typed
+`Failure.build "customer-provided keys require HTTPS"` before a request is built. -/
 def putBlob {m : Type → Type} [Monad m] [Blob.Transport m]
     (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
-    (body : ByteArray) : m (Except Blob.Azure.Client.Failure Unit) :=
-  Blob.Azure.Client.putBlob client blob body
+    (body : ByteArray) (options : Blob.Azure.Client.PutBlobOptions := {}) :
+    m (Except Blob.Azure.Client.Failure Unit) :=
+  Blob.Azure.Client.putBlob client blob body options
 
 /-- `DELETE` a blob. A 2xx answer is the whole outcome; an absent blob is the provider's typed
 error, not this module's guess. -/
@@ -171,6 +215,19 @@ def listContainers {m : Type → Type} [Monad m] [Blob.Transport m]
     (options : Blob.Azure.Client.ListContainersOptions := {}) :
     m (Except Blob.Azure.Client.Failure Blob.Azure.Xml.ListContainersPage) :=
   Blob.Azure.Client.listContainers client options
+
+/-- One page of `List Blobs`, `GET /<container>?restype=container&comp=list`. `prefix`,
+`delimiter`, and `marker` are sent under those query fields, and `include=versions` is added when
+the options request versions. The returned `nextMarker` is the value for the next page's
+`marker`; this operation sends one page and never follows it. The page keeps the `<Blob>` rows
+and the `<BlobPrefix>` names separate, because the service promises no order between them. A
+service-SAS client is refused with `Unsupported.containerServiceSas` before a request is built,
+because a service SAS does not authorize container operations. -/
+def listBlobs {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Blob.Azure.Client.Client m) (container : String)
+    (options : Blob.Azure.Client.ListBlobsOptions := {}) :
+    m (Except Blob.Azure.Client.Failure Blob.Azure.Xml.ListBlobsPage) :=
+  Blob.Azure.Client.listBlobs client container options
 
 /-! ## Service-SAS URL construction -/
 

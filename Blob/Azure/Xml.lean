@@ -2,21 +2,25 @@
   Azure Blob Storage response documents, decoded onto the client's own values.
 
   The byte-level rules — the 8 MiB bound, the accepted character set, reference and declaration
-  refusals — belong to `Blob.Xml`. This module knows only the element names of the two documents
+  refusals — belong to `Blob.Xml`. This module knows only the element names of the documents
   this client receives:
 
   * `<Error>` becomes an `ErrorResponse` carrying the provider's `Code` and `Message`, so a
     caller can distinguish a missing blob, a missing container, an authorization refusal, and a
     throttled request from the status line and the document together;
   * `EnumerationResults` from `GET /?comp=list` becomes a `ListContainersPage` of container
-    names and the page's `NextMarker`.
+    names and the page's `NextMarker`;
+  * `EnumerationResults` from `GET /<container>?restype=container&comp=list` becomes a
+    `ListBlobsPage`: the `<Blob>` rows with their optional version fields, the `<BlobPrefix>`
+    names with the delimiter applied, and the page's `NextMarker`.
 
   The readers accept either the default-namespace form Azure emits or a document whose elements
   carry a namespace prefix, because element matching compares the local name. Elements the
-  mapped value does not use (`Prefix`, `Marker`, `MaxResults`, a container's `Properties` and
-  `Metadata`, `RequestId`, `AuthenticationErrorDetail`, and any field a provider adds) are
-  ignored. A field the mapped value needs is required: a missing one is `Error.missingField`,
-  and one whose text is not the stated shape is `Error.invalidField`.
+  mapped value does not use (`Prefix`, `Marker`, `MaxResults`, `Delimiter`, a container's
+  `Properties` and `Metadata`, a blob's `Properties`, `Snapshot`, `Deleted`, `RequestId`,
+  `AuthenticationErrorDetail`, and any field a provider adds) are ignored. A field the mapped
+  value needs is required: a missing one is `Error.missingField`, and one whose text is not the
+  stated shape is `Error.invalidField`.
 -/
 import Blob.Xml
 
@@ -61,6 +65,29 @@ that has it sends it back as `marker` for the next page, and its absence means t
 complete. An empty marker element is treated as absent, because it cannot continue a listing. -/
 structure ListContainersPage where
   containers : Array ContainerSummary := #[]
+  nextMarker : Option String := none
+deriving Repr, BEq
+
+/-- One blob a `List Blobs` page reports. `name` is the blob name as the service returned it.
+`versionId` is the opaque version identifier Azure returns for a versioned blob; it is present
+only when the account has versioning enabled and the response carries one. `isCurrentVersion`
+is `some true` for the version the service marks current; a historical row need not carry the
+flag at all, so its absence is not read as `false`. -/
+structure BlobSummary where
+  name : String
+  versionId : Option String := none
+  isCurrentVersion : Option Bool := none
+deriving Repr, BEq
+
+/-- One page of `List Blobs`. `blobs` holds the `<Blob>` rows and `commonPrefixes` the
+`<BlobPrefix>` names the delimiter produced. The service does not promise an order between the
+two kinds, so they stay separate rather than merged into one sequence. `nextMarker` is the
+server's continuation marker: a caller that has it sends it back as `marker` for the next page,
+and its absence means the listing is complete. An empty marker element is treated as absent,
+because it cannot continue a listing. -/
+structure ListBlobsPage where
+  blobs : Array BlobSummary := #[]
+  commonPrefixes : Array String := #[]
   nextMarker : Option String := none
 deriving Repr, BEq
 
@@ -161,5 +188,54 @@ def parseListContainers (body : ByteArray) : Except Error ListContainersPage := 
     | some value => some value
     | none => none
   pure { containers, nextMarker }
+
+/-- One `BlobPrefix` entry: the local name Azure substituted for the delimiter-grouped blobs.
+A nameless prefix is refused rather than returned as an empty name. -/
+private def parseBlobPrefix (element : Element) : Except Error String := do
+  let name ← requireText element "Name"
+  if name.isEmpty then
+    throw (.invalidField "Name" name "blob prefix name is empty")
+  pure name
+
+/-- One `<Blob>` entry. `Name` is required and non-empty. `VersionId` and `IsCurrentVersion`
+are optional direct children: a row without them is a plain blob row, and a historical version
+row need not carry `IsCurrentVersion=false`. A present version identifier is kept as opaque
+text; an empty one is treated as absent. `Properties`, `Snapshot`, `Deleted`, and any field a
+provider adds are ignored. -/
+private def parseBlob (element : Element) : Except Error BlobSummary := do
+  let name ← requireText element "Name"
+  if name.isEmpty then
+    throw (.invalidField "Name" name "blob name is empty")
+  let versionId :=
+    match (firstChild element "VersionId").map Element.text with
+    | some "" => none
+    | some value => some value
+    | none => none
+  let isCurrentVersion ←
+    match (firstChild element "IsCurrentVersion").map Element.text with
+    | none => pure none
+    | some "true" => pure (some true)
+    | some "false" => pure (some false)
+    | some value => throw (.invalidField "IsCurrentVersion" value "expected true or false")
+  pure { name, versionId, isCurrentVersion }
+
+/-- Decode a `List Blobs` response body. The `Blobs` container is required; an empty one is an
+empty page. `<Blob>` rows and `<BlobPrefix>` names are collected separately, because the service
+does not promise an order between them. `NextMarker` is optional, and its empty spelling is the
+complete-listing marker. `Prefix`, `Marker`, `MaxResults`, `Delimiter`, and each blob's
+properties are ignored. -/
+def parseListBlobs (body : ByteArray) : Except Error ListBlobsPage := do
+  let root ← liftXml (Blob.Xml.parse body)
+  if !isNamed root "EnumerationResults" then
+    throw (.unexpectedRoot "EnumerationResults" root.name)
+  let blobsElement ← requireChild root "Blobs"
+  let blobs ← collect blobsElement "Blob" parseBlob
+  let commonPrefixes ← collect blobsElement "BlobPrefix" parseBlobPrefix
+  let nextMarker :=
+    match (firstChild root "NextMarker").map Element.text with
+    | some "" => none
+    | some value => some value
+    | none => none
+  pure { blobs, commonPrefixes, nextMarker }
 
 end Blob.Azure.Xml

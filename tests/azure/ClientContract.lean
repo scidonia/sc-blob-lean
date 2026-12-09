@@ -9,7 +9,18 @@
   declared and received body lengths, and the received body, and validates the expected
   Authorization in memory.
 
-  Each case asserts the operation's observable result and, where a request is part of the
+  The customer-provided-key PUT/GET cases run instead through a test-local `StateM` transport at
+  an HTTPS endpoint: it records the request the operation actually built and returns a synthetic
+  response, so those cases inspect the header and Authorization values in memory. A keyed
+  non-success must answer with status alone: those cases make the fake's provider Message echo
+  the key header and the Authorization the operation actually sent, so the failure and its
+  `Repr` are checked against values the response demonstrably carried, while a no-key control
+  shows the provider's own Code and Message still decode. The redaction case asserts the public
+  key/options `Repr` and the returned failure representation; the non-HTTPS refusal case uses the
+  same transport to prove that a keyed call is refused before dispatch while an unkeyed HTTP
+  call still reaches it. None of these cases opens a socket.
+
+  Each loopback case asserts the operation's observable result and, where a request is part of the
   outcome, the recorded field bound to it. The capture never carries Authorization, the
   credential, a SAS signature, or a complete signed URL: the peer reports only
   `AUTH exact|mismatch|absent`, redacts every `sig` query value, and receives expected
@@ -21,7 +32,9 @@
   records and answers a request, so a zero count after the public call is affirmative evidence.
 -/
 import Blob.Azure.Client
+import Blob.Azure.Facade
 import Blob.Azure.Auth
+import Blob.Crypto
 import Http.Time
 import BlobTransportStd
 
@@ -604,6 +617,89 @@ private def checkDeleteBlob (reporter : Reporter) (executable captureDir fixture
         reporter.checkEq "AZC1d: x-ms-date" (some expectedHttpDate)
           (header? capture "x-ms-date")
         reporter.checkEq "AZC1d: Authorization matches the independent signer"
+          .exact capture.auth
+
+/-- A DELETE of an absent blob whose 404 carries the decoded `BlobNotFound` document keeps the
+provider's document: the status, code, and message are each bound to their own field, and the
+request is the DELETE for the named blob.
+Why: a Shared Key non-success that carried an error document is exactly what the caller gets to
+reconcile, so the provider's own Code and Message must survive. -/
+private def checkDeleteBlobNotFound (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/delete-not-found.txt"
+  withPeer reporter executable "error-404" capturePath fixtures fun peer => do
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult peer (requestOf .delete (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion)])
+    let result ← runStd (Blob.Azure.Client.deleteBlob
+      (clientFor peer.port (.sharedKey credentials)) blob)
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error (.service status response) => do
+        reporter.checkEq "AZC1d-missing: status" 404 status.code
+        reporter.checkEq "AZC1d-missing: code" "BlobNotFound" response.code
+        reporter.checkEq "AZC1d-missing: message" "Blob fixture says missing." response.message
+    | .error (.status status) =>
+        reporter.fail "AZC1d-missing: decoded service failure"
+          s!"the failure carried only status {status.code} instead of the provider document"
+    | .error _ =>
+        reporter.fail "AZC1d-missing: decoded service failure"
+          "the operation returned a different typed failure"
+    | .ok () =>
+        reporter.fail "AZC1d-missing: decoded service failure" "the operation succeeded"
+    reporter.checkEq "AZC1d-missing: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZC1d-missing: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZC1d-missing: method" "DELETE" capture.method
+        reporter.checkEq "AZC1d-missing: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZC1d-missing: x-ms-version" (some apiVersion)
+          (header? capture "x-ms-version")
+        reporter.checkEq "AZC1d-missing: x-ms-date" (some expectedHttpDate)
+          (header? capture "x-ms-date")
+        reporter.checkEq "AZC1d-missing: Authorization matches the independent signer"
+          .exact capture.auth
+
+/-- A DELETE of an absent blob whose 404 carries no provider document keeps the status-only
+outcome: the caller sees the 404 status and no decoded document, and the request is the DELETE
+for the named blob.
+Why: an empty non-success body carries nothing to decode, so the status is the whole answer and
+a parser diagnostic must not be invented. -/
+private def checkDeleteBlobNotFoundEmpty (reporter : Reporter)
+    (executable captureDir fixtures : String) : IO Unit :=
+  let capturePath := captureDir ++ "/delete-not-found-empty.txt"
+  withPeer reporter executable "error-404-empty" capturePath fixtures fun peer => do
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult peer (requestOf .delete (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion)])
+    let result ← runStd (Blob.Azure.Client.deleteBlob
+      (clientFor peer.port (.sharedKey credentials)) blob)
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error (.status status) =>
+        reporter.checkEq "AZC1d-missing-empty: status-only failure" 404 status.code
+    | .error (.service status response) =>
+        reporter.fail "AZC1d-missing-empty: status-only failure"
+          s!"the failure carried the provider code {reprStr response.code} at status {status.code}"
+    | .error _ =>
+        reporter.fail "AZC1d-missing-empty: status-only failure"
+          "the operation returned a different typed failure"
+    | .ok () =>
+        reporter.fail "AZC1d-missing-empty: status-only failure" "the operation succeeded"
+    reporter.checkEq "AZC1d-missing-empty: one request" 1 captures.size
+    match captures[0]? with
+    | none =>
+        reporter.fail "AZC1d-missing-empty: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZC1d-missing-empty: method" "DELETE" capture.method
+        reporter.checkEq "AZC1d-missing-empty: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZC1d-missing-empty: x-ms-version" (some apiVersion)
+          (header? capture "x-ms-version")
+        reporter.checkEq "AZC1d-missing-empty: x-ms-date" (some expectedHttpDate)
+          (header? capture "x-ms-date")
+        reporter.checkEq "AZC1d-missing-empty: Authorization matches the independent signer"
           .exact capture.auth
 
 /-! ## C2 — block upload -/
@@ -1224,6 +1320,39 @@ private def checkStreamedSasRedaction (reporter : Reporter) (executable captureD
         reporter.check "AZC5d: no Authorization field was sent"
           (capture.auth == .absent)
 
+private def checkSasGetSuccess (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  withPeer reporter executable "get" (captureDir ++ "/sas-get.txt") fixtures fun peer => do
+    let callerUrlText := serviceSasCallerUrlText peer.port "/photos/cover.png" sasEncodedOne
+    let url ← parseCallerUrl callerUrlText
+    let result ← runStd (Blob.Azure.Client.getBlob
+      (clientFor peer.port (.serviceSas url)) (blobRef "photos" "cover.png"))
+    finishPeer peer
+    let captures ← readCaptures (captureDir ++ "/sas-get.txt")
+    match result with
+    | .error _ => reporter.fail "AZC5k: Get Blob returns a service-SAS 200 result" "the operation returned a failure"
+    | .ok value => do
+        reporter.checkEq "AZC5k: status" 200 value.status.code
+        let piecesResult ← drain value.stream #[]
+        match piecesResult with
+        | .error _ => reporter.fail "AZC5k: stream yields hello" "the stream failed"
+        | .ok pieces =>
+            reporter.checkEq "AZC5k: stream yields hello" "hello" (String.join pieces.toList)
+        runStd value.stream.close
+    reporter.checkEq "AZC5k: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZC5k: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZC5k: method" "GET" capture.method
+        reporter.checkEq "AZC5k: target path is the signed URL path" url.path
+          (targetPath capture.target)
+        reporter.check "AZC5k: x-ms-version is present"
+          (header? capture "x-ms-version").isSome
+        reporter.check "AZC5k: captured target redacts the signature"
+          (queryValue? capture.target "sig" == some "<redacted>")
+        reporter.check "AZC5k: no Authorization field was sent"
+          (capture.auth == .absent)
+
 private def checkUnexpectedRoot (reporter : Reporter) (executable captureDir fixtures : String) :
     IO Unit :=
   withPeer reporter executable "unexpected-root"
@@ -1711,6 +1840,632 @@ private def checkUtf16SasError (reporter : Reporter) (executable captureDir fixt
         reporter.check "AZC5i: no Authorization field was sent"
           (capture.auth == .absent)
 
+/-! ## CSEK — customer-provided AES-256 keys -/
+
+/-- The synthetic key text: a 32-character phrase, so the constructor accepts it as one AES-256
+key. It is not a credential. -/
+private def csekKeyText : String := "CSEK-SENTINEL-0123456789ABCDEFXY"
+
+/-- The decoded key octets the public constructor receives. -/
+private def csekKeyBytes : ByteArray := csekKeyText.toUTF8
+
+/-- The base64 key text a customer-provided-key header carries, derived from the octets so the
+expected request and the fixture cannot disagree. -/
+private def csekBase64Key : String := Blob.Crypto.base64 csekKeyBytes
+
+/-- The base64 SHA-256 digest a customer-provided-key header carries, derived from the same
+octets. -/
+private def csekBase64Digest : String := Blob.Crypto.base64 (Blob.Crypto.sha256 csekKeyBytes)
+
+/-- The three `x-ms-encryption-*` headers a request for this key carries. -/
+private def csekHeaders : Array (String × String) :=
+  #[("x-ms-encryption-key", csekBase64Key),
+    ("x-ms-encryption-key-sha256", csekBase64Digest),
+    ("x-ms-encryption-algorithm", "AES256")]
+
+/-- The synthetic payload C4 writes, C5's fake returns, and C5 asserts. It is not key material. -/
+private def csekPayload : String := "hello"
+
+/-- The in-memory exchange log of the customer-provided-key cases. It carries the requests the
+operations actually built and the synthetic response the fake returns; nothing here opens a
+socket or serializes a request. `echo`, when present, builds the response body from the request
+the exchange just recorded, so a refusal case can answer with the exact key and Authorization
+values the operation sent; `delivered` records the body the fake actually handed to the client. -/
+structure RequestLog where
+  requests : Array Http.Request := #[]
+  status : Nat := 200
+  body : ByteArray := .empty
+  streamed : Bool := false
+  echo : Option (Http.Request → ByteArray) := none
+  delivered : Option ByteArray := none
+  /-- A fixed drain failure: when present, the delivered head is followed by this error from
+  `next` instead of the body. -/
+  drainError : Option TransportError := none
+  /-- How many times the fake stream's `close` ran. -/
+  closed : Nat := 0
+
+private def emptyLog (status : Nat := 200) (body : ByteArray := .empty) : RequestLog :=
+  { status, body }
+
+/-- The body one exchange answers with: the log's fixed body, or the document `echo` derives
+from the request being recorded. -/
+private def responseBody (log : RequestLog) (request : Http.Request) : ByteArray :=
+  match log.echo with
+  | some build => build request
+  | none => log.body
+
+/-- The test-local transport. `buffered` and `streaming` record the exact request the operation
+built, then answer with the log's synthetic response; `next` yields the configured body once,
+then ends. It makes no socket call. -/
+private instance : Blob.Transport (StateM RequestLog) where
+  buffered request := do
+    let state ← get
+    let body := responseBody state request
+    set { state with requests := state.requests.push request, delivered := some body }
+    pure (.ok { status := { code := state.status }, body })
+  streaming request := do
+    let state ← get
+    let body := responseBody state request
+    set { state with requests := state.requests.push request, delivered := some body }
+    pure (.ok
+      { response := { status := { code := state.status } }
+        next := do
+          let state ← get
+          match state.drainError with
+          | some cause => pure (.error cause)
+          | none =>
+              if state.streamed || body.isEmpty then
+                pure (.ok none)
+              else do
+                set { state with streamed := true }
+                pure (.ok (some (Http.StreamPiece.data body)))
+        close := do
+          let state ← get
+          set { state with closed := state.closed + 1 } })
+
+/-- Run one action against the in-memory transport and return its result with the exchange log. -/
+private def runFake {α : Type} (initial : RequestLog) (action : StateM RequestLog α) :
+    α × RequestLog :=
+  action initial
+
+/-- Drain a fake stream the way the client drains a live one. -/
+private partial def drainFake (stream : Blob.Stream (StateM RequestLog))
+    (pieces : Array String) : StateM RequestLog (Except TransportError (Array String)) := do
+  match ← stream.next with
+  | .error error => pure (.error error)
+  | .ok none => pure (.ok pieces)
+  | .ok (some (.data bytes)) =>
+      drainFake stream (pieces.push (String.fromUTF8? bytes |>.getD ""))
+  | .ok (some (.trailers _)) => drainFake stream pieces
+
+/-- A fixed-clock client on the named endpoint scheme, carried by the in-memory transport. -/
+private def fakeClient (scheme : String) : Blob.Azure.Client.Client (StateM RequestLog) :=
+  { endpoint := { scheme, host := "127.0.0.1" }
+    auth := .sharedKey credentials
+    clock := pure fixedEpoch }
+
+private def fakeUrl (scheme : String) (path : String) : Http.Url :=
+  { scheme, host := "127.0.0.1", path }
+
+/-- A built expectation or the failure that stopped it. -/
+private def requireRequest (request : Except String Http.Request) : IO Http.Request :=
+  match request with
+  | .ok value => pure value
+  | .error detail => throw (IO.userError detail)
+
+/-- The signature text of a rendered Shared Key `Authorization` value. -/
+private def authorizationSignature? (text : String) : Option String :=
+  match text.splitOn ":" with
+  | _scheme :: signature :: _ => some signature
+  | _ => none
+
+/-- The text with ASCII whitespace removed. A rendered array wraps at the printer's width, so
+the line breaks of a byte sequence depend on where the value sits; comparing the compacted
+texts binds the same octets regardless of that layout. -/
+private def withoutSpacing (text : String) : String :=
+  String.mk (text.toList.filter fun c => c != ' ' && c != '\n' && c != '\t' && c != '\r')
+
+/-- A `PUT Blob` at an HTTPS endpoint with a customer-provided AES-256 key carries the key text,
+the base64 text of its SHA-256 digest, `AES256`, and an Authorization that covers those exact
+fields.
+Why: Azure recomputes the digest from the key it receives, so a write that sends a key without
+its matching digest — or signs only part of the set — is refused by the service. -/
+private def checkPutBlobCsek (reporter : Reporter) : IO Unit := do
+  let body : ByteArray := csekPayload.toUTF8
+  let blob := blobRef "photos" "cover.png"
+  reporter.check "CSEK-PUT: the synthetic key is 32 bytes" (csekKeyBytes.size == 32)
+  let plainRequest ← requireRequest (requestOf .put (fakeUrl "https" "/photos/cover.png")
+    #[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+      ("Content-Length", toString body.size)] body)
+  let keyRequest ← requireRequest (requestOf .put (fakeUrl "https" "/photos/cover.png")
+    (#[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+      ("Content-Length", toString body.size)] ++ csekHeaders) body)
+  match expectedAuth? plainRequest, expectedAuth? keyRequest with
+  | .ok withoutKey, .ok withKey =>
+      reporter.check "CSEK-PUT: the key fields change the signed Authorization"
+        (withoutKey != withKey)
+  | _, _ =>
+      reporter.fail "CSEK-PUT: the key fields change the signed Authorization"
+        "the expected Authorization from the existing signer was not produced"
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "CSEK-PUT: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let options : Blob.Azure.Facade.PutBlobOptions := { customerProvidedKey := some key }
+      let (result, log) := runFake (emptyLog 201) (Blob.Azure.Facade.putBlob
+        (fakeClient "https") blob body options)
+      match result with
+      | .error _ =>
+          reporter.fail "CSEK-PUT: Put Blob returns .ok ()" "the operation returned a failure"
+      | .ok () => reporter.pass "CSEK-PUT: Put Blob returns .ok ()"
+      reporter.checkEq "CSEK-PUT: one request" 1 log.requests.size
+      match log.requests[0]? with
+      | none => reporter.fail "CSEK-PUT: request record" "the fake recorded no request"
+      | some request => do
+          reporter.checkEq "CSEK-PUT: method" "PUT" request.method.toString
+          reporter.checkEq "CSEK-PUT: scheme" "https" request.url.scheme
+          reporter.checkEq "CSEK-PUT: target" "/photos/cover.png" request.url.path
+          reporter.check "CSEK-PUT: the request body equals the supplied payload bytes"
+            (request.body == body)
+          reporter.check "CSEK-PUT: x-ms-encryption-key equals the derived base64 key"
+            (request.header? "x-ms-encryption-key" == some csekBase64Key)
+          reporter.check "CSEK-PUT: x-ms-encryption-key-sha256 equals the derived digest"
+            (request.header? "x-ms-encryption-key-sha256" == some csekBase64Digest)
+          reporter.check "CSEK-PUT: x-ms-encryption-algorithm equals AES256"
+            (request.header? "x-ms-encryption-algorithm" == some "AES256")
+          match expectedAuth? keyRequest with
+          | .error _ =>
+              reporter.fail "CSEK-PUT: Authorization matches the expected Authorization from the existing signer"
+                "the expected Authorization from the existing signer was not produced"
+          | .ok expected => do
+              match request.header? "Authorization" with
+              | some actual =>
+                  reporter.check "CSEK-PUT: Authorization matches the expected Authorization from the existing signer"
+                    (actual == expected)
+              | none =>
+                  reporter.fail "CSEK-PUT: Authorization matches the expected Authorization from the existing signer"
+                    "the request carried no Authorization field"
+
+/-- A `GET Blob` at an HTTPS endpoint with the same customer-provided AES-256 key carries the
+same three headers, its Authorization covers them, and the returned bytes are the fake's
+synthetic payload.
+Why: an encrypted write is only readable when the read names the same key, and the caller must
+get back exactly what was stored. -/
+private def checkGetBlobCsek (reporter : Reporter) : IO Unit := do
+  let blob := blobRef "photos" "cover.png"
+  let plainRequest ← requireRequest (requestOf .get (fakeUrl "https" "/photos/cover.png")
+    #[("x-ms-version", apiVersion)])
+  let keyRequest ← requireRequest (requestOf .get (fakeUrl "https" "/photos/cover.png")
+    (#[("x-ms-version", apiVersion)] ++ csekHeaders))
+  match expectedAuth? plainRequest, expectedAuth? keyRequest with
+  | .ok withoutKey, .ok withKey =>
+      reporter.check "CSEK-GET: the key fields change the signed Authorization"
+        (withoutKey != withKey)
+  | _, _ =>
+      reporter.fail "CSEK-GET: the key fields change the signed Authorization"
+        "the expected Authorization from the existing signer was not produced"
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "CSEK-GET: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let options : Blob.Azure.Facade.GetBlobOptions := { customerProvidedKey := some key }
+      let (result, log) := runFake (emptyLog 200 csekPayload.toUTF8)
+        (Blob.Azure.Facade.getBlob (fakeClient "https") blob options)
+      match result with
+      | .error _ =>
+          reporter.fail "CSEK-GET: Get Blob returns a 200 result"
+            "the operation returned a failure"
+      | .ok value => do
+          reporter.checkEq "CSEK-GET: status" 200 value.status.code
+          let (piecesResult, afterDrain) := runFake log (drainFake value.stream #[])
+          let _ := runFake afterDrain value.stream.close
+          match piecesResult with
+          | .error _ =>
+              reporter.fail "CSEK-GET: stream yields the seeded payload" "the stream failed"
+          | .ok pieces =>
+              reporter.checkEq "CSEK-GET: stream yields the seeded payload" csekPayload
+                (String.join pieces.toList)
+      reporter.checkEq "CSEK-GET: one request" 1 log.requests.size
+      match log.requests[0]? with
+      | none => reporter.fail "CSEK-GET: request record" "the fake recorded no request"
+      | some request => do
+          reporter.checkEq "CSEK-GET: method" "GET" request.method.toString
+          reporter.checkEq "CSEK-GET: scheme" "https" request.url.scheme
+          reporter.checkEq "CSEK-GET: target" "/photos/cover.png" request.url.path
+          reporter.check "CSEK-GET: x-ms-encryption-key equals the derived base64 key"
+            (request.header? "x-ms-encryption-key" == some csekBase64Key)
+          reporter.check "CSEK-GET: x-ms-encryption-key-sha256 equals the derived digest"
+            (request.header? "x-ms-encryption-key-sha256" == some csekBase64Digest)
+          reporter.check "CSEK-GET: x-ms-encryption-algorithm equals AES256"
+            (request.header? "x-ms-encryption-algorithm" == some "AES256")
+          match expectedAuth? keyRequest with
+          | .error _ =>
+              reporter.fail "CSEK-GET: Authorization matches the expected Authorization from the existing signer"
+                "the expected Authorization from the existing signer was not produced"
+          | .ok expected => do
+              match request.header? "Authorization" with
+              | some actual =>
+                  reporter.check "CSEK-GET: Authorization matches the expected Authorization from the existing signer"
+                    (actual == expected)
+              | none =>
+                  reporter.fail "CSEK-GET: Authorization matches the expected Authorization from the existing signer"
+                    "the request carried no Authorization field"
+
+/-- The key, its derived digest, and the signature stay out of the public key and options
+`Repr` and out of the returned failure representation, while a same-run control shows each
+marker is detectable in the input. The in-memory transport only triggers the failure; it makes
+no socket call.
+Why: key material is bearer material, so a key-bearing `Repr` or failure detail would expose
+it. -/
+private def checkCsekRedaction (reporter : Reporter) (fixtures : String) : IO Unit := do
+  let errorBody ← IO.FS.readFile (fixtures ++ "/blob-not-found.xml")
+  let rawMarker := withoutSpacing (reprStr csekKeyBytes.data)
+  let rawTextMarker := csekKeyText
+  let keyRequest ← requireRequest (requestOf .get (fakeUrl "https" "/photos/cover.png")
+    (#[("x-ms-version", apiVersion)] ++ csekHeaders))
+  let signature? :=
+    match expectedAuth? keyRequest with
+    | .ok value => authorizationSignature? value
+    | .error _ => none
+  let leakedBytes := withoutSpacing (reprStr (some csekKeyBytes.data))
+  let leakedText := "the representation " ++ rawTextMarker ++ " renders the key"
+  let leakedKeyHeader := "x-ms-encryption-key: " ++ csekBase64Key
+  let leakedDigestHeader := "x-ms-encryption-key-sha256: " ++ csekBase64Digest
+  let leakedAuthorization :=
+    match expectedAuth? keyRequest with
+    | .ok value => value
+    | .error _ => ""
+  reporter.check "CSEK-REDACT: the raw-octet detector finds the sentinel octets"
+    (appears leakedBytes rawMarker)
+  reporter.check "CSEK-REDACT: the raw-key-text detector finds the sentinel text"
+    (appears leakedText rawTextMarker)
+  reporter.check "CSEK-REDACT: the base64 detector finds the sentinel key text"
+    (appears leakedKeyHeader csekBase64Key)
+  reporter.check "CSEK-REDACT: the digest detector finds the sentinel digest text"
+    (appears leakedDigestHeader csekBase64Digest)
+  match signature? with
+  | some signature =>
+      reporter.check "CSEK-REDACT: the signature detector finds the rendered signature"
+        (appears leakedAuthorization signature)
+  | none =>
+      reporter.fail "CSEK-REDACT: the signature detector finds the rendered signature"
+        "the existing signer produced no signature"
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "CSEK-REDACT: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let options : Blob.Azure.Facade.GetBlobOptions := { customerProvidedKey := some key }
+      let putOptions : Blob.Azure.Facade.PutBlobOptions := { customerProvidedKey := some key }
+      let keyRepr := reprStr key
+      let optionsRepr := reprStr options
+      let putOptionsRepr := reprStr putOptions
+      reporter.check "CSEK-REDACT: key Repr omits the raw octets"
+        (!appears (withoutSpacing keyRepr) rawMarker)
+      reporter.check "CSEK-REDACT: key Repr omits the raw key text"
+        (!appears keyRepr rawTextMarker)
+      reporter.check "CSEK-REDACT: key Repr omits the base64 key"
+        (!appears keyRepr csekBase64Key)
+      reporter.check "CSEK-REDACT: key Repr omits the digest"
+        (!appears keyRepr csekBase64Digest)
+      reporter.check "CSEK-REDACT: GetBlobOptions Repr omits the raw octets"
+        (!appears (withoutSpacing optionsRepr) rawMarker)
+      reporter.check "CSEK-REDACT: GetBlobOptions Repr omits the raw key text"
+        (!appears optionsRepr rawTextMarker)
+      reporter.check "CSEK-REDACT: GetBlobOptions Repr omits the base64 key"
+        (!appears optionsRepr csekBase64Key)
+      reporter.check "CSEK-REDACT: GetBlobOptions Repr omits the digest"
+        (!appears optionsRepr csekBase64Digest)
+      reporter.check "CSEK-REDACT: PutBlobOptions Repr omits the raw octets"
+        (!appears (withoutSpacing putOptionsRepr) rawMarker)
+      reporter.check "CSEK-REDACT: PutBlobOptions Repr omits the raw key text"
+        (!appears putOptionsRepr rawTextMarker)
+      reporter.check "CSEK-REDACT: PutBlobOptions Repr omits the base64 key"
+        (!appears putOptionsRepr csekBase64Key)
+      reporter.check "CSEK-REDACT: PutBlobOptions Repr omits the digest"
+        (!appears putOptionsRepr csekBase64Digest)
+      match signature? with
+      | some signature => do
+          reporter.check "CSEK-REDACT: key Repr omits the signature"
+            (!appears keyRepr signature)
+          reporter.check "CSEK-REDACT: GetBlobOptions Repr omits the signature"
+            (!appears optionsRepr signature)
+          reporter.check "CSEK-REDACT: PutBlobOptions Repr omits the signature"
+            (!appears putOptionsRepr signature)
+      | none => pure ()
+      let (result, log) := runFake (emptyLog 404 errorBody.toUTF8)
+        (Blob.Azure.Facade.getBlob (fakeClient "https") (blobRef "photos" "cover.png") options)
+      match result with
+      | .error failure => do
+          let failureRepr := reprStr failure
+          reporter.check "CSEK-REDACT: failure Repr omits the raw octets"
+            (!appears (withoutSpacing failureRepr) rawMarker)
+          reporter.check "CSEK-REDACT: failure Repr omits the raw key text"
+            (!appears failureRepr rawTextMarker)
+          reporter.check "CSEK-REDACT: failure Repr omits the base64 key"
+            (!appears failureRepr csekBase64Key)
+          reporter.check "CSEK-REDACT: failure Repr omits the digest"
+            (!appears failureRepr csekBase64Digest)
+          match signature? with
+          | some signature =>
+              reporter.check "CSEK-REDACT: failure Repr omits the signature"
+                (!appears failureRepr signature)
+          | none => pure ()
+      | .ok value => do
+          reporter.fail "CSEK-REDACT: the provider refusal is a typed failure"
+            "the operation succeeded"
+          let (_, afterDrain) := runFake log (drainFake value.stream #[])
+          let _ := runFake afterDrain value.stream.close
+          pure ()
+
+/-- A customer-provided key on a non-HTTPS endpoint is refused with the exact build failure
+before any transport dispatch, while an unkeyed HTTP call still reaches the fake.
+Why: Azure requires CSEK over HTTPS, and refusing before the transport is what keeps a key off
+a plaintext request; the unkeyed call is the positive control that HTTP itself stays usable. -/
+private def checkCsekNonHttps (reporter : Reporter) : IO Unit := do
+  let body : ByteArray := "AZCE".toUTF8
+  let blob := blobRef "photos" "cover.png"
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "AZC6d: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let putOptions : Blob.Azure.Facade.PutBlobOptions := { customerProvidedKey := some key }
+      let getOptions : Blob.Azure.Facade.GetBlobOptions := { customerProvidedKey := some key }
+      let (putResult, putLog) := runFake (emptyLog 201) (Blob.Azure.Facade.putBlob
+        (fakeClient "http") blob body putOptions)
+      match putResult with
+      | .error (.build detail) =>
+          reporter.checkEq "AZC6d: CSEK PUT on http returns the exact HTTPS refusal"
+            "customer-provided keys require HTTPS" detail
+      | .error _ =>
+          reporter.fail "AZC6d: CSEK PUT on http returns the exact HTTPS refusal"
+            "the operation returned a different typed failure"
+      | .ok () =>
+          reporter.fail "AZC6d: CSEK PUT on http returns the exact HTTPS refusal"
+            "the operation succeeded"
+      reporter.checkEq "AZC6d: CSEK PUT on http dispatches zero requests"
+        0 putLog.requests.size
+      let (getResult, getLog) := runFake (emptyLog 200 "hello".toUTF8)
+        (Blob.Azure.Facade.getBlob (fakeClient "ftp") blob getOptions)
+      match getResult with
+      | .error (.build detail) =>
+          reporter.checkEq "AZC6d: CSEK GET on ftp returns the exact HTTPS refusal"
+            "customer-provided keys require HTTPS" detail
+      | .error _ =>
+          reporter.fail "AZC6d: CSEK GET on ftp returns the exact HTTPS refusal"
+            "the operation returned a different typed failure"
+      | .ok value => do
+          reporter.fail "AZC6d: CSEK GET on ftp returns the exact HTTPS refusal"
+            "the operation succeeded"
+          let (_, afterDrain) := runFake getLog (drainFake value.stream #[])
+          let _ := runFake afterDrain value.stream.close
+          pure ()
+      reporter.checkEq "AZC6d: CSEK GET on ftp dispatches zero requests"
+        0 getLog.requests.size
+      let (plainResult, plainLog) := runFake (emptyLog 201)
+        (Blob.Azure.Facade.putBlob (fakeClient "http") blob body)
+      match plainResult with
+      | .error _ =>
+          reporter.fail "AZC6d: non-CSEK HTTP PUT succeeds" "the operation returned a failure"
+      | .ok () => reporter.pass "AZC6d: non-CSEK HTTP PUT succeeds"
+      reporter.checkEq "AZC6d: non-CSEK HTTP PUT reaches the fake once"
+        1 plainLog.requests.size
+      match plainLog.requests[0]? with
+      | none =>
+          reporter.fail "AZC6d: non-CSEK HTTP PUT request record"
+            "the fake recorded no request"
+      | some request =>
+          reporter.checkEq "AZC6d: non-CSEK HTTP PUT scheme" "http" request.url.scheme
+
+/-! ## CSEK — a keyed non-success returns status alone -/
+
+/-- The provider Code a keyed refusal fixture answers with. A fixed, non-secret sentinel, so a
+failure that republishes the provider document is detectable without printing it. -/
+private def csekRefusalCode : String := "CsekProviderRefused"
+
+/-- The provider document a keyed refusal answers with. Its Message names the customer-provided
+key header and the Authorization the request actually carried, so the fake's response contains
+the exact values a leaked failure would publish; the assertions that the returned failure
+carries neither are therefore not vacuous. The document exists in memory only. -/
+private def keyedRefusalBody (request : Http.Request) : ByteArray :=
+  let keyValue :=
+    match request.header? "x-ms-encryption-key" with
+    | some value => value
+    | none => ""
+  let authorization :=
+    match request.header? "Authorization" with
+    | some value => value
+    | none => ""
+  ("<Error><Code>" ++ csekRefusalCode ++ "</Code><Message>the provider refused " ++
+    keyValue ++ " " ++ authorization ++ "</Message></Error>").toUTF8
+
+/-- A keyed non-success is exactly `.status status`, and the provider Code, the
+customer-provided key header, and the Authorization the request carried are absent from the
+returned failure and its `Repr`. The two detector controls prove each marker is present in the
+response the fake actually delivered, so the absence is evidence rather than a marker the fake
+never sent. Every detail is a fixed phrase; no captured value is printed. -/
+private def checkKeyedRefusal (reporter : Reporter) (label : String)
+    (result : Except Blob.Azure.Facade.Failure Unit) (expectedStatus : Nat)
+    (request? : Option Http.Request) (delivered? : Option ByteArray) : IO Unit := do
+  let keyValue? := request?.bind fun request => request.header? "x-ms-encryption-key"
+  let authorization? := request?.bind fun request => request.header? "Authorization"
+  let deliveredText :=
+    match delivered? with
+    | some body => String.fromUTF8? body |>.getD ""
+    | none => ""
+  reporter.check s!"{label}: the fake response carries the key header the request sent"
+    (match keyValue? with
+      | some value => appears deliveredText value
+      | none => false)
+  reporter.check s!"{label}: the fake response carries the Authorization the request sent"
+    (match authorization? with
+      | some value => appears deliveredText value
+      | none => false)
+  match result with
+  | .error failure => do
+      match failure with
+      | .status received => reporter.checkEq s!"{label}: exact status" expectedStatus received.code
+      | .service _ response => do
+          reporter.fail s!"{label}: the failure is exactly .status"
+            "the operation returned the decoded provider error"
+          reporter.check s!"{label}: the provider Message carries no key header"
+            (match keyValue? with
+              | some value => !appears response.message value
+              | none => false)
+          reporter.check s!"{label}: the provider Message carries no Authorization"
+            (match authorization? with
+              | some value => !appears response.message value
+              | none => false)
+      | _ => reporter.fail s!"{label}: the failure is exactly .status"
+               "the operation returned a different typed failure"
+      let failureRepr := reprStr failure
+      reporter.check s!"{label}: the failure carries no provider Code"
+        (!appears failureRepr csekRefusalCode)
+      reporter.check s!"{label}: the failure carries no key header"
+        (match keyValue? with
+          | some value => !appears failureRepr value
+          | none => false)
+      reporter.check s!"{label}: the failure carries no Authorization"
+        (match authorization? with
+          | some value => !appears failureRepr value
+          | none => false)
+  | .ok () =>
+      reporter.fail s!"{label}: the failure is exactly .status" "the operation succeeded"
+
+/-- A `PUT Blob` that carries a customer-provided key and receives a provider refusal returns
+status alone. The fake answers with a document whose Message echoes the key header and the
+Authorization the operation actually sent, and the case checks a request was recorded, so the
+failure representation is compared against values the response demonstrably carried.
+Why: a key is bearer material, and a provider document echoed onto a failure would republish the
+key and the signature that authenticates the account. -/
+private def checkPutBlobCsekRefusal (reporter : Reporter) : IO Unit := do
+  let body : ByteArray := csekPayload.toUTF8
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "CSEK-PUT-REFUSAL: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let options : Blob.Azure.Facade.PutBlobOptions := { customerProvidedKey := some key }
+      let (result, log) := runFake
+        ({ status := 409, echo := some keyedRefusalBody } : RequestLog)
+        (Blob.Azure.Facade.putBlob (fakeClient "https") (blobRef "photos" "cover.png") body
+          options)
+      reporter.checkEq "CSEK-PUT-REFUSAL: one request" 1 log.requests.size
+      checkKeyedRefusal reporter "CSEK-PUT-REFUSAL" result 409 log.requests[0]? log.delivered
+
+/-- A `GET Blob` that carries a customer-provided key and receives a provider refusal returns
+status alone, and the refusal body never reaches the caller.
+Why: the read path decodes a provider error document, so a keyed refusal there is the one place
+a provider Message could travel back to the caller. -/
+private def checkGetBlobCsekRefusal (reporter : Reporter) : IO Unit := do
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "CSEK-GET-REFUSAL: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let options : Blob.Azure.Facade.GetBlobOptions := { customerProvidedKey := some key }
+      let (result, log) := runFake
+        ({ status := 404, echo := some keyedRefusalBody } : RequestLog)
+        (Blob.Azure.Facade.getBlob (fakeClient "https") (blobRef "photos" "cover.png") options)
+      reporter.checkEq "CSEK-GET-REFUSAL: one request" 1 log.requests.size
+      match result with
+      | .error failure =>
+          checkKeyedRefusal reporter "CSEK-GET-REFUSAL" (.error failure) 404
+            log.requests[0]? log.delivered
+      | .ok value => do
+          let (_, afterDrain) := runFake log (drainFake value.stream #[])
+          let _ := runFake afterDrain value.stream.close
+          checkKeyedRefusal reporter "CSEK-GET-REFUSAL" (.ok ()) 404
+            log.requests[0]? log.delivered
+
+/-- A non-success response to a request that carries no customer-provided key still decodes the
+provider's Code and Message, so the status-only answer is scoped to keyed requests rather than
+replacing ordinary error parsing.
+Why: a redaction that also hid ordinary failures would cost every caller the provider's
+diagnosis. -/
+private def checkCsekNoKeyControl (reporter : Reporter) (fixtures : String) : IO Unit := do
+  let errorBody ← IO.FS.readFile (fixtures ++ "/blob-not-found.xml")
+  let (result, log) := runFake (emptyLog 404 errorBody.toUTF8)
+    (Blob.Azure.Facade.getBlob (fakeClient "https") (blobRef "photos" "cover.png"))
+  match result with
+  | .error (.service status response) => do
+      reporter.checkEq "CSEK-NOKEY: status" 404 status.code
+      reporter.checkEq "CSEK-NOKEY: provider Code" "BlobNotFound" response.code
+      reporter.checkEq "CSEK-NOKEY: provider Message" "Blob fixture says missing." response.message
+  | .error _ =>
+      reporter.fail "CSEK-NOKEY: the detailed provider failure"
+        "the failure was not a decoded service response"
+  | .ok value => do
+      reporter.fail "CSEK-NOKEY: the detailed provider failure" "the operation succeeded"
+      let (_, afterDrain) := runFake log (drainFake value.stream #[])
+      let _ := runFake afterDrain value.stream.close
+  reporter.checkEq "CSEK-NOKEY: one request" 1 log.requests.size
+  match log.requests[0]? with
+  | none => reporter.fail "CSEK-NOKEY: request record" "the fake recorded no request"
+  | some request =>
+      reporter.check "CSEK-NOKEY: the request carries no customer-provided key header"
+        (request.header? "x-ms-encryption-key").isNone
+
+/-- The fixed synthetic detail the drain fake reports. A non-secret sentinel: a case asserts it
+is present in the synthetic error and absent from a status-only result without printing it. -/
+private def drainFailureDetail : String := "drain-failure-sentinel"
+
+/-- A keyed `GET Blob` that receives a non-success head and then a body stream that fails while
+draining answers with exactly the status alone: the received status is authoritative, the fixed
+drain detail is absent from the returned failure and its `Repr`, and the stream is still
+closed. A keyless call over the same fake is the positive control: its transport failure and the
+same detail still reach the caller, and its stream is closed too.
+Why: once the response head is received, a body-stream diagnostic is arbitrary runtime detail
+that the keyed status-only boundary must not publish, while an unkeyed caller still needs it. -/
+private def checkCsekDrainFailure (reporter : Reporter) : IO Unit := do
+  let drainError : TransportError := .failed drainFailureDetail
+  reporter.check "CSEK-DRAIN: the synthetic drain error carries the fixed detail"
+    (appears (reprStr drainError) drainFailureDetail)
+  match Blob.Azure.Facade.CustomerProvidedKey.ofBytes csekKeyBytes with
+  | .error _ =>
+      reporter.fail "CSEK-DRAIN: the public constructor accepts a 32-byte key"
+        "the constructor refused the synthetic key"
+  | .ok key => do
+      let options : Blob.Azure.Facade.GetBlobOptions := { customerProvidedKey := some key }
+      let (result, log) := runFake
+        ({ status := 409, drainError := some drainError } : RequestLog)
+        (Blob.Azure.Facade.getBlob (fakeClient "https") (blobRef "photos" "cover.png") options)
+      reporter.checkEq "CSEK-DRAIN: one keyed request" 1 log.requests.size
+      reporter.check "CSEK-DRAIN: the keyed request carries the key supplied through the public option"
+        ((log.requests[0]?).bind (fun request => request.header? "x-ms-encryption-key")
+          == some csekBase64Key)
+      match result with
+      | .error failure => do
+          match failure with
+          | .status received => reporter.checkEq "CSEK-DRAIN: exact status" 409 received.code
+          | _ =>
+              reporter.fail "CSEK-DRAIN: the failure is exactly .status"
+                "the operation returned a different typed failure"
+          reporter.check "CSEK-DRAIN: the failure Repr omits the drain detail"
+            (!appears (reprStr failure) drainFailureDetail)
+      | .ok _ =>
+          reporter.fail "CSEK-DRAIN: the failure is exactly .status" "the operation succeeded"
+      reporter.checkEq "CSEK-DRAIN: the keyed stream closes once" 1 log.closed
+      let (keyless, keylessLog) := runFake
+        ({ status := 409, drainError := some drainError } : RequestLog)
+        (Blob.Azure.Facade.getBlob (fakeClient "https") (blobRef "photos" "cover.png"))
+      reporter.checkEq "CSEK-DRAIN: one keyless request" 1 keylessLog.requests.size
+      match keyless with
+      | .error (.transport (.failed detail)) => do
+          reporter.pass "CSEK-DRAIN: keyless keeps the transport failure"
+          reporter.check "CSEK-DRAIN: keyless keeps the transport detail"
+            (detail == drainFailureDetail)
+      | .error _ =>
+          reporter.fail "CSEK-DRAIN: keyless keeps the transport failure"
+            "the operation returned a different typed failure"
+      | .ok _ =>
+          reporter.fail "CSEK-DRAIN: keyless keeps the transport failure"
+            "the operation succeeded"
+      reporter.checkEq "CSEK-DRAIN: the keyless stream closes once" 1 keylessLog.closed
+
 private def checkCapabilities (reporter : Reporter) : IO Unit := do
   let expected : Blob.Azure.Client.Capabilities :=
     { putBlob := true, getBlob := true, headBlob := true, deleteBlob := true,
@@ -1744,8 +2499,12 @@ def run (args : List String) : IO UInt32 := do
   checkSasRoundTrip reporter
   checkPutBlob reporter executable captureDir fixtures
   checkGetBlob reporter executable captureDir fixtures
+  checkPutBlobCsek reporter
+  checkGetBlobCsek reporter
   checkHeadBlob reporter executable captureDir fixtures
   checkDeleteBlob reporter executable captureDir fixtures
+  checkDeleteBlobNotFound reporter executable captureDir fixtures
+  checkDeleteBlobNotFoundEmpty reporter executable captureDir fixtures
   checkGatedGet reporter executable captureDir fixtures
   checkUploadBlocks reporter executable captureDir fixtures
   checkCreateContainer reporter executable captureDir fixtures
@@ -1757,6 +2516,7 @@ def run (args : List String) : IO UInt32 := do
   checkListBuckets reporter executable captureDir fixtures
   checkBufferedSasRedaction reporter executable captureDir fixtures
   checkStreamedSasRedaction reporter executable captureDir fixtures
+  checkSasGetSuccess reporter executable captureDir fixtures
   checkAmbiguousSas reporter executable captureDir fixtures
   checkUnexpectedRoot reporter executable captureDir fixtures
   checkSasTransport reporter executable captureDir fixtures
@@ -1764,6 +2524,12 @@ def run (args : List String) : IO UInt32 := do
   checkInvalidSasTarget reporter executable captureDir fixtures
   checkRawQuerySasPresence reporter executable captureDir fixtures
   checkUtf16SasError reporter executable captureDir fixtures
+  checkCsekRedaction reporter fixtures
+  checkCsekNonHttps reporter
+  checkPutBlobCsekRefusal reporter
+  checkGetBlobCsekRefusal reporter
+  checkCsekNoKeyControl reporter fixtures
+  checkCsekDrainFailure reporter
   checkCapabilities reporter
   let failures ← reporter.failures.get
   let total ← reporter.total.get

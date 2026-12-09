@@ -51,27 +51,39 @@ All names below are entries of `Blob.Azure.Facade`.
 | `createContainer` | `PUT` the container with `restype=container`. Requires Shared Key authorization. |
 | `deleteContainer` | `DELETE` the container with `restype=container`. Requires Shared Key authorization. |
 | `listContainers` | One page of `List Containers` (`GET /?comp=list`), with an optional name prefix and continuation marker. |
+| `listBlobs` | One page of `List Blobs` (`GET /<container>?restype=container&comp=list`), with an optional name prefix, delimiter, and continuation marker; `include=versions` is added when the options request versions. Requires Shared Key authorization. |
 | `blobServiceSasUrl` | Build a blob-scoped service-SAS URL in the one supported schema, `2012-02-12`. Pure: it reads no clock and sends nothing. |
 | `SasUrl.render` | Produce the complete link text from a built `SasUrl` value. |
 
 `listContainers` returns a `Blob.Azure.Xml.ListContainersPage`: the containers the page reports
 plus the server's `nextMarker`, which is `none` when the listing is complete. Pass that value
-back as the next request's `marker`. The facade also publishes the client's constants:
+back as the next request's `marker`. `listBlobs` returns a `Blob.Azure.Xml.ListBlobsPage`: the
+`Blob.Azure.Xml.BlobSummary` rows, the common prefixes a delimiter produced, and the same
+`nextMarker` convention. The facade also publishes the client's constants:
 `apiVersion` (`2019-12-12`, the request-format version) and `serviceSasVersion`
 (`2012-02-12`, the only service-SAS schema it signs).
 
-### Listing is containers only
+### Listing containers and blobs
 
-`listContainers` lists **containers**; it is not a blob listing. The Azure backend has no
-list-blobs operation, no bucket listing, object listing, or multipart upload, and the facade
-exposes no entry for them. This is Azure's own vocabulary, not S3 compatibility:
+`listContainers` lists containers and `listBlobs` lists the blobs one container holds; neither is
+a bucket listing. The Azure backend has no `ListBuckets` equivalent and no multipart upload, and
+the facade exposes no entry for them. This is Azure's own vocabulary, not S3 compatibility:
 
-- The `Capabilities` value enables the container operations and marks `listBuckets` false.
-  Asking the backend for `ListBuckets` directly returns the typed `Unsupported.bucketListing`
-  outcome before any request is built.
-- Container operations require Shared Key. A client authorized with a blob-scoped service SAS is
-  refused with `Unsupported.containerServiceSas` before a request is built, because a service SAS
-  does not authorize container operations.
+- `listBlobs` takes a container name and `ListBlobsOptions`. `namePrefix` is sent as the `prefix`
+  query field, `delimiter` as `delimiter`, and `marker` as `marker`. With a delimiter, names the
+  service groups come back in `commonPrefixes` rather than as rows.
+- Each page's `nextMarker` is opaque: pass it back unchanged as the next request's `marker`, and
+  `none` means the listing is complete. The operation sends one page per call and never follows
+  the marker itself.
+- `includeVersions` sends `include=versions`, so the page reports the account's enabled blob
+  versions and not only the current one. Each row keeps its name, an optional `VersionId`, and an
+  optional `IsCurrentVersion` flag, which is absent when the service did not send it.
+- The `Capabilities` value enables the container and blob operations and marks `listBuckets`
+  false. Asking the backend for `ListBuckets` directly returns the typed
+  `Unsupported.bucketListing` outcome before any request is built.
+- Container operations, including both listings, require Shared Key. A client authorized with a
+  blob-scoped service SAS is refused with `Unsupported.containerServiceSas` before a request is
+  built, because a service SAS does not authorize container operations.
 - Shared Key Lite, account SAS, user-delegation SAS, and Entra bearer tokens are not implemented
   and are refused with their own typed `Unsupported` reasons. No request is guessed for them.
 

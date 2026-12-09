@@ -53,12 +53,15 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.11.0`, whose manifest revision is
-`d3648cf651880d97af92c22ba94886f9bd43c6f9` (annotated tag object
-`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`). The tag includes the v0.5.1 `sc_tls` v0.3.0 TLS
-change and closes upstream #53, the early response received while a source-backed request body is
-written. A tag or revision change requires re-running the build, the check executable, and the
-axiom probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
+The package pins `sc-http-lean` at tag `v0.12.0`, whose manifest revision is
+`d58f3c419be5b82794a45f9854973884f56051c0` (annotated tag object
+`b7dbbe322f46a56cff6462dab8514259f6152ecb`). The tag keeps the earlier v0.5.1 `sc_tls` v0.3.0
+TLS change and the #53 early-response exchange, and adds one-shot HTTP/2 and TLS post-handshake
+authentication. The blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2
+refusal by class (`unsupported` for a caller request, `failed` for carrier, peer-protocol, and
+header-compression refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure.
+A tag or revision change requires re-running the build, the check executable, and the axiom
+probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
 longer used.
 
 The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
@@ -66,12 +69,13 @@ The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
 upstream CI churn. XML parsing and the multipart completion writer use that library, not an
 in-tree parser or writer. Move to the tag when it is published.
 
-The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
-any Python process. Another implementation may be read as evidence for provider URL patterns and
+The library is Lean-only at the blob layer. It must not depend on, invoke, or bind a Python blob
+library or any Python process. Another implementation may be read as evidence for provider URL patterns and
 range semantics, but no runtime, build, or subprocess dependency is permitted.
 
-It also must not depend on `scidonia-cloud-lean`. Blob storage and cloud APIs are independent
-clients over `sc-http-lean`; reading the cloud client for context is fine, importing it is not.
+It also must not depend on the organization's cloud-client package. Blob storage and cloud APIs
+are independent clients over `sc-http-lean`; reading a sibling client for context is fine,
+importing it is not.
 Generic behavior shared by both belongs upstream in `sc-http-lean`, or is implemented here.
 
 ## Format codecs

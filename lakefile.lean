@@ -15,7 +15,7 @@ plain `lake build` compiles the library and its theorems only.
 
 package blob where
   version := v!"0.1.0"
-  description := "An S3-compatible blob-storage client for Lean 4."
+  description := "A blob-storage client for Lean 4 with an S3-compatible core and an Azure Blob backend."
   keywords := #["s3", "blob", "object-storage", "sigv4"]
   license := "Apache-2.0"
   licenseFiles := #["LICENSE", "NOTICE"]
@@ -25,7 +25,7 @@ package blob where
 and the clock-free UTC time spellings. The pin is the `v0.6.0` tag, which carries the
 early-response exchange and the `sc_tls` v0.3.0 TLS change; `lake-manifest.json` records the
 commit the tag resolves to. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.11.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
 
 /-- XML 1.0 parsing and writing for untrusted input, used by the S3 response decoders and the
 multipart completion writer. Pinned to the `dag/xml-writer` branch commit; the `v0.1.0` tag is

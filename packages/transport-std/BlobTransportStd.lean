@@ -27,7 +27,9 @@
   `Http.StreamPiece.data` and never joins pieces, so it applies no assembled-body bound. Failure
   classes are preserved: an adapter protocol failure, a deadline, and a cancellation all arrive as
   `TransportError.protocol` with the distinct engine failure value, while resolution, connection,
-  write, read, TLS, URL and scheme refusals are `failed` or `unsupported`.
+  write, read, TLS, URL and scheme refusals are `failed` or `unsupported`. A one-stream HTTP/2
+  refusal is `failed` with its H2 class named, or `unsupported` when it refused the request,
+  because the seam's `protocol` class carries an HTTP/1.1 engine failure.
 
   Release is best effort. A buffered exchange that is refused for crossing its body bound ends
   before the carrier's own completion, so `drainBuffered` closes that live exchange with
@@ -55,6 +57,16 @@ abbrev StdM : Type → Type := ReaderT TransportStd.Config IO
 def runStd (config : TransportStd.Config) (action : StdM α) : IO α :=
   action config
 
+/-- Map the one-stream HTTP/2 exchange's refusal onto the seam. The seam's `protocol` class
+carries an HTTP/1.1 engine failure, so an H2 peer refusal is reported as `failed` with its H2
+class named instead of being coerced into that type. A request refusal is the caller's, so it is
+`unsupported`. Payload bytes from a malformed frame are not retained in the message. -/
+private def h2ErrorOf : Http.H2.ExchangeError → TransportError
+  | .unsupportedRequest detail => .unsupported s!"HTTP/2 request refused: {detail}"
+  | .transport _ => .failed "HTTP/2 carrier failure"
+  | .protocol _ => .failed "HTTP/2 peer protocol failure"
+  | .hpack _ => .failed "HTTP/2 header compression failure"
+
 /-- Map one adapter failure onto the runtime-free transport seam. The deadline and cancellation
 failures keep the engine's own values, so a caller distinguishes them from each other and from a
 wire refusal. A TLS or socket detail never carries a request, a header value, or a credential. -/
@@ -72,6 +84,7 @@ def errorOf : TransportStd.Error → TransportError
   | .deadlineExpired => .protocol .deadlineExpired
   | .cancelled => .protocol .cancelled
   | .protocolFailed failure => .protocol failure
+  | .h2 error => h2ErrorOf error
 
 private def startExchange (config : TransportStd.Config) (request : Http.Request) :
     IO (Except TransportError TransportStd.Exchange) := do

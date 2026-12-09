@@ -23,12 +23,12 @@ require blob from "../.."
 /-- The shared HTTP package, pinned by the same `v0.6.0` tag the root `blob` package pins. Naming
 it directly keeps this package's lock portable: a consumer inherits this git pin rather than a
 path into this package's own build directory. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.11.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
 
 /-- The shared LeanIn adapter, pinned by the same `v0.6.0` tag the root package pins. The
 adapter's own `require http from "../.."` resolves to the `http` package pinned above, so both
 share the one HTTP source tree. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.11.0" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0" / "packages/transport-leanin"
 
 /-- The adapter library. Its import root is `BlobTransportLeanin`; the implementation uses the
 `Blob.Transport.Leanin` namespace. The root `Blob` package's `submodules Blob` glob makes a

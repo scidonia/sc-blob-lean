@@ -3,17 +3,28 @@
 
   A descriptor is pure data. It carries the provider's endpoint host pattern, how the SigV4
   scope region is chosen, which addressing styles the provider documents, the authentication
-  scheme, the capability values for `ListBuckets`, multipart upload, presigning, and ACLs, and
-  the material quirks that qualify those values. Resolving a descriptor yields an existing
-  `Blob.S3.Endpoint`, so the request builders in `Blob.S3` consume it without knowing which
-  provider produced it.
+  scheme, the capability values for `ListBuckets`, bucket creation, multipart upload,
+  `UploadPartCopy`, `ListMultipartUploads`, object version listing, presigning, ACLs, object
+  tagging, and multi-object delete, the bucket-retention feature status, and the material
+  quirks that qualify those values. Resolving a descriptor yields an existing `Blob.S3.Endpoint`,
+  so the request builders in `Blob.S3` consume it without knowing which provider produced it.
 
   The capability values are this release's evidence-backed statement, not a claim about what
-  the provider protocol can ever do. `Support.unverified` means the official documentation
-  reviewed for this release does not establish the operation: it is refused and stays visible
-  for a later evidence-backed change. `Support.unsupported` means the provider's S3-compatible
-  API documents that it does not implement the operation. A refusal is typed by provider and
-  operation or address style, and never reports an empty success.
+  the provider protocol can ever do. `Support.unverified` means the available evidence does not
+  establish that this client can issue the operation: either the official documentation
+  reviewed for this release does not establish it, or the request this client builds does not
+  meet a documented requirement. It is refused and stays visible for a later evidence-backed
+  change. `Support.unsupported` means the provider's S3-compatible API does not implement the
+  operation: its documentation says so, or a recorded call was answered with a typed
+  `NotImplemented`. A provider page that merely omits the operation is not that evidence. A
+  refusal is typed by provider and operation or address style, and never reports an empty
+  success.
+
+  `Capabilities.retention` is a provider-feature status rather than an operation this client
+  issues. It records whether the provider's S3-compatible API offers bucket default retention;
+  it does not state that this client can configure, inspect, or enforce a retention policy,
+  because no such request builder exists here. A provider's separate native locking API is
+  outside this status.
 
   Every descriptor uses SigV4 with service scope `s3` and an HTTPS endpoint on the default
   port. GCS's native JSON API, a separate endpoint form, request protocol, and OAuth
@@ -26,32 +37,60 @@
     virtual hosting and path-style requests
     <https://docs.aws.amazon.com/AmazonS3/latest/userguide/VirtualHosting.html>,
     ListBuckets <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>,
+    CreateBucket <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html>,
+    UploadPartCopy <https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html>,
+    ListMultipartUploads
+    <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html>,
     presigned URLs
     <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>,
     Object Ownership
-    <https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html>.
+    <https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html>,
+    ListObjectVersions
+    <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html>, Object
+    Lock <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html>.
   * GCS XML API: request endpoints
     <https://docs.cloud.google.com/storage/docs/request-endpoints>, credential scope
     <https://docs.cloud.google.com/storage/docs/authentication/signatures>, GET Service
-    <https://docs.cloud.google.com/storage/docs/xml-api/get-service>, XML API methods
-    <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>.
+    <https://docs.cloud.google.com/storage/docs/xml-api/get-service>, PUT Bucket creation
+    <https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create>, XML API methods
+    <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>, list multipart
+    uploads <https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-uploads>, multipart
+    uploads <https://cloud.google.com/storage/docs/multipart-uploads>, the XML listing with
+    `versions` <https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-list>, bucket
+    retention <https://docs.cloud.google.com/storage/docs/bucket-lock>,
+    <https://docs.cloud.google.com/storage/docs/using-bucket-lock>, and the migration
+    differences from Amazon S3 <https://cloud.google.com/storage/docs/migrating>.
   * Cloudflare R2: S3 API compatibility <https://developers.cloudflare.com/r2/api/s3/api/>,
-    presigned URLs <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The
+    which lists `ListBuckets`, `CreateBucket`, `UploadPartCopy`, and `ListMultipartUploads` as
+    implemented, presigned URLs
+    <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The
     SigV4 S3 API is distinct from the Bearer-token REST list route
-    <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>.
+    <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>;
+    R2's native bucket locks are a separate Cloudflare API, and the compatibility table records
+    the S3 Object Lock surface as unimplemented.
   * Backblaze B2: S3-compatible API
-    <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>, ACL and
-    presign constraints
+    <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>, whose supported
+    calls include `ListBuckets`, `Create Bucket` (`PUT`), and `List Multipart Uploads`, S3
+    Upload Part Copy <https://www.backblaze.com/apidocs/s3-upload-part-copy>, ACL and presign
+    constraints
     <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>, restricted-key
     `listAllBucketNames` mapping
-    <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
+    <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>,
+    S3 List Object Versions <https://www.backblaze.com/apidocs/s3-list-object-versions>,
+    default bucket retention
+    <https://www.backblaze.com/docs/cloud-storage-object-lock>, and S3 Object Lock
+    <https://www.backblaze.com/docs/cloud-storage-enable-object-lock-with-the-s3-compatible-api>.
   * Hetzner Object Storage: available endpoints
     <https://docs.hetzner.com/storage/object-storage/overview>, S3-compatible tools
     <https://docs.hetzner.com/storage/object-storage/getting-started/using-s3-api-tools/>,
     virtual-host library example
     <https://docs.hetzner.com/storage/object-storage/getting-started/using-libraries/>,
     supported actions and exceptions
-    <https://docs.hetzner.com/storage/object-storage/supported-actions/>.
+    <https://docs.hetzner.com/storage/object-storage/supported-actions/>, which lists bucket
+    `Create`, versioning
+    <https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-versioning/>,
+    and Object Lock retention
+    <https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-object-lock-retention/>.
 -/
 import Blob.S3
 
@@ -128,29 +167,66 @@ inductive Support where
   | supported
   /-- The provider documents the operation with a restriction recorded in `Quirks`. -/
   | limited
-  /-- The provider's S3-compatible API documents that it does not implement the operation. -/
+  /-- The provider's S3-compatible API does not implement the operation: its documentation says
+  so, or a recorded call to the provider was answered with a typed `NotImplemented`. A provider
+  page that merely omits the operation is not this evidence. -/
   | unsupported
-  /-- The available documentation does not establish the operation; this release fails closed. -/
+  /-- The available evidence does not establish that this client can issue the operation: the
+  provider documentation does not establish it, or a documented request requirement is not yet
+  met here. The operation is refused and stays visible for a later evidence-backed change. -/
+  | unverified
+deriving Repr, BEq, DecidableEq
+
+/-- This release's evidence for a provider feature that this client does not issue as an
+operation. `Capabilities.retention` is the bucket-retention case: it records this release's
+evidence about the provider's S3-compatible bucket retention, not that this client can
+configure, inspect, or enforce a retention policy, because no retention request builder exists
+here. A provider's separate native locking API is outside this status. -/
+inductive FeatureSupport where
+  /-- The provider documents S3 Object Lock and bucket default retention. -/
+  | supported
+  /-- The provider documents the feature only under a recorded precondition; the precondition
+  is stated where the value is assigned. -/
+  | limited
+  /-- The provider's S3-compatible API does not implement S3 Object Lock. A separate native
+  locking feature is outside this status. -/
+  | unsupported
+  /-- The available evidence does not establish the provider's behavior. -/
   | unverified
 deriving Repr, BEq, DecidableEq
 
 /-- The reasons a capability or style can be refused. -/
 inductive RefusalReason where
-  /-- The provider documents that the operation is not implemented. -/
+  /-- The provider documents, or a recorded call reported with a typed `NotImplemented`, that
+  the operation is not implemented. -/
   | notImplemented
-  /-- The available documentation does not establish the capability; fail closed. -/
+  /-- The available evidence does not establish that this client can issue the capability;
+  fail closed. -/
   | unverified
 deriving Repr, BEq, DecidableEq
 
 /-- One operation whose provider support is recorded. Bucket and object ACLs are separate
-because providers differ in whether an object ACL is independent of the bucket ACL. -/
+because providers differ in whether an object ACL is independent of the bucket ACL. Object
+tagging is the object `?tagging` subresource read and write; multi-object delete is the
+bucket `POST ?delete` request. `UploadPartCopy` is separate from the multipart lifecycle
+because providers differ in whether a part can be copied from a source object, and a provider
+that supports multipart upload need not support copying into a part. `ListMultipartUploads` is
+the bucket `GET ?uploads` listing of in-progress uploads, separate again because a provider
+that supports the lifecycle need not support listing what is in progress. `ListObjectVersions`
+is the bucket `GET ?versions` listing of object versions and delete markers. -/
 inductive Operation where
   | listBuckets
+  | createBucket
   | multipartUpload
+  | uploadPartCopy
+  | listMultipartUploads
+  | listObjectVersions
   | presignGet
   | presignPut
   | bucketAcl
   | objectAcl
+  | objectTagging
+  | multiObjectDelete
 deriving Repr, BEq, DecidableEq
 
 /-- A typed refusal naming the provider and the capability it will not provide. -/
@@ -159,14 +235,25 @@ inductive Unsupported where
   | addressStyle (provider : Provider) (style : AddressStyle) (reason : RefusalReason)
 deriving Repr, BEq, DecidableEq
 
-/-- The capability values for the operations in scope. -/
+/-- The capability values for the operations in scope, and the provider-feature statuses that
+are not operations this client issues. -/
 structure Capabilities where
   listBuckets : Support := .unverified
+  createBucket : Support := .unverified
   multipartUpload : Support := .unverified
+  uploadPartCopy : Support := .unverified
+  listMultipartUploads : Support := .unverified
+  listObjectVersions : Support := .unverified
   presignGet : Support := .unverified
   presignPut : Support := .unverified
   bucketAcl : Support := .unverified
   objectAcl : Support := .unverified
+  objectTagging : Support := .unverified
+  multiObjectDelete : Support := .unverified
+  /-- Bucket default retention on the provider's S3-compatible API, as a provider feature.
+  There is no retention request builder here, so this value never means the client can
+  configure or enforce it. A provider's separate native locking API is outside this status. -/
+  retention : FeatureSupport := .unverified
 deriving Repr, BEq, DecidableEq
 
 namespace Capabilities
@@ -174,11 +261,17 @@ namespace Capabilities
 /-- Look up one operation's capability. -/
 def support (capabilities : Capabilities) : Operation → Support
   | .listBuckets => capabilities.listBuckets
+  | .createBucket => capabilities.createBucket
   | .multipartUpload => capabilities.multipartUpload
+  | .uploadPartCopy => capabilities.uploadPartCopy
+  | .listMultipartUploads => capabilities.listMultipartUploads
+  | .listObjectVersions => capabilities.listObjectVersions
   | .presignGet => capabilities.presignGet
   | .presignPut => capabilities.presignPut
   | .bucketAcl => capabilities.bucketAcl
   | .objectAcl => capabilities.objectAcl
+  | .objectTagging => capabilities.objectTagging
+  | .multiObjectDelete => capabilities.multiObjectDelete
 
 end Capabilities
 
@@ -343,23 +436,46 @@ addressing are documented
 explicit argument because neither is a universal default. A dotted bucket name addressed
 virtual-hosted over HTTPS can fail the wildcard certificate, so such a caller selects path
 style. `ListBuckets` is supported
-<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>; multipart operations
-are part of the S3 API
-<https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html>. Presigned
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html>, and `CreateBucket`
+is supported <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateBucket.html>;
+multipart operations, including `UploadPartCopy` and `ListMultipartUploads`, are part of the S3
+API <https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html>,
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html>,
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html>. Presigned
 URLs have a seven-day maximum
 <https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html>. ACLs are
 supported by the provider API, but Object Ownership or bucket configuration can disable them,
 so the capability is provider-level only
-<https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html>. -/
+<https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html>. Object
+tagging is supported on general-purpose buckets
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObjectTagging.html>; directory buckets
+are outside this descriptor. `DeleteObjects` is documented
+<https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html>, but a general-purpose
+bucket requires `Content-MD5` on the request, which this client does not add. The capability is
+therefore `.unverified` and the operation fails closed until the client can issue it. The
+`ListObjectVersions` operation returns metadata about all versions and is issued as
+`GET ?versions` <https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html>;
+it is `.supported` for the general-purpose buckets this descriptor covers. Bucket default
+retention and Object Lock are documented
+<https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html>; Object Lock requires
+versioning and is enabled at bucket creation, so `retention` is `.supported` as a provider
+feature. -/
 def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .aws (.parameterized "s3." ".amazonaws.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .supported
+      listMultipartUploads := .supported
+      listObjectVersions := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .supported
-      objectAcl := .supported }
+      objectAcl := .supported
+      objectTagging := .supported
+      multiObjectDelete := .unverified
+      retention := .supported }
     { presignMaxLifetimeSeconds := some 604800
       dottedBucketVirtualHostTlsRisk := true
       aclDependsOnBucketOwnership := true }
@@ -379,20 +495,55 @@ by this descriptor
 <https://docs.cloud.google.com/storage/docs/request-endpoints>,
 <https://docs.cloud.google.com/storage/docs/authentication/signatures>. XML `GET Service`
 lists at most 1,000 buckets
-<https://docs.cloud.google.com/storage/docs/xml-api/get-service>; the XML API ACL methods are
+<https://docs.cloud.google.com/storage/docs/xml-api/get-service>, and a `PUT` request to the
+bucket creates it <https://docs.cloud.google.com/storage/docs/xml-api/put-bucket-create>;
+the XML API ACL methods are
 documented <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>. S3-compatible
 XML multipart uploads interoperate with Amazon S3
 <https://cloud.google.com/storage/docs/multipart-uploads>; signed URLs are usable only through
-XML API endpoints <https://cloud.google.com/storage/docs/access-control/signed-urls>. -/
+XML API endpoints <https://cloud.google.com/storage/docs/access-control/signed-urls>.
+`UploadPartCopy` is `.unsupported`: the XML API does not implement it, Google documents that a
+tool switching from single-part copy to it fails with `NotImplemented`
+<https://cloud.google.com/storage/docs/migrating>, and a live XML API call answered with that
+error code. `ListMultipartUploads` is `.supported`: the XML API documents listing a bucket's
+in-progress multipart uploads
+<https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-uploads>, and the XML multipart
+uploads interoperate with Amazon S3
+<https://cloud.google.com/storage/docs/multipart-uploads>. Object
+tagging is `.unsupported`: the XML API method list has no object-tagging operation, its `tagging`
+parameter is documented for bucket labels, and Cloud Storage states that tags cannot be applied
+to objects <https://docs.cloud.google.com/storage/docs/xml-api/reference-methods>,
+<https://docs.cloud.google.com/storage/docs/xml-api/reference-headers>,
+<https://docs.cloud.google.com/storage/docs/tags-and-labels>. The XML API documents
+multi-object delete through `POST Bucket` with `?delete`
+<https://docs.cloud.google.com/storage/docs/xml-api/post-bucket>, but a live call to the XML
+endpoint is refused. The conflicting evidence leaves the operation `.unverified`, and it fails
+closed rather than claiming either outcome. The XML listing with `versions` returns all object
+versions on a versioned bucket
+<https://docs.cloud.google.com/storage/docs/xml-api/get-bucket-list>, so `ListObjectVersions` is
+`.supported`; the response carries a `VersionId` only in the XML interop format, and this route
+returns the document verbatim rather than claiming a parsed version projection. Bucket
+retention policy and enforcement are documented
+<https://docs.cloud.google.com/storage/docs/bucket-lock>,
+<https://docs.cloud.google.com/storage/docs/using-bucket-lock>, but a live XML `DELETE` of an
+object inside a retained bucket succeeded (issue #13), so the available evidence does not
+establish that retention is enforced on this route and `retention` is `.unverified`. -/
 def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .gcsXml (.fixed "storage.googleapis.com") none .callerSupplied location
     { path := .supported, virtualHosted := .supported, default := none }
     { listBuckets := .limited
+      createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .unsupported
+      listMultipartUploads := .supported
+      listObjectVersions := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .supported
-      objectAcl := .supported }
+      objectAcl := .supported
+      objectTagging := .unsupported
+      multiObjectDelete := .unverified
+      retention := .unverified }
     { listBucketsMaxResults := some 1000
       domainNamedBucketVirtualHostUnsupported := true
       nativeJsonApiSeparateEndpointProtocolAuth := true }
@@ -407,25 +558,47 @@ virtual-hosted (`<bucket>.<account-id>.r2.cloudflarestorage.com/<key>`) and path
 (`<account-id>.r2.cloudflarestorage.com/<bucket>/<key>`) addressing are documented, with
 virtual-hosted the default
 <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. `ListBuckets`, multipart
-upload, and ACL status come from the S3 API compatibility table
-<https://developers.cloudflare.com/r2/api/s3/api/>; GET/PUT presigning uses AWS SigV4
+upload, ACL status, and `CreateBucket` come from the S3 API compatibility table
+<https://developers.cloudflare.com/r2/api/s3/api/>; the table records `UploadPartCopy` and
+`ListMultipartUploads` as implemented, and a live row completed the copy; the table records
+that the ACL and
+Object Lock headers on `CreateBucket` are not implemented, and the bare `PUT` this client
+issues sends none of them. GET/PUT presigning uses AWS SigV4
 <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The separate REST `GET
 /accounts/{account_id}/r2/buckets` route uses an API token/Bearer
 <https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/>.
 Reusing a multipart part number replaces the earlier part, and a failed replacement can lose
 that part <https://developers.cloudflare.com/r2/api/s3/api/>. Form-POST uploads are not
-supported <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. -/
+supported <https://developers.cloudflare.com/r2/api/s3/presigned-urls/>. The compatibility
+table lists `GetObjectTagging`, `PutObjectTagging`, and `DeleteObjectTagging` under
+unimplemented object-level operations, so object tagging is `.unsupported`; `DeleteObjects` is
+implemented and is `.supported`
+<https://developers.cloudflare.com/r2/api/s3/api/>. The compatibility table does not list
+`ListObjectVersions` for either implemented or unimplemented operations, but it does mark the
+bucket-versioning control operations unimplemented, and a recorded call to the S3 endpoint was
+answered with a typed `NotImplemented`; the listing is therefore `.unsupported` from that
+observation rather than from the omission. R2's own bucket locks are a separate Cloudflare API,
+while the S3 Object Lock surface is recorded as unimplemented (the `CreateBucket` Object Lock
+headers included), so `retention` is `.unsupported` for the S3 Object Lock surface; this says
+nothing about the native locking API. -/
 def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
     Except Unsupported Descriptor :=
   build .r2 (.parameterized "" ".r2.cloudflarestorage.com") (some accountId)
     (.default "auto" #["", "us-east-1"]) "auto"
     { path := .supported, virtualHosted := .supported, default := some .virtualHosted }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .supported
+      listMultipartUploads := .supported
+      listObjectVersions := .unsupported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .unsupported
-      objectAcl := .unsupported }
+      objectAcl := .unsupported
+      objectTagging := .unsupported
+      multiObjectDelete := .supported
+      retention := .unsupported }
     { listBucketsDiffersFromRestBearerRoute := true
       reusedMultipartPartReplaces := true
       formPostUploadUnsupported := true }
@@ -438,21 +611,44 @@ supplies the cluster/endpoint region. Matching the SigV4 scope region to the end
 is an **inference** from the endpoint form, not an explicit statement on the cited
 authentication page, so the descriptor's quirk labels it as inferred
 <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>. Path and
-virtual-host addressing are documented. `ListBuckets` is supported, but a restricted
+virtual-host addressing are documented. `Create Bucket` (`PUT`) is listed among the
+supported calls <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>.
+`ListBuckets` is supported, but a restricted
 application key additionally needs the `listAllBucketNames` capability
 <https://www.backblaze.com/docs/cloud-storage-map-iam-policies-and-s3-acls-to-backblaze-b2-access-controls>.
-Multipart upload and GET/PUT presigning are supported; presigned POST is not. ACLs are
-limited to the bucket-level `private`/`public-read` values, and an object ACL is not
-independent of the bucket ACL <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>. -/
+Multipart upload, `List Multipart Uploads`, and GET/PUT presigning are supported; presigned POST
+is not <https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>. S3 Upload Part
+Copy is documented <https://www.backblaze.com/apidocs/s3-upload-part-copy>. ACLs are limited to
+the bucket-level `private`/`public-read` values, and an object ACL is not independent of the
+bucket ACL <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>.
+Object tagging is listed among the unsupported features, so it is `.unsupported`
+<https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>. `Delete Objects` (`POST`) is
+among the supported calls, so multi-object delete is `.supported`
+<https://www.backblaze.com/docs/cloud-storage-call-the-s3-compatible-api>. `GET ...?versions`
+lists object versions with their metadata
+<https://www.backblaze.com/apidocs/s3-list-object-versions>, so `ListObjectVersions` is
+`.supported`. Default bucket retention and S3 Object Lock are documented, with default retention
+requiring Object Lock when the bucket is created
+<https://www.backblaze.com/docs/cloud-storage-object-lock>,
+<https://www.backblaze.com/docs/cloud-storage-enable-object-lock-with-the-s3-compatible-api>,
+so `retention` is `.limited`: Object Lock must be enabled when the bucket is created, and this
+client does not issue that request. -/
 def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .b2 (.parameterized "s3." ".backblazeb2.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .supported
+      listMultipartUploads := .supported
+      listObjectVersions := .supported
       presignGet := .supported
       presignPut := .supported
       bucketAcl := .limited
-      objectAcl := .unsupported }
+      objectAcl := .unsupported
+      objectTagging := .unsupported
+      multiObjectDelete := .supported
+      retention := .limited }
     { listBucketsRestrictedKeyPermission := some "listAllBucketNames"
       formPostUploadUnsupported := true
       bucketAclValues := #["private", "public-read"]
@@ -474,23 +670,50 @@ Multipart upload is supported under the provider's documented limits: up to 5 GB
 supported: the official S3-compatible tools guide lists all buckets through the configured
 keys and endpoint, instructing `mc ls <alias_name>` and `s3cmd ls`
 <https://docs.hetzner.com/storage/object-storage/getting-started/using-s3-api-tools/>.
-Presigning and general ACL operations are **unverified** in the provider's operation
+Bucket `Create` is supported under the documented request limitations, which restrict the
+optional headers and XML body and do not affect the bare `PUT` this client issues
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. Presigning and general
+ACL operations are **unverified** in the provider's operation
 documentation and fail closed
 <https://docs.hetzner.com/storage/object-storage/supported-actions/>. The bucket-creation ACL
 values `private` and `public-read` do not establish a complete ACL API, so they are recorded
 as a creation-only quirk, not as ACL support
-<https://docs.hetzner.com/storage/object-storage/supported-actions/>. -/
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The supported-actions
+page lists `CopyObject` only within the same bucket and does not mention `UploadPartCopy`, so
+that capability is `.unverified`
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The supported-actions
+page does not mention `ListMultipartUploads`, so that capability is `.unverified` and fails
+closed rather than being advertised
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The same page records
+bucket `Tagging` as a notable exception and does not mention object tagging or a
+multi-object delete action. Neither capability is established for objects, so both are
+`.unverified` and fail closed
+<https://docs.hetzner.com/storage/object-storage/supported-actions/>. The versioning guide
+documents listing object versions with `aws s3api list-object-versions`, so
+`ListObjectVersions` is `.supported`
+<https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-versioning/>.
+Default retention is documented, and Object Lock must be enabled at bucket creation
+<https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-object-lock-retention/>,
+so `retention` is `.limited`: Object Lock must be enabled when the bucket is created, and this
+client does not issue that request. -/
 def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
     Except Unsupported Descriptor :=
   build .hetzner (.parameterized "" ".your-objectstorage.com") (some location)
     .callerSupplied location
     { path := .unverified, virtualHosted := .supported, default := some .virtualHosted }
     { listBuckets := .supported
+      createBucket := .supported
       multipartUpload := .supported
+      uploadPartCopy := .unverified
+      listMultipartUploads := .unverified
+      listObjectVersions := .supported
       presignGet := .unverified
       presignPut := .unverified
       bucketAcl := .unverified
-      objectAcl := .unverified }
+      objectAcl := .unverified
+      objectTagging := .unverified
+      multiObjectDelete := .unverified
+      retention := .limited }
     { multipartLimitsApply := true
       bucketCreationAclValues := #["private", "public-read"] }
     style
