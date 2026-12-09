@@ -13,7 +13,8 @@ runtime.
   refinement proof of the primitives.
 - **Transport-agnostic**: operations are generic over `Blob.Transport`, with shipped adapters
   for `Std.Async` (`blob-transport-std`) and LeanIn (`blob-transport-leanin`). The core imports
-  neither runtime.
+  neither runtime. TLS in those adapters comes from `sc-http-lean`'s TLS session, implemented by
+  `sc-tls-lean` as an OpenSSL binding; the blob core and the signing path do not link it.
 - **Kernel-checked invariants**: client-side theorems about canonicalization, signing,
   presigning, and planning are checked by Lean's kernel, with an axiom audit limited to
   `propext`, `Classical.choice`, and `Quot.sound`.
@@ -147,7 +148,8 @@ packages/               Std.Async and LeanIn transport adapters
 - Operations produce `Http.Request` values; signing and response decoding are pure
   transformations.
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities. The
-  adapters own every effect.
+  adapters own every effect, including TLS, which the shipped adapters delegate to
+  `sc-tls-lean`'s OpenSSL binding.
 - An S3 object PUT and a multipart part upload accept either a whole `ByteArray` or a replayable
   body source with a declared length. A source is signed as `UNSIGNED-PAYLOAD` and its declared
   length supplies `Content-Length`; the signer refuses a source without an explicit payload hash
@@ -166,6 +168,10 @@ require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
 `lake-manifest.json` records the peeled commit
 `d58f3c419be5b82794a45f9854973884f56051c0`; the annotated tag object is
 `b7dbbe322f46a56cff6462dab8514259f6152ecb`.
+
+The transport adapters use that package's TLS session, which requires `sc-tls-lean`. That
+project binds OpenSSL; the native link is confined to the adapter and test executables. The blob
+core, `Blob.Crypto`, `Blob.SigV4`, and the Azure signer are pure Lean and link no native crypto.
 
 XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
 `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is
