@@ -8,9 +8,9 @@
   is a pure value transformer: a signature can be computed and checked without a socket, a
   runtime, or a native library.
 
-  This is a spike implementation, written for clarity and checked against the published
-  NIST/RFC vectors. A production module adds the kernel-checked refinement argument described
-  in `SPIKE.md`; the byte-level behavior is already fixed by those vectors.
+  This implementation is written for clarity and checked against the published NIST/RFC
+  vectors. A kernel-checked refinement of the primitive is not part of this release; the
+  byte-level behavior is fixed by those vectors.
 -/
 namespace Blob.Crypto
 

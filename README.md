@@ -7,12 +7,16 @@ runtime.
   and Hetzner Object Storage.
 - **Azure Blob Storage**: a separate backend, because Azure is not S3-compatible. It covers
   Shared Key, service SAS, block blobs, and customer-provided keys.
-- **Pure Lean crypto**: SHA-256, HMAC-SHA256, base64, and SigV4 header signing and presigning.
+- **Pure Lean crypto**: SHA-256, HMAC-SHA256, base64, and SigV4 signing/presigning implemented
+  in this repository, with no native crypto dependency. The primitives are checked against
+  published vectors; the kernel-checked theorems cover the signing and planning relations, not a
+  refinement proof of the primitives.
 - **Transport-agnostic**: operations are generic over `Blob.Transport`, with shipped adapters
   for `Std.Async` (`blob-transport-std`) and LeanIn (`blob-transport-leanin`). The core imports
   neither runtime.
-- **Kernel-checked invariants**: client-side theorems are checked by Lean's kernel, with an
-  axiom audit limited to `propext`, `Classical.choice`, and `Quot.sound`.
+- **Kernel-checked invariants**: client-side theorems about canonicalization, signing,
+  presigning, and planning are checked by Lean's kernel, with an axiom audit limited to
+  `propext`, `Classical.choice`, and `Quot.sound`.
 
 ## Status (v0.1.0)
 
@@ -27,8 +31,9 @@ runtime.
 
 ### Verified
 
-- Pure Lean SHA-256, HMAC-SHA256, and base64; SigV4 header signing and presigning against the
-  published AWS vectors.
+- Pure Lean SHA-256, HMAC-SHA256, and base64 implementations, checked against the published
+  NIST/RFC vectors, and SigV4 signing/presigning against the published AWS vectors. The hash
+  primitive itself has no kernel-checked refinement yet.
 - The repository gate: `lake build`, the vector and request-render checks, both kernel axiom
   audits, and the scripted loopback contract suites.
 - The manual loopback S3 smoke against RustFS: bucket create/list, object put/get/head/delete,
