@@ -1,5 +1,5 @@
 {
-  description = "sc-blob — an S3-compatible blob-storage client for Lean 4";
+  description = "sc-blob-lean — an S3-compatible blob-storage client for Lean 4";
 
   inputs = {
     # nixpkgs tracks `nixos-unstable`; no revision is written here. flake.lock records the
@@ -85,7 +85,7 @@
           # build. The spike has no native dependency; a transport adapter that links the
           # shared TLS session adds its own libraries in its own package.
           devShells.default = pkgs.mkShell {
-            name = "sc-blob";
+            name = "sc-blob-lean";
 
             packages = [
               lean4
@@ -100,7 +100,7 @@
             ];
 
             shellHook = ''
-              printf 'sc-blob: %s\n' "$(lean --version)"
+              printf 'sc-blob-lean: %s\n' "$(lean --version)"
             '';
           };
         };

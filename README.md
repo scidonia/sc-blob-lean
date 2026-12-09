@@ -1,4 +1,4 @@
-# sc-blob
+# sc-blob-lean
 
 A Lean 4 client for S3-compatible object storage, with client-side formal verification.
 
@@ -112,9 +112,9 @@ not yet published). The package does not carry its own XML parser or writer. Mov
 available.
 
 The library is standalone Lean at the blob layer: no Python dependency, no subprocess, and no
-binding to `urlblob`. That project is reference reading only for provider URL patterns and
-range semantics. It also does not depend on `scidonia-cloud-lean`; both clients sit on
-`sc-http-lean`, and shared behavior belongs upstream there.
+binding to a Python blob library. Such an implementation is reference reading only for provider
+URL patterns and range semantics. It also does not depend on the organization's cloud-client
+package; both clients sit on `sc-http-lean`, and shared behavior belongs upstream there.
 
 ## Design constraints
 

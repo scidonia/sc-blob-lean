@@ -69,12 +69,13 @@ The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
 upstream CI churn. XML parsing and the multipart completion writer use that library, not an
 in-tree parser or writer. Move to the tag when it is published.
 
-The library is Lean-only at the blob layer. It must not depend on, invoke, or bind `urlblob` or
-any Python process. Another implementation may be read as evidence for provider URL patterns and
+The library is Lean-only at the blob layer. It must not depend on, invoke, or bind a Python blob
+library or any Python process. Another implementation may be read as evidence for provider URL patterns and
 range semantics, but no runtime, build, or subprocess dependency is permitted.
 
-It also must not depend on `scidonia-cloud-lean`. Blob storage and cloud APIs are independent
-clients over `sc-http-lean`; reading the cloud client for context is fine, importing it is not.
+It also must not depend on the organization's cloud-client package. Blob storage and cloud APIs
+are independent clients over `sc-http-lean`; reading a sibling client for context is fine,
+importing it is not.
 Generic behavior shared by both belongs upstream in `sc-http-lean`, or is implemented here.
 
 ## Format codecs
