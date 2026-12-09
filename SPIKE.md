@@ -9,8 +9,8 @@ and Hetzner Object Storage, with client-side formal verification?
 1. **Signing needs no native crypto.** SigV4 (and Azure SharedKey/SAS) is SHA-256,
    HMAC-SHA256, lowercase hex, and base64. A pure Lean implementation reproduces the published
    AWS vectors exactly, including the S3 presigned-URL example. No OpenSSL bridge is needed.
-2. **`sc-http-lean` is the right base.** The package now pins upstream tag `v0.6.0`, resolved
-   to commit `d3648cf651880d97af92c22ba94886f9bd43c6f9`. This revision carries streamed request
+2. **`sc-http-lean` is the right base.** At spike time the package pinned upstream tag
+   `v0.6.0`, resolved to commit `d3648cf651880d97af92c22ba94886f9bd43c6f9`. This revision carries streamed request
    bodies, connection reuse, and the shared `Http.Time`, authority/target, header-values, and
    encoded-pair helpers, plus the upstream #35 early-response exchange, #40 buffered body
    bound, and #53 early response while a source-backed body is written.
@@ -19,7 +19,7 @@ and Hetzner Object Storage, with client-side formal verification?
    while a `BodySource` supplies bytes. The signer uses `Http.Wire.requestAuthority` so its
    canonical Host matches the wire renderer.
 
-**Pinned upstream state.** Tag `v0.6.0` is annotated: tag object
+**Pinned upstream state at spike time.** Tag `v0.6.0` is annotated: tag object
 `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3` resolves to commit
 `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pinned revision provides `Request.bodySource`,
 replayable `BodySource` and `BodyReader`, `Http.Session`, `Http.Session.Pool`,
@@ -336,8 +336,9 @@ header text), #32 (`TransportStd` connect timeout).
 
 1. **Streaming uploads. Resolved for the object PUT and multipart part upload.**
    `sc-http-lean` v0.6.0 provides `Request.bodySource` with replayable
-   `BodySource`/`BodyReader`; the package is pinned at
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. Those two operations accept either a whole
+   `BodySource`/`BodyReader`; the package was pinned at
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.12.0`,
+   `d58f3c419be5b82794a45f9854973884f56051c0`). Those two operations accept either a whole
    `ByteArray` or a source, while other S3 operations remain whole-body only. A source request
    is signed as `UNSIGNED-PAYLOAD` because the builders never open or hash it, its declared
    length supplies `Content-Length`, and an undeclared length uses ordinary chunked framing
@@ -355,9 +356,11 @@ header text), #32 (`TransportStd` connect timeout).
 4. **Credential providers.** Static keys first; then environment/file; then instance roles,
    workload identity, and Entra. Presigned URLs need no credential at use time, which is a good
    first public surface.
-5. **`sc-http-lean` pin.** `lakefile.lean` requires tag `v0.6.0`; the annotated tag object is
-   `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, and the Lake-generated manifest records
-   `inputRev: v0.6.0` and peeled revision `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The
+5. **`sc-http-lean` pin.** At spike time, `lakefile.lean` required tag `v0.6.0`; the annotated
+   tag object was `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, and the Lake-generated manifest
+   recorded `inputRev: v0.6.0` and peeled revision
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.12.0`
+   (`d58f3c419be5b82794a45f9854973884f56051c0`); this section records the spike-time baseline. The
    earlier `v0.5.0` pin (`8611f026e4fbac3f0a372322662f8e62bf1a7956` →
    `ef92459f3da8972b062351fa286b85f9a1a5b0f4`), the `v0.4.0` pin
    (`b843d56fc1be36d369307204cf60d8d8726250ee` →

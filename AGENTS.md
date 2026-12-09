@@ -53,12 +53,15 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.11.0`, whose manifest revision is
-`d3648cf651880d97af92c22ba94886f9bd43c6f9` (annotated tag object
-`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`). The tag includes the v0.5.1 `sc_tls` v0.3.0 TLS
-change and closes upstream #53, the early response received while a source-backed request body is
-written. A tag or revision change requires re-running the build, the check executable, and the
-axiom probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
+The package pins `sc-http-lean` at tag `v0.12.0`, whose manifest revision is
+`d58f3c419be5b82794a45f9854973884f56051c0` (annotated tag object
+`b7dbbe322f46a56cff6462dab8514259f6152ecb`). The tag keeps the earlier v0.5.1 `sc_tls` v0.3.0
+TLS change and the #53 early-response exchange, and adds one-shot HTTP/2 and TLS post-handshake
+authentication. The blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2
+refusal by class (`unsupported` for a caller request, `failed` for carrier, peer-protocol, and
+header-compression refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure.
+A tag or revision change requires re-running the build, the check executable, and the axiom
+probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
 longer used.
 
 The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit

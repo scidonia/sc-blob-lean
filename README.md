@@ -93,17 +93,18 @@ nix develop path:$PWD -c tests/s3-smoke/run.sh
 
 ## Dependency
 
-The package pins `sc-http-lean` at tag `v0.11.0`:
+The package pins `sc-http-lean` at tag `v0.12.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.11.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
 ```
 
 `lake-manifest.json` records the peeled commit
-`d3648cf651880d97af92c22ba94886f9bd43c6f9`; the annotated tag object is
-`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`. The pin includes the v0.5.1 `sc_tls` v0.3.0 TLS
-change and upstream #53's early-response exchange; the blob client does not adopt the early
-response yet.
+`d58f3c419be5b82794a45f9854973884f56051c0`; the annotated tag object is
+`b7dbbe322f46a56cff6462dab8514259f6152ecb`. The pin keeps the v0.5.1 `sc_tls` v0.3.0 TLS change
+and upstream #53's early-response exchange, and adds one-shot HTTP/2 and TLS post-handshake
+authentication; the blob client does not adopt the early response, HTTP/2, or post-handshake
+authentication yet.
 
 XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
 `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is
@@ -122,7 +123,7 @@ range semantics. It also does not depend on `scidonia-cloud-lean`; both clients 
 - Operations produce `Http.Request` values; signing and decoding are pure transformations.
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities, so
   `Std.Async` and LeanIn adapters live outside the core.
-- `sc-http-lean` v0.11.0 carries request bodies either as a whole `ByteArray` or as a replayable
+- `sc-http-lean` v0.12.0 carries request bodies either as a whole `ByteArray` or as a replayable
   `BodySource` with a declared length. The S3 object PUT (`PutBody`) and multipart part upload
   (`PartBody`) accept either form; other S3 operations remain whole-body only. A whole body is
   digested by the signer, while a source is left unopened and unhashed: its declared length
