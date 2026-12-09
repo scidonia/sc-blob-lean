@@ -1,5 +1,5 @@
 {
-  description = "sc-blob-lean — an S3-compatible blob-storage client for Lean 4";
+  description = "sc-blob-lean — a blob-storage client for Lean 4 with an S3-compatible core and an Azure Blob backend";
 
   inputs = {
     # nixpkgs tracks `nixos-unstable`; no revision is written here. flake.lock records the
