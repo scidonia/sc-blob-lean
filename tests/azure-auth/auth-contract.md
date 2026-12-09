@@ -10,7 +10,7 @@ into a nonzero exit.
 The published strings are Microsoft's, reproduced exactly. Their `Authorization` and signature
 text is reference only because Microsoft does not publish the signing key. Every signature case
 uses the published Azurite emulator key `devstoreaccount1` as a local HMAC-SHA256 key and asserts
-the base64 result of `Blob.Crypto` over the same string. That key is test material, never a live
+the base64 result of `ScCrypto` over the same string. That key is test material, never a live
 credential, and is never printed.
 
 The fixed date is epoch second `1435361952`, whose `Http.Time.rfc1123` spelling is

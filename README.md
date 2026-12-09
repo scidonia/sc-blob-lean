@@ -3,63 +3,59 @@
 A blob-storage client for Lean 4, built on `sc-http-lean` and independent of any particular
 runtime.
 
-- **S3-compatible core**: AWS S3, Google Cloud Storage (XML API), Cloudflare R2, Backblaze B2,
-  and Hetzner Object Storage.
+- **S3-compatible core**: AWS S3 and Google Cloud Storage (XML API), plus other S3-compatible
+  services. The core implements the S3 protocol; it does not certify or promise a specific
+  provider's behavior.
 - **Azure Blob Storage**: a separate backend, because Azure is not S3-compatible. It covers
   Shared Key, service SAS, block blobs, and customer-provided keys.
-- **Pure Lean crypto**: SHA-256, HMAC-SHA256, base64, and SigV4 signing/presigning implemented
-  in this repository, with no native crypto dependency. The primitives are checked against
-  published vectors; the kernel-checked theorems cover the signing and planning relations, not a
-  refinement proof of the primitives.
+- **Crypto**: SHA-256 from OpenSSL through `sc-crypto-ffi`; HMAC-SHA256, lowercase hex, and
+  base64 are Lean. SigV4 signing and presigning are pure value transformations over those.
+- **Kernel-checked invariants**: client-side theorems about canonicalization, signing,
+  presigning, and planning are checked by Lean's kernel, with an axiom audit limited to
+  `propext`, `Classical.choice`, and `Quot.sound`. The theorems do not include a refinement
+  proof of SHA-256.
 - **Transport-agnostic**: operations are generic over `Blob.Transport`, with shipped adapters
   for `Std.Async` (`blob-transport-std`) and LeanIn (`blob-transport-leanin`). The core imports
   neither runtime. TLS in those adapters comes from `sc-http-lean`'s TLS session, implemented by
-  `sc-tls-lean` as an OpenSSL binding; the blob core and the signing path do not link it.
-- **Kernel-checked invariants**: client-side theorems about canonicalization, signing,
-  presigning, and planning are checked by Lean's kernel, with an axiom audit limited to
-  `propext`, `Classical.choice`, and `Quot.sound`.
+  `sc-tls-lean` as an OpenSSL binding.
 
-## Status (v0.1.0)
+## Status (v0.1.1)
 
-| Provider | Protocol | Status |
+| Backend | Protocol | Status |
 | --- | --- | --- |
-| AWS S3 | S3 | Descriptors and request surface; not live-verified in v0.1.0 |
-| Google Cloud Storage | S3-compatible XML | Live-exercised for core operations; CSEK, multi-delete, and retention unverified |
-| Cloudflare R2 | S3-compatible | Live-exercised for core operations |
-| Backblaze B2 | S3-compatible | Descriptors and request surface; not live-verified in v0.1.0 |
-| Hetzner Object Storage | S3-compatible | Descriptors and request surface; not live-verified in v0.1.0 |
+| AWS S3 | S3 | Descriptors and request surface; not live-verified in v0.1.1 |
+| Google Cloud Storage | S3-compatible XML | Live-exercised for core operations; customer-provided keys, multi-object delete, and bucket retention unverified |
+| Other S3-compatible services | S3 | Used as live test targets; no compatibility promise |
 | Azure Blob Storage | Native Azure REST | Live-exercised for blobs, containers, listing, SAS, and customer-provided keys |
 
 ### Verified
 
-- Pure Lean SHA-256, HMAC-SHA256, and base64 implementations, checked against the published
-  NIST/RFC vectors, and SigV4 signing/presigning against the published AWS vectors. The hash
-  primitive itself has no kernel-checked refinement yet.
+- SHA-256 from OpenSSL and the Lean HMAC-SHA256, hex, and base64 implementations, checked
+  against the published NIST/RFC vectors; SigV4 signing and presigning checked against the
+  published AWS vectors.
 - The repository gate: `lake build`, the vector and request-render checks, both kernel axiom
-  audits, and the scripted loopback contract suites.
+  audits, the IAM vector, and the scripted loopback contract suites.
 - The manual loopback S3 smoke against RustFS: bucket create/list, object put/get/head/delete,
   prefix listing, multipart upload/complete/read, and presigned GET/PUT including an elapsed-link
   refusal (16/16 rows).
-- Manual live exercises with real credentials: GCS XML and Cloudflare R2 for objects,
-  listings, multipart, presigning, missing-key codes, tag and ACL refusal behavior, and
-  region-scope behavior; Azure for blobs, containers, versioned listing, Shared Key, service SAS,
-  delete-missing mapping, customer-provided keys (PUT/GET), and retention/immutability
-  observations.
+- Manual live exercises with real credentials against Google Cloud Storage, Azure Blob Storage,
+  and additional S3-compatible services: objects, listings, multipart, presigning, missing-key
+  codes, tag and ACL refusal behavior, region-scope behavior, SAS, customer-provided keys, and
+  retention observations. The additional services are test targets, not compatibility claims.
 
 ### Not verified
 
-- AWS, Backblaze B2, and Hetzner have no live runs in v0.1.0. Capability values the provider
-  documentation does not establish remain `unverified`.
-- GCS customer-provided keys are `unverified`: the signature-valid PUT returns a generic 400
-  `ExcessHeaderValues`, which establishes neither support nor refusal. Azure customer-provided
-  keys are supported and verified.
-- GCS multi-object delete is `unverified`; the provider refuses the documented request. R2 and B2
-  are declared `supported`. R2's latest live attempt returned an authorization error on the
-  supplied token, so that path is not re-verified here. AWS multi-object delete is `unverified`
-  because the documented request needs a checksum header this client does not add.
-- GCS bucket retention is an `unverified` provider-feature status: the policy is visible, but the
-  S3 XML delete is not refused. Azure retention was observed working. Retention is a feature
-  fact, not an operation this client issues.
+- AWS S3 has descriptors and request surface but no live runs in v0.1.1.
+- Google Cloud Storage customer-provided keys are `unverified`: the signature-valid PUT returns
+  a generic 400 `ExcessHeaderValues`, which establishes neither support nor refusal. Azure
+  customer-provided keys are supported and verified.
+- Google Cloud Storage multi-object delete is `unverified`; the service refuses the documented
+  request. AWS multi-object delete is `unverified` because the documented request needs a
+  checksum header this client does not add. Other S3-compatible services vary; capability values
+  record what was observed.
+- Google Cloud Storage bucket retention is an `unverified` provider-feature status: the policy
+  is visible, but the S3 XML delete is not refused. Azure retention was observed working.
+  Retention is a feature fact, not an operation this client issues.
 - The adapters carry HTTP/1.1. `sc-http-lean` also provides one-shot HTTP/2 and TLS
   post-handshake authentication, which this library does not use yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
@@ -69,12 +65,12 @@ runtime.
 
 - **Objects**: put (whole or replayable source body), get with a live body stream, head, delete;
   caller-supplied `Content-MD5` and `If-None-Match` on PUT.
-- **Listings**: prefix, delimiter, continuation tokens, and version listing on S3 providers;
-  Azure blob listing with version fields.
+- **Listings**: prefix, delimiter, continuation tokens, and version listing on S3-compatible
+  services; Azure blob listing with version fields.
 - **Multipart**: create, upload, complete, abort, and list parts; upload part copy; list
-  multipart uploads. Operations that not every provider implements are descriptor-gated.
+  multipart uploads. Operations that a service does not implement are descriptor-gated.
 - **Presigned URLs**: presigned GET and PUT with an explicit instant and lifetime.
-- **Tags, ACLs, and multi-object delete**: descriptor-gated, with typed refusals where a provider
+- **Tags, ACLs, and multi-object delete**: descriptor-gated, with typed refusals where a service
   does not support the operation.
 - **Azure**: containers and blobs, block upload, listing with versions, Shared Key and service
   SAS authentication, and customer-provided keys over HTTPS.
@@ -107,14 +103,24 @@ nix develop path:$PWD -c tests/s3-smoke/run.sh
 Depend on the library from a Lake package:
 
 ```lean
-require blob from git "https://github.com/scidonia/sc-blob-lean.git" @ "v0.1.0"
+require blob from git "https://github.com/scidonia/sc-blob-lean.git" @ "v0.1.1"
 
 -- One transport adapter, in the package that runs the client:
-require «blob-transport-std» from git "https://github.com/scidonia/sc-blob-lean.git" @ "v0.1.0" / "packages/transport-std"
+require «blob-transport-std» from git "https://github.com/scidonia/sc-blob-lean.git" @ "v0.1.1" / "packages/transport-std"
 ```
 
 Use `packages/transport-leanin` instead of `packages/transport-std` for the LeanIn adapter. The
 core package itself imports no adapter.
+
+Signing uses SHA-256 from `sc-crypto-ffi`, so every executable that links the library adds the
+OpenSSL library. The bridge archive is linked automatically through the dependency; only the
+native library argument is explicit:
+
+```lean
+lean_exe my-app where
+  root := `Main
+  moreLinkArgs := #["-lcrypto"]
+```
 
 The compiled `examples/s3` and `examples/azure` packages show the wiring: a facade conformance
 check, a loopback PUT/GET/LIST round trip, rendered presigned links, and the Azure facade route.
@@ -128,7 +134,6 @@ nix develop path:$PWD -c examples/s3/run.sh
 ## Modules
 
 ```text
-Blob/Crypto.lean        SHA-256, HMAC-SHA256, hex, base64
 Blob/SigV4.lean         canonical request, header signing, presigning
 Blob/Provider.lean      provider descriptors: endpoint, capability values, feature status
 Blob/Transport.lean     buffered/streaming transport seam and signing client
@@ -141,10 +146,14 @@ Blob/Proof/             kernel-checked invariants and axiom-audited theorems
 packages/               Std.Async and LeanIn transport adapters
 ```
 
+The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
+`sc-crypto-ffi` dependency.
+
 ## Design constraints
 
-- The core is pure: no `IO`, socket, clock, randomness, or TLS. A clock is an effect supplied by
-  the caller through the signing client.
+- The core is runtime-agnostic: no socket, clock, randomness, or TLS. A clock is an effect
+  supplied by the caller through the signing client. SHA-256 is an FFI call supplied by
+  `sc-crypto-ffi`, so an executable that signs links OpenSSL; HMAC, hex, and base64 are Lean.
 - Operations produce `Http.Request` values; signing and response decoding are pure
   transformations.
 - The only runtime seam is `Blob.Transport`, with `buffered` and `streaming` capabilities. The
@@ -169,9 +178,19 @@ require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
 `d58f3c419be5b82794a45f9854973884f56051c0`; the annotated tag object is
 `b7dbbe322f46a56cff6462dab8514259f6152ecb`.
 
-The transport adapters use that package's TLS session, which requires `sc-tls-lean`. That
-project binds OpenSSL; the native link is confined to the adapter and test executables. The blob
-core, `Blob.Crypto`, `Blob.SigV4`, and the Azure signer are pure Lean and link no native crypto.
+It also pins `sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`:
+
+```lean
+require «sc-crypto-ffi» from git "https://github.com/scidonia/sc-crypto-lean.git" @ "v0.1.0" / "packages/sc-crypto-ffi"
+```
+
+That package supplies SHA-256 through OpenSSL; HMAC-SHA256, hex, and base64 are Lean. Its
+sibling `sc-crypto-pure` has the same API with a pure-Lean SHA-256 and can replace it, but it is
+not a dependency of this release.
+
+The transport adapters use `sc-http-lean`'s TLS session, which requires `sc-tls-lean`. That
+project also binds OpenSSL. Both native links are confined to executables, not the library's
+Lean code; every executable that signs or uses TLS adds `-lcrypto`.
 
 XML parsing and the multipart completion writer use `scidonia/lexpat`, pinned at the
 `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0` tag is

@@ -21,7 +21,7 @@
 import Http.Value
 import Http.Wire
 import Http.Time
-import Blob.Crypto
+import ScCrypto
 
 namespace Blob.SigV4
 
@@ -435,18 +435,18 @@ private because the derived key is as sensitive as the secret it comes from; `si
 public operation that consumes it. -/
 private def signingKey (secretAccessKey date region service : String) : ByteArray :=
   let k0 := ("AWS4" ++ secretAccessKey).toUTF8
-  let k1 := Crypto.hmacSha256 k0 date.toUTF8
-  let k2 := Crypto.hmacSha256 k1 region.toUTF8
-  let k3 := Crypto.hmacSha256 k2 service.toUTF8
-  Crypto.hmacSha256 k3 "aws4_request".toUTF8
+  let k1 := ScCrypto.hmacSha256 k0 date.toUTF8
+  let k2 := ScCrypto.hmacSha256 k1 region.toUTF8
+  let k3 := ScCrypto.hmacSha256 k2 service.toUTF8
+  ScCrypto.hmacSha256 k3 "aws4_request".toUTF8
 
 /-- Sign a canonical request and return the lowercase hex signature. -/
 def signature (credentials : Credentials) (timestamp : Timestamp) (region service
     canonicalRequestText : String) : String :=
-  let requestHash := Crypto.sha256Hex canonicalRequestText.toUTF8
+  let requestHash := ScCrypto.sha256Hex canonicalRequestText.toUTF8
   let toSign := stringToSign timestamp region service requestHash
   let key := signingKey credentials.secretAccessKey timestamp.date region service
-  Crypto.hexLower (Crypto.hmacSha256 key toSign.toUTF8)
+  ScCrypto.hexLower (ScCrypto.hmacSha256 key toSign.toUTF8)
 
 /-- The `Authorization` header value. -/
 def authorization (credentials : Credentials) (timestamp : Timestamp) (region service
@@ -513,7 +513,7 @@ def signRequest (input : Input) : Except String Http.Request := do
           | some _ =>
               throw "a source-backed request must supply payloadHash or select unsignedPayload; \
                 the signer does not open the body source"
-          | none => pure (Crypto.sha256Hex input.request.body)
+          | none => pure (ScCrypto.sha256Hex input.request.body)
   let pairs ← queryPairs input.request.url.query
   let mut signedPairs : Array (String × String) := #[("host", authority input.request.url)]
   for header in input.request.headers do

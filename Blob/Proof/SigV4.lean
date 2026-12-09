@@ -1,5 +1,5 @@
 import Http.Value
-import Blob.Crypto
+import ScCrypto
 import Blob.SigV4
 import Blob.S3
 import Blob.S3.Presign
@@ -27,19 +27,19 @@ example :
 theorem signature_hmac_derivation (credentials : Blob.SigV4.Credentials)
     (timestamp : Blob.SigV4.Timestamp) (region service canonicalRequestText : String) :
     (Blob.SigV4.signature credentials timestamp region service canonicalRequestText =
-      Blob.Crypto.hexLower
-        (Blob.Crypto.hmacSha256
-          (Blob.Crypto.hmacSha256
-            (Blob.Crypto.hmacSha256
-              (Blob.Crypto.hmacSha256
-                (Blob.Crypto.hmacSha256
+      ScCrypto.hexLower
+        (ScCrypto.hmacSha256
+          (ScCrypto.hmacSha256
+            (ScCrypto.hmacSha256
+              (ScCrypto.hmacSha256
+                (ScCrypto.hmacSha256
                   ("AWS4" ++ credentials.secretAccessKey).toUTF8
                   timestamp.date.toUTF8)
                 region.toUTF8)
               service.toUTF8)
             "aws4_request".toUTF8)
           (Blob.SigV4.stringToSign timestamp region service
-            (Blob.Crypto.sha256Hex canonicalRequestText.toUTF8)).toUTF8)) ∧
+            (ScCrypto.sha256Hex canonicalRequestText.toUTF8)).toUTF8)) ∧
     (∀ (credentials₁ credentials₂ : Blob.SigV4.Credentials),
       credentials₁.secretAccessKey = credentials₂.secretAccessKey →
       credentials₁.accessKeyId ≠ credentials₂.accessKeyId →
@@ -59,7 +59,7 @@ example :
       ("content-type:application/x-www-form-urlencoded; charset=utf-8\n" ++
         "host:iam.amazonaws.com\n" ++ "x-amz-date:20150830T123600Z\n")
       "content-type;host;x-amz-date"
-      (Blob.Crypto.sha256Hex ByteArray.empty)
+      (ScCrypto.sha256Hex ByteArray.empty)
     let credentials₁ : Blob.SigV4.Credentials :=
       { accessKeyId := "AKIDEXAMPLE", secretAccessKey := secret, sessionToken := none }
     let credentials₂ : Blob.SigV4.Credentials :=
@@ -79,7 +79,7 @@ example :
       ("content-type:application/x-www-form-urlencoded; charset=utf-8\n" ++
         "host:iam.amazonaws.com\n" ++ "x-amz-date:20150830T123600Z\n")
       "content-type;host;x-amz-date"
-      (Blob.Crypto.sha256Hex ByteArray.empty))).2
+      (ScCrypto.sha256Hex ByteArray.empty))).2
     { accessKeyId := "AKIDEXAMPLE"
       secretAccessKey := "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
       sessionToken := none }
@@ -401,7 +401,7 @@ example :
       ("content-type:application/x-www-form-urlencoded; charset=utf-8\n" ++
         "host:iam.amazonaws.com\n" ++ "x-amz-date:20150830T123600Z\n")
       "content-type;host;x-amz-date"
-      (Blob.Crypto.sha256Hex ByteArray.empty)
+      (ScCrypto.sha256Hex ByteArray.empty)
     Blob.SigV4.signature credentials timestamp "us-east-1" "iam" canonical =
       Blob.SigV4.signature credentials timestamp "us-east-1" "iam" canonical := by
   exact signature_deterministic
@@ -417,12 +417,12 @@ example :
       ("content-type:application/x-www-form-urlencoded; charset=utf-8\n" ++
         "host:iam.amazonaws.com\n" ++ "x-amz-date:20150830T123600Z\n")
       "content-type;host;x-amz-date"
-      (Blob.Crypto.sha256Hex ByteArray.empty))
+      (ScCrypto.sha256Hex ByteArray.empty))
     (Blob.SigV4.canonicalRequest "GET" "/" "Action=ListUsers&Version=2010-05-08"
       ("content-type:application/x-www-form-urlencoded; charset=utf-8\n" ++
         "host:iam.amazonaws.com\n" ++ "x-amz-date:20150830T123600Z\n")
       "content-type;host;x-amz-date"
-      (Blob.Crypto.sha256Hex ByteArray.empty))
+      (ScCrypto.sha256Hex ByteArray.empty))
     rfl rfl rfl rfl rfl
 
 theorem sigv4Presign_exact (input : Blob.SigV4.PresignInput)
@@ -1030,7 +1030,7 @@ private def signRequestMirror (input : Input) : Except String Http.Request := do
           | some _ =>
               throw "a source-backed request must supply payloadHash or select unsignedPayload; \
                 the signer does not open the body source"
-          | none => pure (Blob.Crypto.sha256Hex input.request.body)
+          | none => pure (ScCrypto.sha256Hex input.request.body)
   let pairs ← queryPairs input.request.url.query
   let mut signedPairs : Array (String × String) := #[("host", authority input.request.url)]
   for header in input.request.headers do
@@ -1060,12 +1060,12 @@ private def signRequestMirror (input : Input) : Except String Http.Request := do
 end
 
 /-- The lowercase hexadecimal digit at `n`, mirrored from the private helper inside
-`Blob.Crypto.hexLower` so this file can prove the signer's generated `Authorization` value is a
+`ScCrypto.hexLower` so this file can prove the signer's generated `Authorization` value is a
 valid header value. The mirror is a non-theorem definition and is not exported. -/
 private def hexDigitProof (n : Nat) : Char :=
   if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
 
-/-- A proof-local transcription of `Blob.Crypto.hexLower`. `hexLowerProof_eq` below checks it
+/-- A proof-local transcription of `ScCrypto.hexLower`. `hexLowerProof_eq` below checks it
 equal to the public hash formatter by `rfl`, so the character-safety argument covers the string
 the signer actually validates. -/
 private def hexLowerProof (bytes : ByteArray) : String := Id.run do
@@ -1088,7 +1088,7 @@ theorem signRequest_authorization_exact (input : Blob.SigV4.Input)
           else
             match input.request.bodySource with
             | some _ => False
-            | none => payloadHash = Blob.Crypto.sha256Hex input.request.body)
+            | none => payloadHash = ScCrypto.sha256Hex input.request.body)
     (hNoAuthorization :
       ∀ header ∈ input.request.headers.toList,
         header.name.toLower ≠ "authorization")
@@ -1400,7 +1400,7 @@ theorem signRequest_authorization_exact (input : Blob.SigV4.Input)
           else
             match input.request.bodySource with
             | some _ => False
-            | none => payloadHash = Blob.Crypto.sha256Hex input.request.body) →
+            | none => payloadHash = ScCrypto.sha256Hex input.request.body) →
       signRequestMirror input = .ok result →
       tail input payloadHash = .ok result := by
     intro input payloadHash result hPayload h
@@ -1423,7 +1423,7 @@ theorem signRequest_authorization_exact (input : Blob.SigV4.Input)
         · rw [hs] at h hPayload
           dsimp only at h hPayload
           rcases bind_ok_inv
-            (pure (Blob.Crypto.sha256Hex input.request.body) : Except String String) _ h with
+            (pure (ScCrypto.sha256Hex input.request.body) : Except String String) _ h with
             ⟨ph, hph, h1⟩
           cases hph
           rw [← hPayload] at h1
@@ -1730,7 +1730,7 @@ example :
     decide
   have hSig : signatureText.toList.all Http.isFieldValueChar = true := by
     unfold signatureText Blob.SigV4.signature
-    rw [show Blob.Crypto.hexLower = hexLowerProof from rfl]
+    rw [show ScCrypto.hexLower = hexLowerProof from rfl]
     exact hexLowerProof_safe _
   have hAuthSafe : authorizationText.toList.all Http.isFieldValueChar = true := by
     unfold authorizationText

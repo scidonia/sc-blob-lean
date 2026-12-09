@@ -14,7 +14,7 @@ plain `lake build` compiles the library and its theorems only.
 -/
 
 package blob where
-  version := v!"0.1.0"
+  version := v!"0.1.1"
   description := "A blob-storage client for Lean 4 with an S3-compatible core and an Azure Blob backend."
   keywords := #["s3", "blob", "object-storage", "sigv4"]
   license := "Apache-2.0"
@@ -26,6 +26,11 @@ and the clock-free UTC time spellings. The pin is the `v0.6.0` tag, which carrie
 early-response exchange and the `sc_tls` v0.3.0 TLS change; `lake-manifest.json` records the
 commit the tag resolves to. -/
 require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
+
+/-- SHA-256, HMAC-SHA256, lowercase hex, and base64. The FFI package supplies SHA-256 through
+OpenSSL; HMAC, hex, and base64 are Lean. Its pure sibling is not a dependency. Executables that
+link this package add `-lcrypto`. -/
+require «sc-crypto-ffi» from git "https://github.com/scidonia/sc-crypto-lean.git" @ "v0.1.0" / "packages/sc-crypto-ffi"
 
 /-- XML 1.0 parsing and writing for untrusted input, used by the S3 response decoders and the
 multipart completion writer. Pinned to the `dag/xml-writer` branch commit; the `v0.1.0` tag is
@@ -43,3 +48,11 @@ render checks. Built and run by name. -/
 lean_exe «blob-spike-check» where
   root := `SpikeCheck
   srcDir := "check"
+  moreLinkArgs := #["-lcrypto"]
+
+/-- The published SigV4 IAM vector, linked as an executable because the signer's SHA-256 comes
+from OpenSSL. Built and run by name. -/
+lean_exe «iam-vector-check» where
+  root := `IAMVector
+  srcDir := "tests/proof-sigv4"
+  moreLinkArgs := #["-lcrypto"]

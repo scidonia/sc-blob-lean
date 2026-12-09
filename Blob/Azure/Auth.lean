@@ -17,7 +17,7 @@
 -/
 import Http.Value
 import Http.Time
-import Blob.Crypto
+import ScCrypto
 
 namespace Blob.Azure.Auth
 
@@ -340,8 +340,8 @@ def signSharedKey (input : SharedKeyInput) : Except String SignedRequest := do
   let toSign ← sharedKeyStringToSign input
   let date ← signedDate input.epochSeconds
   let signature :=
-    Blob.Crypto.base64
-      (Blob.Crypto.hmacSha256 (SecretKey.toBytes input.credentials.accountKey)
+    ScCrypto.base64
+      (ScCrypto.hmacSha256 (SecretKey.toBytes input.credentials.accountKey)
         toSign.toUTF8)
   let authorization :=
     "SharedKey " ++ input.credentials.accountName ++ ":" ++ signature
@@ -371,8 +371,8 @@ def serviceSasStringToSign (input : ServiceSasInput) : Except String String := d
 def serviceSasSignature (input : ServiceSasInput) : Except String Signature := do
   let toSign ← serviceSasStringToSign input
   pure (Signature.ofBase64
-    (Blob.Crypto.base64
-      (Blob.Crypto.hmacSha256 (SecretKey.toBytes input.credentials.accountKey)
+    (ScCrypto.base64
+      (ScCrypto.hmacSha256 (SecretKey.toBytes input.credentials.accountKey)
         toSign.toUTF8)))
 
 end Blob.Azure.Auth

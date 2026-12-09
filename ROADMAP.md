@@ -90,7 +90,7 @@ facade. B15 adds new files only and changes no S3 surface.
 | --- | --- | --- | --- |
 | `S3Base` | B0 | `Blob/S3.lean` | B4, B6, B7, B8, B9, B11, B14 |
 | `SigV4` | B0 | `Blob/SigV4.lean` | B4, B5, B6, B7, B10 |
-| `Crypto` | B0 | `Blob/Crypto.lean` | B12 |
+| `Crypto` | B0 | `ScCrypto` (`sc-crypto-ffi`) | B12 |
 | `HttpTransport` | B0 | `Blob/Transport.lean` | B3, B4, B5, B6, B8, B13, B14 |
 | `Time` | upstream `sc-http-lean` | `Http.Time` | B7, B12 |
 | `XmlCodec` | B2 | `Blob/Xml.lean` | B5, B6, B13 |

@@ -62,7 +62,7 @@ patterns and range semantics; none of its code runs as part of this library.
 
 | Path | What it establishes |
 | --- | --- |
-| `Blob/Crypto.lean` | SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), lowercase hex, base64 (RFC 4648), in pure Lean. |
+| `ScCrypto` (`sc-crypto-ffi`) | SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), lowercase hex, base64 (RFC 4648), in pure Lean. |
 | `Blob/SigV4.lean` | AWS UriEncode, canonical query, canonical headers, canonical request, string to sign, signing key, header signing, presigning. One kernel-checked invariant. |
 | `Blob/S3.lean` | Endpoint model, bucket/object URLs (path-style and virtual-host), and request builders for get/head/put/delete/list/list-buckets/create/upload-part/complete/abort. |
 | `Blob/Transport.lean` | The runtime capability (`buffered` and `streaming`), and a signing client whose clock is an effect. |

@@ -11,7 +11,7 @@
   opaque carrier, so no accessor returns the octets and `Repr` names only the value. `headers`
   is the deliberate wire output.
 -/
-import Blob.Crypto
+import ScCrypto
 
 namespace Blob.Azure.Csek
 
@@ -51,8 +51,8 @@ SHA-256 digest, and the algorithm name. The digest is computed from the key octe
 matches the key sent beside it. This is wire output and carries key material. -/
 def headers (key : CustomerProvidedKey) : Array (String × String) :=
   let bytes := toBytes key
-  #[ ("x-ms-encryption-key", Blob.Crypto.base64 bytes),
-     ("x-ms-encryption-key-sha256", Blob.Crypto.base64 (Blob.Crypto.sha256 bytes)),
+  #[ ("x-ms-encryption-key", ScCrypto.base64 bytes),
+     ("x-ms-encryption-key-sha256", ScCrypto.base64 (ScCrypto.sha256 bytes)),
      ("x-ms-encryption-algorithm", algorithm) ]
 
 end CustomerProvidedKey

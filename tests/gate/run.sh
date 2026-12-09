@@ -15,7 +15,8 @@ lake exe blob-spike-check
 
 bash tests/proof-plan/run-axiom-audit.sh
 lake env lean tests/proof-sigv4/AxiomAudit.lean
-lake env lean tests/proof-sigv4/IAMVector.lean
+lake build iam-vector-check >/dev/null
+lake exe iam-vector-check
 
 for suite in tests/{azure-auth,azure,driver,provider,s3-list,s3-multipart,s3-object,transport,xml}/run.sh; do
   if [[ $suite == tests/driver/run.sh ]]; then

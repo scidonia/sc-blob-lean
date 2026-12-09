@@ -69,30 +69,30 @@ def main : IO Unit := do
       IO.println s!"FAIL {name}"
 
   -- SHA-256
-  check "sha256-empty" <| Crypto.sha256Hex ByteArray.empty ==
+  check "sha256-empty" <| ScCrypto.sha256Hex ByteArray.empty ==
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-  check "sha256-abc" <| Crypto.sha256Hex "abc".toUTF8 ==
+  check "sha256-abc" <| ScCrypto.sha256Hex "abc".toUTF8 ==
     "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-  check "sha256-two-block" <| Crypto.sha256Hex
+  check "sha256-two-block" <| ScCrypto.sha256Hex
       "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".toUTF8 ==
     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 
   -- HMAC-SHA256 (RFC 4231)
-  check "hmac-rfc4231-1" <| Crypto.hexLower
-      (Crypto.hmacSha256 (repeatByte 20 0x0b) "Hi There".toUTF8) ==
+  check "hmac-rfc4231-1" <| ScCrypto.hexLower
+      (ScCrypto.hmacSha256 (repeatByte 20 0x0b) "Hi There".toUTF8) ==
     "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
-  check "hmac-rfc4231-2" <| Crypto.hexLower
-      (Crypto.hmacSha256 "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) ==
+  check "hmac-rfc4231-2" <| ScCrypto.hexLower
+      (ScCrypto.hmacSha256 "Jefe".toUTF8 "what do ya want for nothing?".toUTF8) ==
     "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
 
   -- Base64 (RFC 4648)
-  check "base64-empty" <| Crypto.base64 ByteArray.empty == ""
-  check "base64-f" <| Crypto.base64 "f".toUTF8 == "Zg=="
-  check "base64-fo" <| Crypto.base64 "fo".toUTF8 == "Zm8="
-  check "base64-foo" <| Crypto.base64 "foo".toUTF8 == "Zm9v"
-  check "base64-foob" <| Crypto.base64 "foob".toUTF8 == "Zm9vYg=="
-  check "base64-fooba" <| Crypto.base64 "fooba".toUTF8 == "Zm9vYmE="
-  check "base64-foobar" <| Crypto.base64 "foobar".toUTF8 == "Zm9vYmFy"
+  check "base64-empty" <| ScCrypto.base64 ByteArray.empty == ""
+  check "base64-f" <| ScCrypto.base64 "f".toUTF8 == "Zg=="
+  check "base64-fo" <| ScCrypto.base64 "fo".toUTF8 == "Zm8="
+  check "base64-foo" <| ScCrypto.base64 "foo".toUTF8 == "Zm9v"
+  check "base64-foob" <| ScCrypto.base64 "foob".toUTF8 == "Zm9vYg=="
+  check "base64-fooba" <| ScCrypto.base64 "fooba".toUTF8 == "Zm9vYmE="
+  check "base64-foobar" <| ScCrypto.base64 "foobar".toUTF8 == "Zm9vYmFy"
 
   -- Canonical query
   check "canonical-query-sorted" <|
@@ -115,8 +115,8 @@ def main : IO Unit := do
       "host:iam.amazonaws.com\n" ++ "x-amz-date:20150830T123600Z\n"
   let canonical := SigV4.canonicalRequest "GET" "/"
     "Action=ListUsers&Version=2010-05-08" headersBlock signed
-    (Crypto.sha256Hex ByteArray.empty)
-  check "sigv4-iam-canonical-request-hash" <| Crypto.sha256Hex canonical.toUTF8 ==
+    (ScCrypto.sha256Hex ByteArray.empty)
+  check "sigv4-iam-canonical-request-hash" <| ScCrypto.sha256Hex canonical.toUTF8 ==
     "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
   let iamSignature := SigV4.signature credentials timestamp "us-east-1" "iam" canonical
   check "sigv4-iam-signature" <| iamSignature ==
@@ -192,7 +192,7 @@ def main : IO Unit := do
               head.contains "Content-Length: 5\r\n"
           check "s3-put-payload-hash" <|
             headerValue? signedRequest "x-amz-content-sha256" ==
-              some (Crypto.sha256Hex "hello".toUTF8)
+              some (ScCrypto.sha256Hex "hello".toUTF8)
 
   -- A source-backed request with neither a payload hash nor `unsignedPayload` is refused: the
   -- signer does not open the source, so it cannot digest bytes it never read. The whole-body
@@ -224,7 +224,7 @@ def main : IO Unit := do
 
   -- A source-backed request that names the digest of the bytes it will stream signs exactly that
   -- hash, and the canonical `Host` is the rendered DNS authority.
-  let sourceHash : String := Crypto.sha256Hex sourcePiece
+  let sourceHash : String := ScCrypto.sha256Hex sourcePiece
   match SigV4.signRequest {
       request := sourceRequest
       credentials
@@ -271,7 +271,7 @@ def main : IO Unit := do
     { scheme := "https", host := "2001:db8::1", port := some 9000,
       path := "/my-bucket/dir/a%20b.txt" }
   let ipv6Body : ByteArray := "hello".toUTF8
-  let ipv6PayloadHash : String := Crypto.sha256Hex ipv6Body
+  let ipv6PayloadHash : String := ScCrypto.sha256Hex ipv6Body
   let ipv6Request : Http.Request := { method := .put, url := ipv6Url, body := ipv6Body }
   match SigV4.signRequest {
       request := ipv6Request

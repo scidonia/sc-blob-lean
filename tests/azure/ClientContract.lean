@@ -34,7 +34,7 @@
 import Blob.Azure.Client
 import Blob.Azure.Facade
 import Blob.Azure.Auth
-import Blob.Crypto
+import ScCrypto
 import Http.Time
 import BlobTransportStd
 
@@ -1851,11 +1851,11 @@ private def csekKeyBytes : ByteArray := csekKeyText.toUTF8
 
 /-- The base64 key text a customer-provided-key header carries, derived from the octets so the
 expected request and the fixture cannot disagree. -/
-private def csekBase64Key : String := Blob.Crypto.base64 csekKeyBytes
+private def csekBase64Key : String := ScCrypto.base64 csekKeyBytes
 
 /-- The base64 SHA-256 digest a customer-provided-key header carries, derived from the same
 octets. -/
-private def csekBase64Digest : String := Blob.Crypto.base64 (Blob.Crypto.sha256 csekKeyBytes)
+private def csekBase64Digest : String := ScCrypto.base64 (ScCrypto.sha256 csekKeyBytes)
 
 /-- The three `x-ms-encryption-*` headers a request for this key carries. -/
 private def csekHeaders : Array (String × String) :=

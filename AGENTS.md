@@ -23,9 +23,10 @@ the two ran.
   `lake build blob-spike-check && lake exe blob-spike-check`.
 - A check prints one `PASS` or `FAIL` line per case and exits nonzero on a mismatch. A case that
   silently skips is a defect.
-- Crypto and signing use published vectors (FIPS 180-4, RFC 4231, RFC 4648, AWS SigV4 examples).
-  Provider behavior uses a scripted loopback peer. No check depends on a live cloud service, a
-  language model, or the public network.
+- Crypto and signing use published vectors (FIPS 180-4, RFC 4231, RFC 4648, AWS SigV4
+  examples). SHA-256 is provided by `sc-crypto-ffi` (OpenSSL); HMAC-SHA256, hex, and base64 are
+  Lean. Provider behavior uses a scripted loopback peer. No check depends on a live cloud
+  service, a language model, or the public network.
 - Live provider interop is a manual, gated exercise reported as observed; it is not a CI gate.
 - The local S3-compatible smoke is a separate manual, loopback-only exercise. It starts a pinned
   RustFS server with temporary data and non-production credentials, uses no cloud endpoints or
@@ -34,8 +35,9 @@ the two ran.
 
 ## Package boundary
 
-- The root package is pure. It may depend on `sc-http-lean` for `Http.Value`, `Http.Engine`, and
-  the policy modules. It must not import `Std.Async`, `LeanIn`, or an adapter package.
+- The root package is runtime-agnostic. It may depend on `sc-http-lean` for `Http.Value`,
+  `Http.Engine`, and the policy modules, and on `sc-crypto-ffi` for SHA-256. It must not import
+  `Std.Async`, `LeanIn`, or an adapter package.
 - A runtime adapter lives in its own package and implements `Blob.Transport` for its effect.
   The core never imports the adapter.
 - The signing timestamp and credential acquisition are effects supplied by the caller. The
@@ -64,14 +66,23 @@ A tag or revision change requires re-running the build, the check executable, an
 probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
 longer used.
 
+The package pins `scidonia/sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`, whose
+manifest revision is `1183ccc29997213aeccc631367b389e5e61ec031` (annotated tag object
+`ea5840bc7a42e7159008ddf97f12fe296b3e8b16`). It supplies SHA-256 through OpenSSL; its
+HMAC-SHA256, hex, and base64 are Lean. Every executable that links the library adds `-lcrypto`.
+The sibling `sc-crypto-pure` has the same API with a pure-Lean SHA-256 and is not a dependency.
+A tag or revision change requires re-running the build, the check executable, the axiom probe,
+and the RustFS smoke; a result belongs to the pinned revision it observed.
+
 The package pins `scidonia/lexpat` at the `dag/xml-writer` branch commit
 `5f9a8fb9b622670c67392866a3089c26f16edf3c`; the `v0.1.0` tag is not yet published because of
 upstream CI churn. XML parsing and the multipart completion writer use that library, not an
 in-tree parser or writer. Move to the tag when it is published.
 
-The library is Lean-only at the blob layer. It must not depend on, invoke, or bind a Python blob
-library or any Python process. Another implementation may be read as evidence for provider URL patterns and
-range semantics, but no runtime, build, or subprocess dependency is permitted.
+The library is Lean at the blob layer; its only native dependency is the OpenSSL SHA-256
+bridge in `sc-crypto-ffi`. It must not depend on, invoke, or bind a Python blob library or any
+Python process. Another implementation may be read as evidence for provider URL patterns and
+range semantics, but no Python runtime, build, or subprocess dependency is permitted.
 
 It also must not depend on the organization's cloud-client package. Blob storage and cloud APIs
 are independent clients over `sc-http-lean`; reading a sibling client for context is fine,
