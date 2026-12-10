@@ -1,8 +1,15 @@
 # Spike: an S3-compatible blob library in Lean
 
+**Historical scope.** This page records the spike and the conclusions it reached at the time.
+Two of them describe that moment rather than the shipped package: the Verdict's "No OpenSSL
+bridge is needed" and the Commonalities recommendation to "Keep `sc-blob-lean`'s pure
+primitives". The released package takes SHA-256 from OpenSSL through `sc-crypto-ffi`, implements
+HMAC-SHA256, lowercase hex, and base64 in Lean, and does not depend on the sibling
+`sc-crypto-pure`, which carries the pure-Lean SHA-256 variant (`README.md`, `AGENTS.md`).
+
 **Question.** What goes into a Lean 4 client for S3-like object storage, layered on
-`sc-http-lean`, covering AWS S3, Google Cloud Storage, Azure Blob, Cloudflare R2, Backblaze B2,
-and Hetzner Object Storage, with client-side formal verification?
+`sc-http-lean`, covering AWS S3, Google Cloud Storage, and Azure Blob, with unnamed
+S3-compatible systems treated only as test targets, and with client-side formal verification?
 
 **Verdict.** The shape works, and the two risky unknowns are settled:
 
@@ -62,7 +69,7 @@ patterns and range semantics; none of its code runs as part of this library.
 
 | Path | What it establishes |
 | --- | --- |
-| `ScCrypto` (`sc-crypto-ffi`) | SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), lowercase hex, base64 (RFC 4648), in pure Lean. |
+| `ScCrypto` (`sc-crypto-ffi`) | SHA-256 (FIPS 180-4) from OpenSSL through that package's bridge; HMAC-SHA256 (RFC 2104), lowercase hex, and base64 (RFC 4648) in Lean. The pure-Lean SHA-256 the spike wrote now lives in the sibling `sc-crypto-pure` package, which shares the same API and is not a dependency. |
 | `Blob/SigV4.lean` | AWS UriEncode, canonical query, canonical headers, canonical request, string to sign, signing key, header signing, presigning. One kernel-checked invariant. |
 | `Blob/S3.lean` | Endpoint model, bucket/object URLs (path-style and virtual-host), and request builders for get/head/put/delete/list/list-buckets/create/upload-part/complete/abort. |
 | `Blob/Transport.lean` | The runtime capability (`buffered` and `streaming`), and a signing client whose clock is an effect. |
@@ -161,16 +168,16 @@ permutation of the input parameters, so sorting neither drops nor invents a para
 ## Provider matrix
 
 "Verified" means a primary provider page states it and is linked. "Verify" means the shape is
-known but the exact operation must be confirmed during integration.
+known but the exact operation must be confirmed during integration. The unnamed test-target row
+records assumptions for local interoperability checks only: those entries are unverified and are
+not a support claim.
 
 | Provider | S3 wire API | Signing | Endpoint / region | Multipart | Presign | ListBuckets | Notable differences |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **AWS S3** | Native reference | SigV4 header and query | `s3.<region>.amazonaws.com`; virtual-host and path | Yes | Yes, max 7 days | Yes | `x-amz-content-sha256` required; 301/400 region redirect; checksum defaults; ACLs and policy subresources |
 | **Google Cloud Storage** | XML API, S3-compatible with `x-amz-*` extensions | SigV4 with `AWS4-HMAC-SHA256`, scope service `s3`, `aws4_request`; HMAC keys | `storage.googleapis.com`; virtual-host and path | Yes | Yes | Yes (verify) | Native JSON API is separate; OAuth bearer also works on XML API; partial S3 feature set |
 | **Azure Blob** | **Not S3-compatible** | SharedKey/SharedKeyLite HMAC-SHA256, service SAS, Entra bearer | `<account>.blob.core.windows.net`; account in path | Block blobs: Put Block + Put Block List | SAS | Container list | Different REST surface, `x-ms-version`, `comp=` subresources, XML/JSON bodies, base64 signature |
-| **Cloudflare R2** | Yes | SigV4 | `<account>.r2.cloudflarestorage.com`; region `auto` (empty and `us-east-1` alias) | Yes | Yes | Yes (implemented) | ACL/GetBucketAcl unimplemented; checksum matrix limited; conditional writes are atomic |
-| **Backblaze B2** | Yes | SigV4 | `s3.<region>.backblazeb2.com`; region is the cluster | Yes | GET and PUT | Verify | Object ACLs return the bucket ACL; no POST presigned uploads; no IAM roles, tags, or website config; bucket/file naming differs |
-| **Hetzner Object Storage** | Yes, S3v4 | SigV4 | `<location>.your-objectstorage.com`; `fsn1`, `nbg1`, `hel1`; region is the location | Yes | Verify | Yes (`mc ls`, `s3cmd ls`) | Per-location, per-project credentials; virtual-host and path style both configured |
+| **Unnamed S3-compatible test targets** | S3 wire API for basic operations | SigV4 in principle; unverified | Caller-supplied; style, region, and aliasing unverified | Unverified | Unverified | Unverified | Local interoperability test targets only; no compatibility promise; conditional-write and precondition behavior unverified |
 
 Sources:
 
@@ -179,15 +186,13 @@ Sources:
 - GCS signatures and HMAC keys: <https://cloud.google.com/storage/docs/authentication/signatures>,
   <https://cloud.google.com/storage/docs/authentication/hmackeys>
 - Azure Shared Key: <https://learn.microsoft.com/en-us/rest/api/storageservices/authorize-with-shared-key>
-- R2 compatibility: <https://developers.cloudflare.com/r2/api/s3/api/>
-- B2 S3-compatible API: <https://www.backblaze.com/docs/cloud-storage-s3-compatible-api>
-- Hetzner S3 tools and endpoints: <https://docs.hetzner.com/storage/object-storage/getting-started/using-s3-api-tools>
 
-**Design conclusion.** Five of the six targets speak S3. Azure does not, and forcing it through
-S3 operations would hide a different resource model, a different canonicalization, and different
-error bodies. The library should have one **provider-neutral blob interface** with two protocol
-backends: S3 (AWS, GCS, R2, B2, Hetzner) and Azure Blob. Credentials are a sum:
-SigV4 key pair, Azure SharedKey, SAS, bearer token.
+**Design conclusion.** AWS S3 and Google Cloud Storage speak the S3 wire API, and unnamed
+S3-compatible test targets are exercised through that same API. Azure does not, and forcing it
+through S3 operations would hide a different resource model, a different canonicalization, and
+different error bodies. The library should have one **provider-neutral blob interface** with two
+protocol backends: S3 (AWS S3, GCS, and the unnamed test targets) and Azure Blob. Credentials are
+a sum: SigV4 key pair, Azure SharedKey, SAS, bearer token.
 
 ## Proposed architecture
 
@@ -232,7 +237,7 @@ Second class, capability-gated per provider:
 ```text
 copyObject, deleteObjects, listMultipartUploads
 bucket location / region discovery
-ACL and permission probes (AWS GetBucketAcl, R2 none, B2 limited, GCS IAM separate)
+ACL and permission probes (AWS GetBucketAcl, GCS IAM separate; S3-compatible test targets unverified)
 object tagging, lifecycle, encryption, object lock
 ```
 
@@ -307,13 +312,13 @@ supplies #35-#40 and #53:
 | --- | --- |
 | #33 | Effect-generic session/pool driver |
 | #34 | Streamed response over a pooled carrier |
-| #35 | Early final response during a request-body write. Landed in `v0.5.0`; roadmap C2 adopts it on the `v0.6.0` base. |
+| #35 | Early final response during a request-body write. Landed in `v0.5.0`. |
 | #36 | Pure UTC date/time formatting. Landed as `Http.Time`; the local formatter is retired. |
 | #37 | Public authority and origin-form target helpers. Landed; SigV4 signs `Http.Wire.requestAuthority`, the Azure client validates `Http.Wire.requestTarget`, and the canonical URI stays the already-encoded path. |
 | #38 | All header values and a combine rule. Landed as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so it has no callsite. |
 | #39 | Encoded pairs from a raw query. Landed as `Http.Query.encodedPairs`; used for received-query field inspection, while signing still refuses raw query text. |
-| #40 | Buffered response body bound. Landed upstream; roadmap C3 adopts it. |
-| #53 | Early final response while a source-backed request body is written. Landed in `v0.6.0`; roadmap C2 resumes it on this pin. |
+| #40 | Buffered response body bound. Landed upstream. |
+| #53 | Early final response while a source-backed request body is written. Landed in `v0.6.0`. |
 | #50 | LeanIn `v0.7.0` migration. Pending: postponed upstream, so the pin keeps LeanIn `v0.6.1`. |
 
 Already open and not duplicated: #14 (abandoned `TransportStd` socket), #15 (deadline during
@@ -328,7 +333,7 @@ header text), #32 (`TransportStd` connect timeout).
 | **M1** | S3 read/write core: get/head/put/delete, ListObjectsV2 with prefix and continuation, ListBuckets, S3 XML decoding over `lexpat`, typed error mapping, `Http.Session`/pool over both adapters, and object-body streaming. | Scripted peer contracts per operation; AWS vectors; buffered operations through the session and object bodies through the streaming route. |
 | **M2** | Multipart: plan, part upload, completion document, ETag chaining, abort, list-parts; S3 region discovery and re-signing above `Http.Session`. | Plan theorems; peer scenarios for each part failure and completion; redirect scenario. |
 | **M3** | Presigning: GET and PUT, expiry bounds, signed headers, exact rendering; a URL-only surface for stat/get/put. | Vector and theorem evidence; round-trip render/parse checks. |
-| **M4** | Providers: R2, B2, Hetzner, GCS XML; capability table; gated live interop. | Per-provider matrix check; live report, not a CI gate. |
+| **M4** | Providers: GCS XML, AWS S3, and unnamed S3-compatible test targets; capability table; gated live interop. | Per-provider matrix check; live report, not a CI gate. |
 | **M5** | Azure Blob backend: SharedKey/SAS/bearer, block blobs, container listing, error mapping; shared neutral client interface. | Azure signing vectors; peer scenarios; cross-backend contract suite. |
 | **M6** | Verification pass: sortedness/no-duplicate headers, signing determinism, key injectivity, multipart and listing invariants; axiom audit. | Kernel-checked theorems; audit output. |
 
@@ -347,8 +352,9 @@ header text), #32 (`TransportStd` connect timeout).
 2. **XML reader and writer. Resolved: use `scidonia/lexpat`.** A hand-written parser was
    rejected; common format parsers are dependencies, not this library's code. `lexpat` is pinned
    at the `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the
-   `v0.1.0` tag is not yet published; move to the tag when available). B2 maps its events to the
-   S3 types; the multipart completion writer uses lexpat's writer, not an in-tree writer.
+   `v0.1.0` tag is not yet published; move to the tag when available). The S3-compatible
+   response events map onto the S3 types; the multipart completion writer uses lexpat's writer,
+   not an in-tree writer.
 3. **One client or two.** A neutral `Blob` interface with S3 and Azure backends, or an S3-only
    interface plus an Azure adapter that is explicitly different? Recommendation: neutral
    interface for get/put/list/delete/presign; Azure-only features stay behind capability-gated
