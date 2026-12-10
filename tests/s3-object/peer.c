@@ -35,6 +35,16 @@
  *   if-modified-since       200, empty body
  *   if-unmodified-since     200, empty body
  *   put                     200, empty body, after reading the declared request body
+ *   put-version-one         200 with ETag "version-one"
+ *   put-version-two         200 with ETag "version-two"
+ *   put-response-etag       200 with ETag "response-one"
+ *   put-gcs-generation      200 with an ETag and x-goog-generation: 42
+ *   put-count-412           412 PreconditionFailed, then keeps listening for another request
+ *                           until the consumer sends its stop byte
+ *   get-etag                200 with an ETag and an empty body
+ *   head-etag               200 with an ETag and no body
+ *   get-generation          200 with an ETag and x-goog-generation: 42
+ *   head-generation         200 with an ETag and x-goog-generation: 42
  *   delete                  204, empty body
  *   delete-objects          200, empty body (a multi-object delete answer)
  *   put-tagging             200, empty body, after reading the declared tag-set body
@@ -45,6 +55,7 @@
  *   error-404               404 with a NoSuchKey `<Error>` document
  *   error-404-no-such-bucket 404 with a NoSuchBucket `<Error>` document
  *   error-403               403 with an AccessDenied `<Error>` document
+ *   error-409               409 with a ConditionalRequestConflict `<Error>` document
  *   error-412               412 with a PreconditionFailed `<Error>` document
  *   error-301-permanent-redirect 301 with a PermanentRedirect `<Error>` document
  */
@@ -55,6 +66,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -125,7 +137,7 @@ static int observed_header(const char *name) {
   static const char *names[] = {
       "host", "range", "if-match", "if-none-match", "if-modified-since",
       "if-unmodified-since", "content-type", "content-length", "content-md5",
-      "x-amz-content-sha256"};
+      "x-amz-content-sha256", "x-goog-if-generation-match"};
   for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcasecmp(name, names[i]) == 0)
       return 1;
@@ -290,7 +302,8 @@ static int observe_request(FILE *out, const unsigned char *buffer,
   return 0;
 }
 
-static int write_capture(FILE *out, const unsigned char *body, size_t received) {
+static int write_capture(FILE *out, const unsigned char *body, size_t received,
+                         unsigned long requests) {
   static const char hex[] = "0123456789abcdef";
   fprintf(out, "LENGTH %zu\n", received);
   fprintf(out, "BODY ");
@@ -299,6 +312,7 @@ static int write_capture(FILE *out, const unsigned char *body, size_t received) 
     fputc(hex[body[i] & 0x0F], out);
   }
   fputc('\n', out);
+  fprintf(out, "REQUESTS %lu\n", requests);
   return fclose(out) == 0 ? 0 : -1;
 }
 
@@ -375,13 +389,44 @@ int main(int argc, char **argv) {
   printf("PORT %d\n", (int)ntohs(address.sin_port));
   fflush(stdout);
 
-  int client = accept(listener, NULL, NULL);
-  if (client < 0) {
-    perror("peer: accept");
-    close(listener);
-    return 1;
-  }
-  close(listener);
+  int count_mode = strcmp(mode, "put-count-412") == 0;
+  unsigned long requests = 0;
+  int status = 0;
+  for (;;) {
+    if (requests > 0) {
+      /* Stay listening after a response so a synchronous retry is observed rather than
+         refused; the pipe byte the consumer sends after the public call returns stops it. */
+      struct pollfd fds[2];
+      fds[0].fd = listener;
+      fds[0].events = POLLIN;
+      fds[0].revents = 0;
+      fds[1].fd = STDIN_FILENO;
+      fds[1].events = POLLIN;
+      fds[1].revents = 0;
+      int ready;
+      do {
+        ready = poll(fds, 2, -1);
+      } while (ready < 0 && errno == EINTR);
+      if (ready < 0) {
+        perror("peer: poll");
+        status = 1;
+        break;
+      }
+      if ((fds[0].revents & POLLIN) == 0) {
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR))
+          break;
+        continue;
+      }
+    }
+
+    int client = accept(listener, NULL, NULL);
+    if (client < 0) {
+      perror("peer: accept");
+      status = 1;
+      break;
+    }
+    if (!count_mode)
+      close(listener);
 
   unsigned char buffer[HEAD_CAP];
   size_t head_length = 0;
@@ -415,12 +460,12 @@ int main(int argc, char **argv) {
     close(client);
     return 1;
   }
-  if (write_capture(out, body, received) != 0) {
+  requests += 1;
+  if (write_capture(out, body, received, requests) != 0) {
     close(client);
     return 1;
   }
 
-  int status = 0;
   if (strcmp(mode, "get") == 0) {
     static const char first[] =
         "HTTP/1.1 200 OK\r\n"
@@ -461,6 +506,46 @@ int main(int argc, char **argv) {
   } else if (strcmp(mode, "put") == 0) {
     status = respond(client,
                      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "put-version-one") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"version-one\"\r\n"
+                     "Content-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "put-version-two") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"version-two\"\r\n"
+                     "Content-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "put-response-etag") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"response-one\"\r\n"
+                     "Content-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "put-gcs-generation") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"gcs-etag\"\r\n"
+                     "x-goog-generation: 42\r\nContent-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "get-etag") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"get-version\"\r\n"
+                     "Content-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "head-etag") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"head-version\"\r\n"
+                     "Content-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "get-generation") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"get-etag-control\"\r\n"
+                     "x-goog-generation: 42\r\nContent-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "head-generation") == 0) {
+    status = respond(client,
+                     "HTTP/1.1 200 OK\r\nETag: \"head-etag-control\"\r\n"
+                     "x-goog-generation: 42\r\nContent-Length: 0\r\n\r\n");
+  } else if (strcmp(mode, "put-count-412") == 0) {
+    status = respond_error(client, 412, "Precondition Failed",
+                           "PreconditionFailed",
+                           "At least one of the pre-conditions you specified did not hold.");
+  } else if (strcmp(mode, "error-409") == 0) {
+    status = respond_error(client, 409, "Conflict",
+                           "ConditionalRequestConflict",
+                           "The conditional request conflicted with another request.");
   } else if (strcmp(mode, "delete") == 0) {
     status = respond(client, "HTTP/1.1 204 No Content\r\n\r\n");
   } else if (strcmp(mode, "delete-objects") == 0) {
@@ -534,5 +619,10 @@ int main(int argc, char **argv) {
   }
 
   close(client);
+  if (!count_mode)
+    break;
+  }
+  if (count_mode)
+    close(listener);
   return status == 0 ? 0 : 1;
 }

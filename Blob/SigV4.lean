@@ -458,12 +458,16 @@ def authorization (credentials : Credentials) (timestamp : Timestamp) (region se
 /-! ## Signing a request -/
 
 /-- The headers this signer includes: the host, the content type, range and conditional
-headers, and every `x-amz-*` header. Volatile transport headers are not signed. -/
+headers, every `x-amz-*` header, and the exact `x-goog-if-generation-match` field a GCS XML
+conditional write carries. The GCS field is named exactly rather than by its `x-goog-` prefix:
+the generation condition is the only GCS header this client signs, and any other `x-goog-*`
+field stays unsigned. Volatile transport headers are not signed. -/
 def shouldSign (name : String) : Bool :=
   let n := name.toLower
   n == "content-type" || n == "content-md5" || n == "range" ||
     n == "if-match" || n == "if-none-match" || n == "if-modified-since" ||
-    n == "if-unmodified-since" || n.startsWith "x-amz-"
+    n == "if-unmodified-since" || n.startsWith "x-amz-" ||
+    n == "x-goog-if-generation-match"
 
 /-- A request to sign, and the caller's signing parameters. `payloadHash` overrides the body
 digest when supplied; `unsignedPayload` selects the literal `UNSIGNED-PAYLOAD` that S3 accepts
