@@ -7,7 +7,7 @@ at the end is the plan of record.
 ## Start now
 
 Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
-current pin is `v0.12.0` (see `AGENTS.md`). The upstream issues that remain open do not block the first usable
+current pin is `sc-http-lean` `v0.15.1` at commit `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`, with LeanIn `0.9.2` (see `AGENTS.md`). The upstream issues that remain open do not block the first usable
 client; each has a local fallback, and several are throughput or robustness improvements rather
 than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
 are byte-for-byte equivalent; #35 and #40 close in `v0.5.0` and are adopted by C2 and C3; #33
