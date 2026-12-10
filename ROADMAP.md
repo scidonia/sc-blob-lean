@@ -265,6 +265,37 @@ caller owns retries; a lost race is returned, not retried.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "C3's documentation stage found docs/azure.md (dedicated reader-facing Azure page) omits the new precondition and typed lost-race outcomes. C4 owns documentation; add the page. C3-owned code docstrings are accurate.",
+      "changes": [
+        {
+          "item": "C4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "tests/live",
+            "tests/live-leanin",
+            "tests/s3-smoke",
+            "README.md",
+            "AGENTS.md",
+            "SPIKE.md",
+            "Blob/Azure/Facade.lean"
+          ],
+          "to": [
+            "tests/live",
+            "tests/live-leanin",
+            "tests/s3-smoke",
+            "README.md",
+            "AGENTS.md",
+            "SPIKE.md",
+            "Blob/Azure/Facade.lean",
+            "docs/azure.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/conditional-put",
@@ -374,7 +405,8 @@ caller owns retries; a lost race is returned, not retried.
         "README.md",
         "AGENTS.md",
         "SPIKE.md",
-        "Blob/Azure/Facade.lean"
+        "Blob/Azure/Facade.lean",
+        "docs/azure.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
