@@ -209,6 +209,35 @@ caller owns retries; a lost race is returned, not retried.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "C1 found the historical R2 conditional-write claim in SPIKE.md conflicts with the current unverified/refusal policy; C4 is the documentation owner and must reconcile it before advertising provider support.",
+      "changes": [
+        {
+          "item": "C4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "tests/live",
+            "tests/live-leanin",
+            "tests/s3-smoke",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "tests/live",
+            "tests/live-leanin",
+            "tests/s3-smoke",
+            "README.md",
+            "AGENTS.md",
+            "SPIKE.md"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/conditional-put",
   "base": "origin/main",
   "merge": "merge",
@@ -220,7 +249,10 @@ caller owns retries; a lost race is returned, not retried.
       "id": "CAS",
       "name": "precondition token and provider mapping",
       "owner": "C1",
-      "surface": ["Blob/Condition.lean", "Blob/Provider.lean"]
+      "surface": [
+        "Blob/Condition.lean",
+        "Blob/Provider.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -230,7 +262,11 @@ caller owns retries; a lost race is returned, not retried.
       "title": "Precondition model and provider capability",
       "outcome": "A shared precondition token distinguishes ETags from GCS generations; each provider descriptor declares conditional-write support and the token kind it accepts; an unsupported provider or token pair is refused before a request is built; setting both ifNoneMatch and the new precondition is refused.",
       "dependsOn": [],
-      "ownedPaths": ["Blob/Condition.lean", "Blob/Provider.lean", "tests/provider/"],
+      "ownedPaths": [
+        "Blob/Condition.lean",
+        "Blob/Provider.lean",
+        "tests/provider/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -246,9 +282,18 @@ caller owns retries; a lost race is returned, not retried.
       "id": "C2",
       "title": "S3 and GCS conditional PUT",
       "outcome": "A caller can write on the S3-compatible path with createOnly or matches, including a GCS generation condition; a put returns the new metadata token; GCS generation conditions are signed; 409 and 412 map to conflict and 404 maps to notFound without an internal retry.",
-      "dependsOn": ["C1"],
-      "consumes": ["CAS"],
-      "ownedPaths": ["Blob/S3.lean", "Blob/S3/", "Blob/SigV4.lean", "tests/s3-object/"],
+      "dependsOn": [
+        "C1"
+      ],
+      "consumes": [
+        "CAS"
+      ],
+      "ownedPaths": [
+        "Blob/S3.lean",
+        "Blob/S3/",
+        "Blob/SigV4.lean",
+        "tests/s3-object/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -264,9 +309,16 @@ caller owns retries; a lost race is returned, not retried.
       "id": "C3",
       "title": "Azure conditional PUT",
       "outcome": "A caller can write an Azure blob with createOnly or matches, receives the new metadata token, and a lost race is a typed conflict or not-found outcome rather than an untyped status; the conditional headers remain part of the Shared Key signature.",
-      "dependsOn": ["C1"],
-      "consumes": ["CAS"],
-      "ownedPaths": ["Blob/Azure/Client.lean", "tests/azure/"],
+      "dependsOn": [
+        "C1"
+      ],
+      "consumes": [
+        "CAS"
+      ],
+      "ownedPaths": [
+        "Blob/Azure/Client.lean",
+        "tests/azure/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -282,8 +334,18 @@ caller owns retries; a lost race is returned, not retried.
       "id": "C4",
       "title": "Cross-backend evidence and documentation",
       "outcome": "The live harnesses and the local S3 smoke record the conditional-write behavior they can observe, including a provider refusal where unsupported; the README and repository instructions state the contract, the provider limits, and the no-retry rule.",
-      "dependsOn": ["C2", "C3"],
-      "ownedPaths": ["tests/live/", "tests/live-leanin/", "tests/s3-smoke/", "README.md", "AGENTS.md"],
+      "dependsOn": [
+        "C2",
+        "C3"
+      ],
+      "ownedPaths": [
+        "tests/live",
+        "tests/live-leanin",
+        "tests/s3-smoke",
+        "README.md",
+        "AGENTS.md",
+        "SPIKE.md"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
