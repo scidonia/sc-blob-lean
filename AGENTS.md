@@ -28,10 +28,30 @@ the two ran.
   Lean. Provider behavior uses a scripted loopback peer. No check depends on a live cloud
   service, a language model, or the public network.
 - Live provider interop is a manual, gated exercise reported as observed; it is not a CI gate.
+  A local preflight refusal is reported as itself, never as a provider wire result: a provider
+  path whose configuration is absent has no row, and an absent row is not evidence that the
+  provider enforced anything.
 - The local S3-compatible smoke is a separate manual, loopback-only exercise. It starts a pinned
   RustFS server with temporary data and non-production credentials, uses no cloud endpoints or
-  credentials, and is not part of the default `lake build` or CI.
+  credentials, and is not part of the default `lake build` or CI. Its conditional-write row is a
+  loopback observation, not provider evidence.
 - From the repository root, run `nix develop path:$PWD -c tests/s3-smoke/run.sh`.
+
+## Conditional writes
+
+- One write carries one key and one precondition: create-only, or a match against the version
+  token the caller holds. A write that supplies two conditions, or a token kind the target does
+  not compare, is refused before a request is built rather than having a condition dropped.
+- The metadata-returning routes are `Blob.S3.Object.putObjectWithVersion` and
+  `Blob.Azure.Client.putBlobWithVersion`. Each result carries the token the next same-key write
+  compares, so a read-modify-write chain issues no `HEAD`.
+- `Blob.Azure.Facade.putBlob` keeps its `Unit` result. The facade publishes no
+  metadata-returning write, so a chaining Azure caller names the client route.
+- A route sends the write once. `Blob.Driver` returns retry and redirect decisions as data the
+  caller applies, so a conditional write's lost race comes back typed and the caller decides
+  whether to re-read, re-create, or stop. Nothing in the client is retried on its own.
+- A provider capability that does not establish conditional writes fails closed before any
+  effect; it is never attempted optimistically.
 
 ## Package boundary
 

@@ -46,7 +46,17 @@ Feature: Manual local S3-compatible smoke
     And the `list.find` response names "smoke/object.txt" with its 28-byte size under the prefix "smoke/", and the later `list.absent` response names the same key under the same prefix as absent
     And the `bucket.list` response names "blob-s3-smoke" among the buckets the service returned
     And the `presigned.expired_get` response is HTTP 403 with S3 code `AccessDenied` and a message that, trimmed of surrounding whitespace and compared without case, equals "Request has expired"
-    And no terminal record begins with `FAIL` or `SKIP`, and no terminal record reports an operation outside the table
+    And no terminal record begins with `FAIL` or `SKIP`, and no terminal record reports an operation outside the table and the one `conditional.write` record below
+    And the report contains exactly one `conditional.write` terminal record, in one of these accepted forms, and the run parses that record into the named fields
+      | accepted `conditional.write` result |
+      | result=supported createOnly=success duplicate=conflict matches=success stale=conflict |
+      | result=provider-refusal step=createOnly class=other code=NotImplemented |
+      | result=provider-refusal step=duplicate class=other code=NotImplemented |
+      | result=provider-refusal step=matches class=other code=NotImplemented |
+      | result=provider-refusal step=stale class=other code=NotImplemented |
+    And a `result=supported` record is accepted only when the conditional-write sequence ran on one fresh key with distinct bodies: `createOnly` succeeded and returned a token, a second `createOnly` on the same key was rejected as a conflict, a `.matches` write carrying the returned token succeeded and returned a different token, and a write carrying the now-stale first token was rejected as a conflict, so the second token is demonstrably newer than the first
+    And a `result=provider-refusal` record is accepted only when the first refused conditional call produced a decoded `.service` response whose class is `.other` and whose code is exactly `NotImplemented`; its `step` field names that call, and the record reports a provider limitation rather than a client failure
+    And a lone successful conditional PUT, a refusal with any other class or code, and a `conditional.write` record in any other form are each a failure, not one of the accepted results
     And the report contains the object key "smoke/object.txt", so the value parsing runs on a non-empty report
     And each forbidden-output check below first matches its control text using the same check, and that check then finds no such material in the report
       | forbidden output            | control text                                                                 |
@@ -81,7 +91,8 @@ Feature: Manual local S3-compatible smoke
       | presigned.get         |
       | presigned.expired_get |
       | presigned.put         |
-    And no terminal record reports an operation outside the `FAIL bucket.create` record and the `SKIP` records above
+    And the report contains exactly one additional `SKIP conditional.write` terminal record, whose reason is exactly `reason=blocked by FAIL bucket.create`, so the conditional check is reported as blocked by the failed bucket instead of as a provider result
+    And no terminal record reports an operation outside the `FAIL bucket.create` record, the `SKIP` records above, and the `SKIP conditional.write` record
     And each forbidden-output check below first matches its control text using the same check, and that check then finds no such material in the report
       | forbidden output            | control text                                                                 |
       | the access key              | smoke-test-access-key                                                        |
