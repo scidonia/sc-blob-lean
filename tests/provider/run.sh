@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Compile the private provider peer, then build and run the provider contract. The executable
-# prints one PASS or FAIL line per case and exits nonzero on a mismatch.
+# Compile the private provider peer, then build and run the provider and conditional-write
+# contracts. Each executable prints one PASS or FAIL line per case and exits nonzero on a
+# mismatch.
 #
 # Run this from the repository root in the dev shell:
 #   nix develop path:$PWD -c tests/provider/run.sh
@@ -15,5 +16,6 @@ cc -O2 -std=c11 -Wall -Wextra \
   -o "$artifacts/blob-provider-peer" "$repo_root/tests/provider/peer.c"
 
 cd "$repo_root/tests/provider"
-lake build blob-provider-check
+lake build blob-provider-check blob-conditional-write-check
 lake exe blob-provider-check "$artifacts/blob-provider-peer"
+lake exe blob-conditional-write-check

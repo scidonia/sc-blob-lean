@@ -31,3 +31,9 @@ loopback exchange. -/
 @[default_target]
 lean_exe «blob-provider-check» where
   root := `ProviderContract
+
+/-- The conditional-write contract: the shared token and precondition model, the provider
+capability matrix, the ETag and generation wire mappings, and the fail-closed preflight
+refusals. -/
+lean_exe «blob-conditional-write-check» where
+  root := `ConditionalWriteContract
