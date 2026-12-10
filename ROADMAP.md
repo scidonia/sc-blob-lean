@@ -183,8 +183,10 @@ Upstream #14 and #15 remain open behind core Lean and `sc-tls` changes; #50 (Lea
 ## Conditional-write delivery
 
 The blob client needs one-key compare-and-set writes: a caller reads a value and its version
-token, then writes only if that token is still current. Today S3 can create-if-absent but
-neither backend can safely replace a known version, and a put discards the new token.
+token, then writes only if that token is still current. At the start of this work, S3 could
+create-if-absent but neither backend could safely replace a known version, and a put discarded
+the new token. This delivery adds the shared precondition surface and the backend
+implementations; public documentation follows in C4.
 
 The design uses one opaque precondition token, not an ETag-typed header: an ETag for the
 S3-compatible and Azure paths, and a GCS generation for the Google XML path. Each provider
