@@ -75,16 +75,18 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.12.0`, whose manifest revision is
-`d58f3c419be5b82794a45f9854973884f56051c0` (annotated tag object
-`b7dbbe322f46a56cff6462dab8514259f6152ecb`). The tag keeps the earlier v0.5.1 `sc_tls` v0.3.0
-TLS change and the #53 early-response exchange, and adds one-shot HTTP/2 and TLS post-handshake
-authentication. The blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2
-refusal by class (`unsupported` for a caller request, `failed` for carrier, peer-protocol, and
-header-compression refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure.
-A tag or revision change requires re-running the build, the check executable, and the axiom
-probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
-longer used.
+The package pins `sc-http-lean` at tag `v0.15.1`, whose manifest revision is
+`337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`. The tag is lightweight, so that revision is the
+commit the tag names. It carries the #53 early-response exchange, the one-shot HTTP/2 and TLS
+post-handshake work, and the #85 fix that keeps typed close and deadline outcomes on the LeanIn
+transport carrier. The upstream LeanIn adapter pins LeanIn at tag `v0.9.2`, whose manifest
+revision is `10f532be87525381cd681fff1012ebaab7b8757b` (annotated tag object
+`eb3068d9430bae0eaeed1895a349a907ad7d57a0`); both adapters pin `sc_tls` at tag `v0.6.0`. The
+blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2 refusal by class
+(`unsupported` for a caller request, `failed` for carrier, peer-protocol, and header-compression
+refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure. A tag or revision
+change requires re-running the build, the check executable, and the axiom probe; a result
+belongs to the pinned revision it observed. The sibling path checkout is no longer used.
 
 The package pins `scidonia/sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`, whose
 manifest revision is `1183ccc29997213aeccc631367b389e5e61ec031` (annotated tag object

@@ -340,6 +340,76 @@ private def liveControls (stop : LeanIn.Task.Task Unit)
          stop := stop
          readDeadline := readDeadline.map Std.Time.Millisecond.Offset.ofNat }
 
+/-- The readiness barrier for one carrier read's relative bound: `0` waiting, `1` the bound is
+armed, `2` the read ended before a bound was armed. A mutex and a condition variable let the
+orchestrating thread block on it without polling or sleeping. -/
+private structure ReadArmed where
+  state : Std.Mutex Nat
+  cv : Std.Condvar
+
+private def ReadArmed.new : IO ReadArmed := do
+  let state ← Std.Mutex.new 0
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+/-- Listen for the next read's bound, discarding an arm recorded by an earlier read of the same
+exchange. -/
+private def ReadArmed.start (armed : ReadArmed) : IO Unit :=
+  armed.state.atomically do set 0
+
+/-- Announce that a read's relative bound is armed, after the underlying arm is registered. -/
+private def ReadArmed.signal (armed : ReadArmed) : IO Unit :=
+  armed.state.atomically do
+    if (← get) = 0 then do
+      set 1
+      armed.cv.notifyAll
+
+/-- Announce that the read ended before arming a bound, so a waiting orchestrator returns instead
+of outliving the exchange. -/
+private def ReadArmed.finish (armed : ReadArmed) : IO Unit :=
+  armed.state.atomically do
+    if (← get) = 0 then do
+      set 2
+      armed.cv.notifyAll
+
+/-- Block until the bound is armed (`true`) or the read ended first (`false`). -/
+private def ReadArmed.wait (armed : ReadArmed) : IO Bool :=
+  armed.state.atomicallyOnce armed.cv
+    (pred := do return (← get) != 0)
+    (k := do return (← get) == 1)
+
+/-- A clock whose bound-arming step signals `armed`: a `sleep` bound (the carrier's read-deadline
+path) and a scheduled or cancelled fire announce themselves after the underlying arm is
+registered. -/
+private def readArmedClock (base : LeanIn.Runtime.Clock) (armed : ReadArmed) :
+    LeanIn.Runtime.Clock :=
+  { base with
+    sleep := fun d => ⟨fun k ctx => do
+      (base.sleep d).step k ctx
+      armed.signal⟩
+    schedule := fun d cancel fire => do
+      base.schedule d cancel fire
+      armed.signal
+    scheduleCancel := fun d cancel fire onCancel => do
+      let retire ← base.scheduleCancel d cancel fire onCancel
+      armed.signal
+      pure retire }
+
+/-- Controls over a harness clock whose bound-arming step signals `armed`, with the caller's stop
+token and a 5 s relative bound on every carrier read. Nothing advances this clock, so the bound
+cannot expire on its own: only the stop token can end a parked read, and the bound is withdrawn
+when it does. -/
+private def readArmedControls (executor : CheckExecutor) (stop : LeanIn.Task.Task Unit)
+    (armed : ReadArmed) : IO TransportLeanin.Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let harness ← LeanIn.Runtime.HarnessClock.new
+  let base := LeanIn.Runtime.HarnessClock.clockWithWake harness
+    (LeanIn.Runtime.sharedPush executor)
+  pure { hooks := hooks
+         clock := readArmedClock base armed
+         stop := stop
+         readDeadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+
 /-- Run one configured class action and bring an effect-level adapter failure back into the
 value at this boundary. -/
 private def runConfigured (executor : CheckExecutor) (controls : TransportLeanin.Controls)
@@ -622,24 +692,46 @@ private def checkCancellation (reporter : Reporter) (executor : CheckExecutor)
   withPeer reporter executable "hold" fun peer => do
     let request ← getRequest peer.port
     let stop ← newStop
-    let controls ← liveControls stop
+    let armed ← ReadArmed.new
+    let controls ← readArmedControls executor stop armed
     match ← runValue executor controls (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin cancellation: opens" (reprStr error)
     | .ok stream => do
         match ← runValue executor controls stream.next with
         | .ok (some (.data _)) => do
-            let _ ← IO.asTask (do
-              IO.sleep 100
+            -- The reads that opened the stream and delivered the first piece armed bounds of
+            -- their own; only the next read's bound is the one the stop must find parked.
+            armed.start
+            let readTask ← IO.asTask (do
+              try
+                runValue executor controls stream.next
+              finally
+                armed.finish) _root_.Task.Priority.dedicated
+            if ← armed.wait then do
               stop.token.set
               LeanIn.Task.Join.resolveFirst stop.cell
-                (LeanIn.Runtime.sharedPush executor) ()) _root_.Task.Priority.dedicated
-            match ← runValue executor controls stream.next with
-            | .error (.protocol .cancelled) =>
-                reporter.pass "leanin cancellation: parked read is cancelled"
-            | .error error =>
-                reporter.fail "leanin cancellation" s!"expected cancelled, got {reprStr error}"
-            | .ok _ =>
-                reporter.fail "leanin cancellation" "the parked read returned a piece"
+                (LeanIn.Runtime.sharedPush executor) ()
+              if ← awaitTask readTask 5000 then do
+                match ← IO.wait readTask with
+                | .ok (.error (.protocol .cancelled)) =>
+                    reporter.pass "leanin cancellation: parked read is cancelled"
+                | .ok (.error error) =>
+                    reporter.fail "leanin cancellation" s!"expected cancelled, got {reprStr error}"
+                | .ok (.ok _) =>
+                    reporter.fail "leanin cancellation" "the parked read returned a piece"
+                | .error error =>
+                    reporter.fail "leanin cancellation" s!"the read task failed: {error}"
+              else
+                reporter.fail "leanin cancellation"
+                  "the parked read was still running 5000 ms after its stop token was set"
+            else do
+              let _ ← awaitTask readTask 5000
+              match ← IO.wait readTask with
+              | .ok outcome =>
+                  reporter.fail "leanin cancellation"
+                    s!"the read ended before its bound was armed: {pieceResultText outcome}"
+              | .error error =>
+                  reporter.fail "leanin cancellation" s!"the read task failed: {error}"
         | other =>
             reporter.fail "leanin cancellation: first piece" (pieceResultText other)
 
