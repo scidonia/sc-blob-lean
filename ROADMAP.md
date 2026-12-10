@@ -1,454 +1,51 @@
-# Roadmap: a blob client in Lean with an S3-compatible core and an Azure backend
+# Roadmap: a blob client in Lean
 
-This is the dependency plan for the library described in `SPIKE.md`. It names observable
-outcomes, owned paths, shared interfaces, and the evidence that proves each item. The JSON block
-at the end is the plan of record.
+A Lean 4 client for S3-compatible object storage and Azure Blob Storage, layered over
+`sc-http-lean`, with client-side formal verification and transport adapters for `Std.Async` and
+LeanIn.
 
-## Start now
+## Scope and providers
 
-Only one item is a prerequisite: **B0** pins `sc-http-lean` and re-baselines the spike; the
-current pin is `sc-http-lean` `v0.15.1` at commit `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`, with LeanIn `0.9.2` (see `AGENTS.md`). The upstream issues that remain open do not block the first usable
-client; each has a local fallback, and several are throughput or robustness improvements rather
-than correctness requirements. The #36-#39 helpers landed in `v0.4.0` and are adopted where they
-are byte-for-byte equivalent; #35 and #40 close in `v0.5.0` and are adopted by C2 and C3; #33
-and #34 remain unadopted.
+The explicit provider targets are:
 
-| Upstream issue | Blocks? | Local plan |
-| --- | --- | --- |
-| #33 effect-generic session/pool | No | `Blob.Transport m` plus a driver generic over the caller's effect; adopt the upstream session when its effect fits |
-| #34 pooled streaming response | No | Stream object GET over the one-shot adapter route; use the pool for buffered operations only |
-| #35 early response during a body write | No | C2 adopts the upstream early-response exchange; until then uploads still complete, and an early error may waste a body |
-| #36 pure UTC date/time formatting | No | Landed in `v0.4.0` as `Http.Time`; the B1 local formatter is retired and callers use the shared module directly |
-| #37 public authority/target helpers | No | Landed in `v0.4.0`; the SigV4 signer uses `Http.Wire.requestAuthority` and the Azure client validates with `Http.Wire.requestTarget`; the canonical URI stays the already-encoded path |
-| #38 all header values and a combine rule | No | Landed in `v0.4.0` as `Http.Request.headerValues`; the client signs its explicit unique header set and refuses a repeated signed header, so no production callsite adopts it and that refusal is unchanged |
-| #39 encoded pairs from a raw query | No | Landed in `v0.4.0` as `Http.Query.encodedPairs`; the Azure client reads received-query fields through it while signing still refuses raw query text |
-| #40 buffered response body bound | No | C3 adopts the upstream bound; until then the blob layer caps the bodies it collects |
-| #53 early response during a source-backed body write | No | Closes in `v0.6.0`; C2 resumes the early-response item on this base |
-| #50 LeanIn `v0.7.0` migration | No | Pending upstream and postponed there; the pinned `sc-http-lean` `v0.6.0` keeps LeanIn `v0.6.1` |
-| #14, #15, #29, #30, #31, #32 | No | Completion, an outer deadline, ASCII metadata, and documented limits cover the first client |
+- Amazon S3
+- Google Cloud Storage (XML API)
+- Azure Blob Storage (a separate backend, because it is not S3-compatible)
 
-The smallest useful client is B0, B2, B3, B4, B5, and B7: object get/put/head/delete, listing,
-presigning, and error mapping on AWS-shaped storage. Time formatting comes from the pinned
-upstream `Http.Time`. Multipart (B6), the retry/redirect driver (B8), provider descriptors (B9),
-Azure (B12, B13), and the proofs (B10, B11) follow.
+Other S3-compatible services are exercised as unnamed test targets. They are not named
+compatibility promises; a provider that is not verified remains unverified and an unsupported
+precondition pair is refused rather than silently ignored.
 
-The **B0** and **B1** records in the plan of record are historical: B0 pinned `v0.2.0` at the
-time, and B1's local formatter has since been retired in favour of the pinned upstream
-`Http.Time`.
+## Current surface
 
-## Format codecs
+- Bucket listing, object listing with prefix and continuation, object get/head/put/delete.
+- Multipart uploads with a contiguous part plan.
+- Presigned GET/PUT URLs with SigV4 query signing.
+- One-key conditional writes: create-if-absent and version-token compare-and-set, with the new
+  metadata token returned by the write; a lost race is a typed conflict or not-found outcome.
+- S3-compatible signing with SigV4; Azure Shared Key and service SAS; Google generation
+  preconditions on the S3-compatible path.
+- Transport adapters for `Std.Async` and LeanIn behind the same `Blob.Transport` interface.
 
-Parsers for common formats are dependencies, not this library's code. XML uses `lexpat`, pinned
-at the `dag/xml-writer` branch commit `5f9a8fb9b622670c67392866a3089c26f16edf3c` (the `v0.1.0`
-tag is pending). JSON, if a provider path needs it, uses Lean's `Json` or a dedicated library. B2 is
-re-scoped to the S3 schema/event layer over `lexpat` plus a bounded completion writer; its JSON
-item outcome is amended when the item lands.
+The client does not retry a lost conditional race; the caller owns retries. Multi-key atomic
+batches and conditional delete are out of scope.
 
-## Dependency graph
+## Dependency pins
 
-```mermaid
-flowchart LR
-  B0["B0 · pin sc-http-lean"] --> B1["B1 · time (upstream Http.Time)"]
-  B0 --> B2["B2 · XML + errors"]
-  B0 --> B3["B3 · transport + peer"]
-  B1 --> B7["B7 · presign"]
-  B1 --> B12["B12 · Azure auth"]
-  B2 --> B4["B4 · object ops"]
-  B3 --> B4
-  B2 --> B5["B5 · listing"]
-  B3 --> B5
-  B2 --> B6["B6 · multipart"]
-  B4 --> B6
-  B4 --> B8["B8 · retry/redirect"]
-  B5 --> B8
-  B4 --> B9["B9 · providers"]
-  B5 --> B9
-  B6 --> B9
-  B7 --> B9
-  B7 --> B10["B10 · SigV4 proofs"]
-  B5 --> B11["B11 · plan/list proofs"]
-  B6 --> B11
-  B2 --> B13["B13 · Azure backend"]
-  B3 --> B13
-  B12 --> B13
-  B4 --> B14["B14 · S3 facade + examples"]
-  B5 --> B14
-  B6 --> B14
-  B7 --> B14
-  B8 --> B14
-  B9 --> B14
-  B13 --> B15["B15 · Azure facade"]
-```
+- `sc-http-lean` `v0.15.1`, commit
+  `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`, with LeanIn `0.9.2`.
+- `sc-crypto-ffi` `v0.1.0`, commit `1183ccc29997213aeccc631367b389e5e61ec031`; SHA-256 comes
+  from OpenSSL through that package, while HMAC-SHA256, hex, and base64 are Lean.
+- `lexpat` at commit `5f9a8fb9b622670c67392866a3089c26f16edf3c`; XML parsing and the multipart
+  completion writer use that library.
 
-After B0 the frontier is B1, B2, and B3. B1 unlocks B7 and B12; B2 and B3 unlock B4 and B5; B4
-unlocks B6 and B8; B5 unlocks B8 and B11 with B6; B9 waits for the operation surface; B14 is the S3 integration point, and B15 is the Azure
-facade. B15 adds new files only and changes no S3 surface.
+The next upstream runtime migration (LeanIn 0.10 / `sc-http-lean` v0.16) is a separate change;
+this release remains on the documented `v0.15.1` pin.
 
-## Shared interfaces
+## Verification
 
-| Interface | Owner | Surface | Consumers |
-| --- | --- | --- | --- |
-| `S3Base` | B0 | `Blob/S3.lean` | B4, B6, B7, B8, B9, B11, B14 |
-| `SigV4` | B0 | `Blob/SigV4.lean` | B4, B5, B6, B7, B10 |
-| `Crypto` | B0 | `ScCrypto` (`sc-crypto-ffi`) | B12 |
-| `HttpTransport` | B0 | `Blob/Transport.lean` | B3, B4, B5, B6, B8, B13, B14 |
-| `Time` | upstream `sc-http-lean` | `Http.Time` | B7, B12 |
-| `XmlCodec` | B2 | `Blob/Xml.lean` | B5, B6, B13 |
-| `S3Error` | B2 | `Blob/S3/Error.lean` | B4, B5, B6, B8 |
-| `TestPeer` | B3 | `tests/peer/` | B4, B5, B6 |
-| `Provider` | B9 | `Blob/Provider.lean` | B14 |
-| `AzureAuth` | B12 | `Blob/Azure/Auth.lean` | B13, B14 |
-
-Every other type or module stays inside its owning item. A change to a shared surface is a
-decision for the owner, not an edit from a consumer.
-
-## Evidence policy
-
-- Pure values and codecs use published vectors and golden documents: FIPS 180-4, RFC 4231,
-  RFC 4648, the AWS SigV4 and S3 presigned-URL examples, Azure Shared Key examples, and
-  hand-written XML fixtures.
-- Network behavior uses the loopback peer. No check calls a live provider, a public network, or
-  an external service.
-- A theorem states its contract: what the client guarantees and what is assumed about the server.
-  The accepted axioms are exactly `{propext, Classical.choice, Quot.sound}`; `sorry` and
-  `native_decide` are not accepted.
-- Secrets and presigned URLs are bearer material. A check fails if an access key, secret key,
-  session token, or signature appears in `Repr`, a log line, or an error string.
-- Live provider interop is a manual exercise with real credentials, reported as observed; it is not
-  part of the common gate.
-
-## Out of scope for this roadmap
-
-Checksum headers, ACL and policy subresources, object tagging, object lock, copy operations,
-HTTP/2, compression, the native GCS JSON API, and live multi-provider interop. Each becomes a new
-item once the core S3 and Azure paths are delivered.
-
-## v0.5.0 adoption
-
-`sc-http-lean` `v0.5.0` (annotated tag object
-`8611f026e4fbac3f0a372322662f8e62bf1a7956` resolving to commit
-`ef92459f3da8972b062351fa286b85f9a1a5b0f4`) closes upstream #35
-and #40 and wires the request renderer to the public `requestAuthority`/`requestTarget`
-accessors, so the signer and the head read one definition. The B0–B16 work is delivered on
-`main`; the current plan is three items:
-
-- **C1** moves the pin from `v0.4.0` to `v0.5.0`, adapts the Azure SAS reader to
-  `Http.Query.encodedPairs`' option values (a bare `sig` carries no value; `sig=` carries an
-  explicit empty one) without changing which SAS URLs are accepted, and records the pin in the
-  repository docs. The adapter packages, the example packages, and the test packages pin the
-  same revision independently, so C1 updates their Lakefiles and manifests as well; the root
-  build and the gate then resolve one revision. The focused raw-form regression in
-  `tests/azure/ClientContract.lean` covers a bare `sig`, an explicit `sig=`, and the duplicate
-  first-match admission, so the unchanged-acceptance claim is behaviorally witnessed. A
-  dependency revision requires the build, the
-  check executable, both axiom audits, and the automatic loopback suites to be re-run. Upstream #14 and #15 remain open,
-  need core Lean and `sc-tls` changes, and are not on this path.
-- **C2** surfaces a final response that arrives during an upload before the request body is
-  complete, through both runtime adapters (upstream #35), so an error does not wait for the
-  remaining body.
-- **C3** bounds a buffered response body (upstream #40): a body over the configured bound fails
-  with a typed error instead of being assembled without limit.
-
-C2 and C3 both touch the adapter packages and the `Blob.Transport` seam, so they land serialized
-after C1. The gate is `tests/gate/run.sh`: the build, the check executable, both axiom audits,
-and the automatic loopback suites. The RustFS smoke stays a manual exercise.
-
-Upstream #50, the migration of `sc-http-lean` to LeanIn `v0.7.0`, is pending and the upstream
-project has postponed it. C1 therefore does not move LeanIn: the pinned revision resolves
-LeanIn `v0.6.1`, and that is the runtime the adapter packages build against.
-
-## v0.6.0 early response
-
-`sc-http-lean` `v0.6.0` (annotated tag object
-`e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, peeled commit
-`d3648cf651880d97af92c22ba94886f9bd43c6f9`) closes #53: the exchange
-observes a final response while a source-backed request body is being written. It includes the
-v0.5.1 `sc_tls` v0.3.0 change, so the TLS-only bump needs no separate step.
-
-- **P1** moves the pin from `v0.5.0` to `v0.6.0` across the workspace and re-runs the build, the
-  check executable, both axiom audits and the automatic loopback suites; existing behavior is
-  preserved.
-- **C2** resumes the parked early-response item on that base: a peer reads part of a source-backed
-  upload body, sends the final response while the write is active, and stops; each adapter
-  surfaces the response and stops the remaining source, instead of writing it all or deadlocking.
-  The v0.6.0 exchange is available upstream; C2 will use it on this base, and the blob adapters do
-  not expose early-response behavior yet.
-
-Upstream #14 and #15 remain open behind core Lean and `sc-tls` changes; #50 (LeanIn 0.7.0) and
-#19 (HTTP/2) are unrelated to this path.
-
-
-
-
-## Conditional-write delivery
-
-The blob client needs one-key compare-and-set writes: a caller reads a value and its version
-token, then writes only if that token is still current. At the start of this work, S3 could
-create-if-absent but neither backend could safely replace a known version, and a put discarded
-the new token. This delivery adds the shared precondition surface and the backend
-implementations; public documentation follows in C4.
-
-The design uses one opaque precondition token, not an ETag-typed header: an ETag for the
-S3-compatible and Azure paths, and a GCS generation for the Google XML path. Each provider
-descriptor declares whether conditional writes are available and which token kind it accepts;
-a token/provider pair that cannot be honoured is refused before any request is built.
-Existing `ifNoneMatch` remains for compatibility, but supplying it together with the new
-precondition is refused. Azure gains typed conflict and not-found outcomes for a lost race.
-GCS generation conditions are signed; the signer currently signs conditionals and `x-amz-*`
-headers but not `x-goog-*`, so that changes with this work. R2, B2, and Hetzner remain
-unverified until conditional-write evidence exists for them.
-
-The work is split into four independently reviewable items. C1 establishes the shared model
-and provider capability, C2 applies it to the S3-compatible path including GCS generation
-conditions, C3 applies it to Azure, and C4 records the cross-backend contracts, live
-observations, smoke result, and public documentation. C1 is the one interface gate and C4 is
-the integration evidence, so their single-item levels are intentional; C2 and C3 are parallel
-consumers. The sc-http-lean pin update is separate and follows the upstream v0.15.1 patch.
-
-Out of scope: multi-key atomic batches, client-side retry loops, and conditional delete. The
-caller owns retries; a lost race is returned, not retried.
-
-```json
-{
-  "version": 2,
-  "amendments": [
-    {
-      "revision": 2,
-      "source": "#proposal",
-      "reason": "C1 found the historical R2 conditional-write claim in SPIKE.md conflicts with the current unverified/refusal policy; C4 is the documentation owner and must reconcile it before advertising provider support.",
-      "changes": [
-        {
-          "item": "C4",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "tests/live",
-            "tests/live-leanin",
-            "tests/s3-smoke",
-            "README.md",
-            "AGENTS.md"
-          ],
-          "to": [
-            "tests/live",
-            "tests/live-leanin",
-            "tests/s3-smoke",
-            "README.md",
-            "AGENTS.md",
-            "SPIKE.md"
-          ]
-        }
-      ]
-    },
-    {
-      "revision": 3,
-      "source": "#proposal",
-      "reason": "C3 review found the existing Blob/Azure/Facade.lean PutBlobOptions docstring omits the new precondition; C4 owns documentation reconciliation before any public claim. Add the docstring path to C4's documentation scope; C3 does not edit it.",
-      "changes": [
-        {
-          "item": "C4",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "tests/live",
-            "tests/live-leanin",
-            "tests/s3-smoke",
-            "README.md",
-            "AGENTS.md",
-            "SPIKE.md"
-          ],
-          "to": [
-            "tests/live",
-            "tests/live-leanin",
-            "tests/s3-smoke",
-            "README.md",
-            "AGENTS.md",
-            "SPIKE.md",
-            "Blob/Azure/Facade.lean"
-          ]
-        }
-      ]
-    },
-    {
-      "revision": 4,
-      "source": "#proposal",
-      "reason": "C3's documentation stage found docs/azure.md (dedicated reader-facing Azure page) omits the new precondition and typed lost-race outcomes. C4 owns documentation; add the page. C3-owned code docstrings are accurate.",
-      "changes": [
-        {
-          "item": "C4",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "tests/live",
-            "tests/live-leanin",
-            "tests/s3-smoke",
-            "README.md",
-            "AGENTS.md",
-            "SPIKE.md",
-            "Blob/Azure/Facade.lean"
-          ],
-          "to": [
-            "tests/live",
-            "tests/live-leanin",
-            "tests/s3-smoke",
-            "README.md",
-            "AGENTS.md",
-            "SPIKE.md",
-            "Blob/Azure/Facade.lean",
-            "docs/azure.md"
-          ]
-        }
-      ]
-    }
-  ],
-  "collector": "dag/conditional-put",
-  "base": "origin/main",
-  "merge": "merge",
-  "delivery": "branch",
-  "ci": "advisory",
-  "gate": "nix develop path:$PWD -c tests/gate/run.sh",
-  "interfaces": [
-    {
-      "id": "CAS",
-      "name": "precondition token and provider mapping",
-      "owner": "C1",
-      "surface": [
-        "Blob/Condition.lean",
-        "Blob/Provider.lean"
-      ]
-    }
-  ],
-  "settlements": [],
-  "items": [
-    {
-      "id": "C1",
-      "title": "Precondition model and provider capability",
-      "outcome": "A shared precondition token distinguishes ETags from GCS generations; each provider descriptor declares conditional-write support and the token kind it accepts; an unsupported provider or token pair is refused before a request is built; setting both ifNoneMatch and the new precondition is refused.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Blob/Condition.lean",
-        "Blob/Provider.lean",
-        "tests/provider/"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/c1-precondition",
-      "evidence": [
-        "provider capability matrix for conditional writes and token kinds",
-        "precondition-to-header mapping checks for ETag and generation",
-        "refusal cases for unsupported provider/token pairs and for ifNoneMatch plus precondition"
-      ],
-      "commit": "blob: add shared precondition model and provider capability"
-    },
-    {
-      "id": "C2",
-      "title": "S3 and GCS conditional PUT",
-      "outcome": "A caller can write on the S3-compatible path with createOnly or matches, including a GCS generation condition; a put returns the new metadata token; GCS generation conditions are signed; 409 and 412 map to conflict and 404 maps to notFound without an internal retry.",
-      "dependsOn": [
-        "C1"
-      ],
-      "consumes": [
-        "CAS"
-      ],
-      "ownedPaths": [
-        "Blob/S3.lean",
-        "Blob/S3/",
-        "Blob/SigV4.lean",
-        "tests/s3-object/"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/c2-s3-cas",
-      "evidence": [
-        "S3 conditional-put contracts covering 200, 412, 409, and 404",
-        "GCS generation render and signing checks",
-        "put result metadata carrying the new ETag or generation"
-      ],
-      "commit": "s3: add conditional PUT and result metadata"
-    },
-    {
-      "id": "C3",
-      "title": "Azure conditional PUT",
-      "outcome": "A caller can write an Azure blob with createOnly or matches, receives the new metadata token, and a lost race is a typed conflict or not-found outcome rather than an untyped status; the conditional headers remain part of the Shared Key signature.",
-      "dependsOn": [
-        "C1"
-      ],
-      "consumes": [
-        "CAS"
-      ],
-      "ownedPaths": [
-        "Blob/Azure/Client.lean",
-        "tests/azure/"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/c3-azure-cas",
-      "evidence": [
-        "Azure conditional-put contracts covering 200, 412, 409, and 404",
-        "typed conflict and notFound outcomes",
-        "put result metadata carrying the new ETag"
-      ],
-      "commit": "azure: add conditional PUT and lost-race outcomes"
-    },
-    {
-      "id": "C4",
-      "title": "Cross-backend evidence and documentation",
-      "outcome": "The live harnesses and the local S3 smoke record the conditional-write behavior they can observe, including a provider refusal where unsupported; the README and repository instructions state the contract, the provider limits, and the no-retry rule.",
-      "dependsOn": [
-        "C2",
-        "C3"
-      ],
-      "ownedPaths": [
-        "tests/live",
-        "tests/live-leanin",
-        "tests/s3-smoke",
-        "README.md",
-        "AGENTS.md",
-        "SPIKE.md",
-        "Blob/Azure/Facade.lean",
-        "docs/azure.md"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/c4-cas-evidence",
-      "evidence": [
-        "live conditional-write rows for the providers exercised",
-        "RustFS smoke result for conditional writes recorded, or the provider limitation recorded",
-        "documentation statements matching the implemented contract"
-      ],
-      "commit": "tests: record conditional-write behavior and documentation"
-    },
-    {
-      "id": "B1",
-      "title": "Pin sc-http-lean v0.15.1",
-      "outcome": "Every workspace manifest resolves sc-http-lean v0.15.1 and its LeanIn 0.9.2 transport; the build, gate, axiom/IAM checks, and RustFS smoke pass; the close/deadline transport regression is resolved.",
-      "dependsOn": [
-        "C4"
-      ],
-      "ownedPaths": [
-        "lakefile.lean",
-        "lake-manifest.json",
-        "packages/transport-std/",
-        "packages/transport-leanin/",
-        "tests/",
-        "examples/",
-        "AGENTS.md",
-        "README.md"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/b1-http-v0151",
-      "evidence": [
-        "sc-http-lean v0.15.1 pinned at commit 337aec8f443c59efdffd8f7e5a10880b7bb1b4aa with LeanIn 0.9.2",
-        "build, full gate, axiom/IAM checks, and RustFS smoke pass",
-        "dependency pin statements updated in AGENTS/README"
-      ],
-      "commit": "deps: pin sc-http-lean v0.15.1"
-    }
-  ]
-}
-```
+The repository gate compiles the library, runs the check executable, audits the accepted axiom
+set, exercises SigV4/IAM vectors, and runs the loopback suites. The local RustFS smoke is a
+manual loopback exercise. Live provider rows are recorded only where the required credentials
+and resources exist; unavailable providers are reported as gated rather than as passing
+evidence.

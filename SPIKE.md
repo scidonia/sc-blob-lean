@@ -342,8 +342,8 @@ header text), #32 (`TransportStd` connect timeout).
 1. **Streaming uploads. Resolved for the object PUT and multipart part upload.**
    `sc-http-lean` v0.6.0 provides `Request.bodySource` with replayable
    `BodySource`/`BodyReader`; the package was pinned at
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.12.0`,
-   `d58f3c419be5b82794a45f9854973884f56051c0`). Those two operations accept either a whole
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.15.1`,
+   `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`, with LeanIn `0.9.2`). Those two operations accept either a whole
    `ByteArray` or a source, while other S3 operations remain whole-body only. A source request
    is signed as `UNSIGNED-PAYLOAD` because the builders never open or hash it, its declared
    length supplies `Content-Length`, and an undeclared length uses ordinary chunked framing
@@ -365,8 +365,8 @@ header text), #32 (`TransportStd` connect timeout).
 5. **`sc-http-lean` pin.** At spike time, `lakefile.lean` required tag `v0.6.0`; the annotated
    tag object was `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, and the Lake-generated manifest
    recorded `inputRev: v0.6.0` and peeled revision
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.12.0`
-   (`d58f3c419be5b82794a45f9854973884f56051c0`); this section records the spike-time baseline. The
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.15.1`
+   (`337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`), with LeanIn `0.9.2`; this section records the spike-time baseline. The
    earlier `v0.5.0` pin (`8611f026e4fbac3f0a372322662f8e62bf1a7956` →
    `ef92459f3da8972b062351fa286b85f9a1a5b0f4`), the `v0.4.0` pin
    (`b843d56fc1be36d369307204cf60d8d8726250ee` →

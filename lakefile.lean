@@ -14,7 +14,7 @@ plain `lake build` compiles the library and its theorems only.
 -/
 
 package blob where
-  version := v!"0.1.1"
+  version := v!"0.2.0"
   description := "A blob-storage client for Lean 4 with an S3-compatible core and an Azure Blob backend."
   keywords := #["s3", "blob", "object-storage", "sigv4"]
   license := "Apache-2.0"
