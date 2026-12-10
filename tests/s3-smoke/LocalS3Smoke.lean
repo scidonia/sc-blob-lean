@@ -10,7 +10,14 @@
   * put, get, head, list, and delete one object, comparing the returned bytes and metadata;
   * create a multipart upload of two parts, complete it, and read the concatenated object;
   * issue a presigned GET and a presigned PUT and verify the served bytes and content type;
-  * present a presigned GET whose lifetime has elapsed and require an expiry refusal.
+  * present a presigned GET whose lifetime has elapsed and require an expiry refusal;
+  * run one conditional-write sequence on a fresh key through the test-only AWS descriptor
+    retargeted to loopback, and report whether the service enforced the sequence or refused a
+    conditional call as unimplemented.
+
+  The conditional-write record is evidence about this loopback service only. The descriptor is
+  the AWS S3 profile addressed path-style, with its endpoint moved and nothing else: it is not
+  an AWS live result and not a compatibility claim about another provider.
 
   Every exchange goes through `Blob.Transport.Std`, the `Blob.Transport` instance over
   `Std.Async`; the request builders and the presigner stay the published pure functions. The
@@ -28,6 +35,8 @@ import Blob.S3.List
 import Blob.S3.Presign
 import Blob.S3.Xml
 import Blob.Xml
+import Blob.Condition
+import Blob.Provider
 import BlobTransportStd
 
 open Blob
@@ -372,6 +381,130 @@ def presignedRequest (stage : String) (method : Http.Method)
   | some url => pure { method, url }
   | none => abort stage "the presigner produced a link that is not an absolute URL"
 
+/-! ## Conditional writes
+
+The smoke exercises the shared conditional-write route against the loopback service through a
+test-only descriptor: the AWS S3 profile addressed path-style, with its endpoint moved to the
+loopback port and nothing else changed. The descriptor's ETag capability and its S3 wire mapping
+are what the sequence drives; the record is evidence about this local service, not an AWS live
+result. -/
+
+/-- The test-only write profile: `Blob.Provider.aws "us-east-1" .path` with its endpoint
+retargeted to the loopback service the smoke started. Only the endpoint moves, so the provider
+identity, the endpoint's region, the ETag conditional-write capability, and the S3 wire mapping
+stay the descriptor's own. -/
+def loopbackWriteDescriptor (port : Nat) : IO Blob.Provider.Descriptor :=
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error _ =>
+      abort "conditional.write" "the AWS descriptor did not accept path-style addressing"
+  | .ok descriptor =>
+      pure
+        { descriptor with
+          endpoint :=
+            { descriptor.endpoint with
+              scheme := "http"
+              host := "127.0.0.1"
+              port := some port
+              pathStyle := true } }
+
+/-- One conditional write's answer: the metadata of an accepted write, which carries the token a
+later write compares, or the provider's decoded refusal. A transport, builder, signer, or decode
+failure is neither, so it stops the run at the step that produced it. -/
+inductive WriteAnswer where
+  | written (metadata : Blob.S3.Object.Metadata)
+  | refused (response : Blob.S3.Error.Response)
+
+/-- `PUT` one object under the shared precondition on the descriptor's conditional route. The
+descriptor supplies the endpoint and the capability the condition is rendered from, so the
+condition reaches the wire before signing. -/
+def conditionalPut (client : Blob.Client StdM) (descriptor : Blob.Provider.Descriptor)
+    (object : Blob.S3.ObjectRef) (body : ByteArray) (contentType : String)
+    (precondition : Blob.Condition.Precondition) : IO WriteAnswer := do
+  match ← Blob.Transport.Std.runStd {}
+      (Blob.S3.Object.putObjectWithVersion client descriptor object (.bytes body)
+        { contentType := some contentType, precondition := some precondition }) with
+  | .ok metadata => pure (.written metadata)
+  | .error (.service response) => pure (.refused response)
+  | .error failure => abort "conditional.write" (objectFailureText failure)
+
+/-- The version token an accepted conditional write returned, which the next write compares. -/
+def writeToken (stage : String) (metadata : Blob.S3.Object.Metadata) :
+    IO Blob.Condition.PreconditionToken :=
+  match metadata.version with
+  | some token => pure token
+  | none => abort stage "the accepted write returned no version token"
+
+/-- Whether a refusal is the provider's explicit statement that it does not implement the
+conditional write: the exact `NotImplemented` code under the `other` class the error table gives
+a code it does not name. Any other class or code is a client-visible failure, not a provider
+limitation. -/
+def notImplementedRefusal (response : Blob.S3.Error.Response) : Bool :=
+  response.«class» == .other && response.code == "NotImplemented"
+
+/-- Whether a refusal is the lost race the sequence requires: the error table's conflict class,
+which covers the conditional-write codes a competing or stale condition is answered with. -/
+def conflictRefusal (response : Blob.S3.Error.Response) : Bool :=
+  response.«class» == .conflict
+
+/-- The record fields of the enforcement sequence, in the form the smoke's contract parses. -/
+def supportedFields : String :=
+  "result=supported createOnly=success duplicate=conflict matches=success stale=conflict"
+
+/-- The record fields for a conditional call the provider answered with the exact
+`NotImplemented` refusal, or the failure the run reports for any other refusal at that step. -/
+def refusalOutcome (stepName : String) (response : Blob.S3.Error.Response) : IO String :=
+  if notImplementedRefusal response then
+    pure s!"result=provider-refusal step={stepName} class=other code=NotImplemented"
+  else
+    abort "conditional.write"
+      s!"{stepName} was refused with class {repr response.«class»} code {response.code}"
+
+/-- Drive the conditional-write sequence on one fresh key and return the fields of its single
+status record. Four distinct bodies are written in order: create-only, a duplicate create-only
+on the same key, the matching replacement carrying the token create-only returned, and a write
+carrying that same now-stale token after the replacement. Between the last two writes the
+returned token must change, so the stale token is demonstrably older than the current one.
+
+A provider that answers the first refused conditional call with the exact `NotImplemented` code
+and `other` class has no conditional-write support to exercise, and that step is reported as the
+limitation. Every other answer must be the enforcement sequence: a duplicate create, a write
+under a matching token, and a write under the stale token are each either accepted or refused,
+and an accepted duplicate or stale write is a failure because it shows the condition was
+dropped. -/
+def conditionalSequence (client : Blob.Client StdM) (descriptor : Blob.Provider.Descriptor)
+    (object : Blob.S3.ObjectRef) (contentType : String)
+    (createBody duplicateBody replacementBody staleBody : ByteArray) : IO String := do
+  match ← conditionalPut client descriptor object createBody contentType .createOnly with
+  | .refused response => refusalOutcome "createOnly" response
+  | .written created => do
+      let firstToken ← writeToken "conditional.write" created
+      match ← conditionalPut client descriptor object duplicateBody contentType .createOnly with
+      | .written _ =>
+          abort "conditional.write"
+            "the duplicate create-only write was accepted, so the condition was dropped"
+      | .refused duplicate =>
+          if !conflictRefusal duplicate then
+            refusalOutcome "duplicate" duplicate
+          else
+            match ← conditionalPut client descriptor object replacementBody contentType
+                (.matches firstToken) with
+            | .refused response => refusalOutcome "matches" response
+            | .written replaced => do
+                let nextToken ← writeToken "conditional.write" replaced
+                if nextToken == firstToken then
+                  abort "conditional.write"
+                    "the matching write returned the token it replaced"
+                match ← conditionalPut client descriptor object staleBody contentType
+                    (.matches firstToken) with
+                | .written _ =>
+                    abort "conditional.write"
+                      "the stale-token write was accepted, so the condition was dropped"
+                | .refused stale =>
+                    if conflictRefusal stale then
+                      pure supportedFields
+                    else
+                      refusalOutcome "stale" stale
+
 /-! ## Entry point -/
 
 /-- The instant both the server and this client observe, built from the epoch second the caller
@@ -617,6 +750,19 @@ def run (args : List String) : IO Bool := do
                 if uploadedType != some contentType then
                   abort "presigned.put" "the read-back content type differed from the upload"
                 pure s!"key={presignedKey} bytes={uploaded.size} content-type={contentType}"
+
+  -- The conditional-write sequence runs last and on its own fresh key, through the test-only AWS
+  -- profile retargeted to this loopback service. A bucket failure skips it instead of reporting
+  -- a provider result.
+  let _ ← reporter.check "conditional.write" #["bucket.create"] do
+    let descriptor ← loopbackWriteDescriptor port
+    let conditionalKey := "conditional/object.txt"
+    let conditionalObject : Blob.S3.ObjectRef := { bucket, key := conditionalKey }
+    conditionalSequence client descriptor conditionalObject contentType
+      "the conditional create body\n".toUTF8
+      "the conditional duplicate body\n".toUTF8
+      "the conditional replacement body\n".toUTF8
+      "the conditional stale body\n".toUTF8
 
   reporter.nonPass.get
 
