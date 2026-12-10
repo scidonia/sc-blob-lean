@@ -420,6 +420,34 @@ caller owns retries; a lost race is returned, not retried.
         "documentation statements matching the implemented contract"
       ],
       "commit": "tests: record conditional-write behavior and documentation"
+    },
+    {
+      "id": "B1",
+      "title": "Pin sc-http-lean v0.15.1",
+      "outcome": "Every workspace manifest resolves sc-http-lean v0.15.1 and its LeanIn 0.9.2 transport; the build, gate, axiom/IAM checks, and RustFS smoke pass; the close/deadline transport regression is resolved.",
+      "dependsOn": [
+        "C4"
+      ],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "packages/transport-std/",
+        "packages/transport-leanin/",
+        "tests/",
+        "examples/",
+        "AGENTS.md",
+        "README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/b1-http-v0151",
+      "evidence": [
+        "sc-http-lean v0.15.1 pinned at commit 337aec8f443c59efdffd8f7e5a10880b7bb1b4aa with LeanIn 0.9.2",
+        "build, full gate, axiom/IAM checks, and RustFS smoke pass",
+        "dependency pin statements updated in AGENTS/README"
+      ],
+      "commit": "deps: pin sc-http-lean v0.15.1"
     }
   ]
 }
