@@ -180,195 +180,120 @@ Upstream #14 and #15 remain open behind core Lean and `sc-tls` changes; #50 (Lea
 
 
 
-## Work DAG: remaining surface, tests and fixes
+## Conditional-write delivery
 
-This section is the plan of record for the remaining blob work: the untested new surface,
-the test-harness setup, the filed defects, and the provider matrix once the extra accounts
-exist. Each item is an independently reviewable slice with its own branch and evidence;
-the collector is `dag/blob-remaining`, and `main` is only reached by the final pull request.
+The blob client needs one-key compare-and-set writes: a caller reads a value and its version
+token, then writes only if that token is still current. Today S3 can create-if-absent but
+neither backend can safely replace a known version, and a put discards the new token.
 
-A prefixed `A` item adds surface and tests; `F` items close the filed defects; `P1` runs
-the matrix on the additional providers once their credentials exist. Every fix item owes a
-behavior contract for the externally visible outcome, and the live harness row that
-observes it.
+The design uses one opaque precondition token, not an ETag-typed header: an ETag for the
+S3-compatible and Azure paths, and a GCS generation for the Google XML path. Each provider
+descriptor declares whether conditional writes are available and which token kind it accepts;
+a token/provider pair that cannot be honoured is refused before any request is built.
+Existing `ifNoneMatch` remains for compatibility, but supplying it together with the new
+precondition is refused. Azure gains typed conflict and not-found outcomes for a lost race.
+GCS generation conditions are signed; the signer currently signs conditionals and `x-amz-*`
+headers but not `x-goog-*`, so that changes with this work. R2, B2, and Hetzner remain
+unverified until conditional-write evidence exists for them.
+
+The work is split into four independently reviewable items. C1 establishes the shared model
+and provider capability, C2 applies it to the S3-compatible path including GCS generation
+conditions, C3 applies it to Azure, and C4 records the cross-backend contracts, live
+observations, smoke result, and public documentation. C1 is the one interface gate and C4 is
+the integration evidence, so their single-item levels are intentional; C2 and C3 are parallel
+consumers. The sc-http-lean pin update is separate and follows the upstream v0.15.1 patch.
+
+Out of scope: multi-key atomic batches, client-side retry loops, and conditional delete. The
+caller owns retries; a lost race is returned, not retried.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/blob-remaining",
+  "collector": "dag/conditional-put",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop path:$PWD -c lake build",
+  "gate": "nix develop path:$PWD -c tests/gate/run.sh",
   "interfaces": [
     {
-      "id": "LIVE",
-      "name": "live interop harness and its provider rows",
-      "owner": "A3",
-      "surface": ["tests/live/", "tests/live-leanin/"]
+      "id": "CAS",
+      "name": "precondition token and provider mapping",
+      "owner": "C1",
+      "surface": ["Blob/Condition.lean", "Blob/Provider.lean"]
     }
   ],
   "settlements": [],
   "items": [
     {
-      "id": "A3",
-      "title": "Live harness shared setup and remaining probes",
-      "outcome": "The live harness sets and clears its own retention/immutability fixtures, and the Azure container-metadata, container-list marker and copy-status rows observe the provider outcomes.",
+      "id": "C1",
+      "title": "Precondition model and provider capability",
+      "outcome": "A shared precondition token distinguishes ETags from GCS generations; each provider descriptor declares conditional-write support and the token kind it accepts; an unsupported provider or token pair is refused before a request is built; setting both ifNoneMatch and the new precondition is refused.",
       "dependsOn": [],
-      "ownedPaths": ["tests/live/", "tests/live-leanin/"],
-      "overlap": "serialize",
-      "order": 1,
-      "profile": "Focused",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/a3-live-setup",
-      "evidence": ["live harness run against GCS/R2/Azure with the probe fixtures self-contained"],
-      "commit": "tests: make the live fixtures self-contained and record Azure metadata rows"
-    },
-    {
-      "id": "A1",
-      "title": "Azure blob listing and object versions",
-      "outcome": "Callers list blobs with prefix, delimiter, marker and versions through the Azure client, and the live harness observes the listing and version rows.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/Azure/", "tests/azure/"],
-      "overlap": "serialize",
-      "order": 7,
+      "ownedPaths": ["Blob/Condition.lean", "Blob/Provider.lean", "tests/provider/"],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/a1-azure-list",
-      "evidence": ["Azure client contract tests for the listing parse", "live listing/versions rows"],
-      "commit": "azure: add blob listing with prefixes, markers and versions"
+      "branch": "wi/c1-precondition",
+      "evidence": [
+        "provider capability matrix for conditional writes and token kinds",
+        "precondition-to-header mapping checks for ETag and generation",
+        "refusal cases for unsupported provider/token pairs and for ifNoneMatch plus precondition"
+      ],
+      "commit": "blob: add shared precondition model and provider capability"
     },
     {
-      "id": "A2",
-      "title": "S3 conditional, checksum, ACL and part-copy surface",
-      "outcome": "The S3 client carries Content-MD5 and If-None-Match on a put, exposes object/bucket ACLs, UploadPartCopy and ListMultipartUploads, each with a contract and a live row.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/", "tests/s3-"],
-      "overlap": "serialize",
-      "order": 8,
+      "id": "C2",
+      "title": "S3 and GCS conditional PUT",
+      "outcome": "A caller can write on the S3-compatible path with createOnly or matches, including a GCS generation condition; a put returns the new metadata token; GCS generation conditions are signed; 409 and 412 map to conflict and 404 maps to notFound without an internal retry.",
+      "dependsOn": ["C1"],
+      "consumes": ["CAS"],
+      "ownedPaths": ["Blob/S3.lean", "Blob/S3/", "Blob/SigV4.lean", "tests/s3-object/"],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/a2-s3-surface",
-      "evidence": ["scripted-peer contract cases", "live rows for the conditional/checksum/ACL/part-copy cases"],
-      "commit": "s3: add conditional, checksum, ACL and multipart copy surface"
+      "branch": "wi/c2-s3-cas",
+      "evidence": [
+        "S3 conditional-put contracts covering 200, 412, 409, and 404",
+        "GCS generation render and signing checks",
+        "put result metadata carrying the new ETag or generation"
+      ],
+      "commit": "s3: add conditional PUT and result metadata"
     },
     {
-      "id": "F1",
-      "title": "Delete semantics and Azure delete mapping",
-      "outcome": "An absent-key delete succeeds on the S3 surface for GCS as it does for R2/AWS while a missing bucket remains a typed failure, and the Azure delete maps the missing-blob 404 to its documented outcome; both have contracts and live rows.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/Object.lean", "Blob/Azure/Client.lean", "tests/s3-", "tests/azure/"],
-      "overlap": "serialize",
-      "order": 2,
+      "id": "C3",
+      "title": "Azure conditional PUT",
+      "outcome": "A caller can write an Azure blob with createOnly or matches, receives the new metadata token, and a lost race is a typed conflict or not-found outcome rather than an untyped status; the conditional headers remain part of the Shared Key signature.",
+      "dependsOn": ["C1"],
+      "consumes": ["CAS"],
+      "ownedPaths": ["Blob/Azure/Client.lean", "tests/azure/"],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/f1-delete",
-      "evidence": ["behavior contract: 204, 404 NoSuchKey, 404 NoSuchBucket", "live delete-missing rows on GCS/R2/Azure"],
-      "commit": "delete: normalize a missing-key 404 and map the Azure missing blob"
+      "branch": "wi/c3-azure-cas",
+      "evidence": [
+        "Azure conditional-put contracts covering 200, 412, 409, and 404",
+        "typed conflict and notFound outcomes",
+        "put result metadata carrying the new ETag"
+      ],
+      "commit": "azure: add conditional PUT and lost-race outcomes"
     },
     {
-      "id": "F2",
-      "title": "Bucket-level capability and error codes",
-      "outcome": "The S3 client and provider descriptors state ListBuckets/CreateBucket support per provider, and the missing-bucket code (GCS NoSuchBucket vs R2 AccessDenied) is observable without guessing.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/", "Blob/Provider.lean", "tests/s3-"],
-      "overlap": "serialize",
-      "order": 3,
+      "id": "C4",
+      "title": "Cross-backend evidence and documentation",
+      "outcome": "The live harnesses and the local S3 smoke record the conditional-write behavior they can observe, including a provider refusal where unsupported; the README and repository instructions state the contract, the provider limits, and the no-retry rule.",
+      "dependsOn": ["C2", "C3"],
+      "ownedPaths": ["tests/live/", "tests/live-leanin/", "tests/s3-smoke/", "README.md", "AGENTS.md"],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/f2-bucket",
-      "evidence": ["provider capability table tests", "live ListBuckets and missing-bucket rows"],
-      "commit": "s3: declare bucket capabilities and preserve missing-bucket codes"
-    },
-    {
-      "id": "F3",
-      "title": "Object tags and multi-object delete capability",
-      "outcome": "Tagging and multi-object delete are declared supported or unsupported per provider, and an unsupported call fails with a documented error rather than a bare service error.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/", "tests/s3-"],
-      "overlap": "serialize",
-      "order": 4,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/f3-tags",
-      "evidence": ["capability contract per provider", "live tag and multi-delete rows"],
-      "commit": "s3: declare tagging and multi-delete capability"
-    },
-    {
-      "id": "F4",
-      "title": "Region scope and direct SAS",
-      "outcome": "A wrong-region signature is observable as the provider's own refusal or redirect, and the direct Azure service-SAS GET is either honoured or refused for a stated reason, with contracts and live rows.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/", "Blob/Azure/", "tests/s3-", "tests/azure/"],
-      "overlap": "serialize",
-      "order": 5,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/f4-region-sas",
-      "evidence": ["wrong-region and SAS contracts", "live wrong-region and direct-SAS rows"],
-      "commit": "s3: observe region scope; azure: settle the direct service-SAS path"
-    },
-    {
-      "id": "F5",
-      "title": "Customer-supplied keys",
-      "outcome": "The GCS CSEK put/get is either supported through the S3 client or declared unsupported with the provider's refusal, and the same decision is recorded for Azure CSEK.",
-      "dependsOn": ["A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/", "Blob/Azure/", "tests/s3-", "tests/azure/"],
-      "overlap": "serialize",
-      "order": 6,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/f5-csek",
-      "evidence": ["CSEK contract with the provider refusal captured", "live CSEK rows"],
-      "commit": "s3: settle the customer-supplied-key path"
-    },
-    {
-      "id": "F6",
-      "title": "Retention and versioning surface",
-      "outcome": "Bucket retention and object versioning are declared per provider, the GCS version listing works, R2 is declared unsupported, and Azure versions are reachable through the listing from A1.",
-      "dependsOn": ["A1", "A3"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["Blob/S3/", "Blob/Azure/", "tests/s3-", "tests/azure/"],
-      "overlap": "serialize",
-      "order": 9,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/f6-versioning",
-      "evidence": ["versioning capability contract", "GCS version listing, R2 refusal, Azure version rows"],
-      "commit": "s3: settle retention and versioning capability; azure: use the versioned listing"
-    },
-    {
-      "id": "P1",
-      "title": "Provider matrix on the additional backends",
-      "outcome": "The live matrix runs on AWS S3, Backblaze B2 and Hetzner Object Storage once their test buckets and credentials exist, and the observed differences are recorded against the same rows.",
-      "dependsOn": ["A1", "A2", "F1", "F2", "F3", "F4", "F5", "F6"],
-      "consumes": ["LIVE"],
-      "ownedPaths": ["tests/live/", "tests/live-leanin/"],
-      "overlap": "serialize",
-      "order": 10,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/p1-provider-matrix",
-      "evidence": ["live matrix results for AWS/B2/Hetzner", "provider-difference notes recorded"],
-      "commit": "tests: extend the live matrix to the additional providers"
+      "branch": "wi/c4-cas-evidence",
+      "evidence": [
+        "live conditional-write rows for the providers exercised",
+        "RustFS smoke result for conditional writes recorded, or the provider limitation recorded",
+        "documentation statements matching the implemented contract"
+      ],
+      "commit": "tests: record conditional-write behavior and documentation"
     }
   ]
 }
