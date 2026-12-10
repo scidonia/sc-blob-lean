@@ -19,6 +19,17 @@
   value redacts its octets in `Repr`. A service-SAS URL is bearer material: it redacts itself in
   `Repr`, and `SasUrl.render` is the only way to obtain the link text.
 
+  `Blob.Azure.Client.putBlobWithVersion` is the conditional/version-token route. It sends one
+  `PUT Blob` carrying at most one shared `Blob.Condition` precondition on the one key it names:
+  create-only, or a match against the version token the caller holds. Its result carries the
+  response's quoted `ETag` as `Metadata.version`, so a same-key revision chain needs no `HEAD`.
+  The facade's `putBlob` forwards the same request but returns the client's `Unit` result: it
+  returns no metadata and no token, and the facade publishes no metadata-returning write, so a
+  caller that needs the response's token names the client method. Nothing here retries: a lost
+  race is the backend's typed outcome — `409` and `412` as `Failure.conflict`, and a `.matches`
+  write answered `404` as `Failure.notFound` — and the caller chooses whether to re-read,
+  re-create, or stop.
+
   The names here are Azure's own vocabulary, not S3 compatibility. The S3-only operations have
   no entry: there is no `ListBuckets` or multipart upload. Blob listing is the Azure `listBlobs`
   operation, one page at a time with the server's continuation marker. The landed capability
@@ -85,8 +96,13 @@ end CustomerProvidedKey
 The key is accepted only when the request target is HTTPS. -/
 abbrev GetBlobOptions := Blob.Azure.Client.GetBlobOptions
 
-/-- The optional headers a `PUT Blob` carries: content type, metadata, and a customer-provided
-key. The key is accepted only when the request target is HTTPS. -/
+/-- The optional headers a `PUT Blob` carries, taken unchanged from the client: content type,
+metadata, at most one shared compare-and-set precondition, and a customer-provided key. The
+precondition is the single `Blob.Condition.Precondition` the write applies — Azure compares an
+ETag, so a generation token is refused with `Failure.precondition` before a request is built.
+`Blob.Azure.Client.putBlobWithVersion` is the conditional/version-token route that returns the
+token; `Blob.Azure.Facade.putBlob` keeps the `Unit` result and returns none. The key is accepted
+only when the request target is HTTPS. -/
 abbrev PutBlobOptions := Blob.Azure.Client.PutBlobOptions
 
 /-- The options of a `List Containers` request: an optional name prefix and continuation
@@ -166,7 +182,13 @@ def headBlob {m : Type → Type} [Monad m] [Blob.Transport m]
 /-- `PUT` a blob in one request, with the body carried whole and its exact byte count in
 `Content-Length`. A supplied customer-provided key contributes its three `x-ms-encryption-*`
 headers when the request target is HTTPS; on any other scheme the write is refused with the typed
-`Failure.build "customer-provided keys require HTTPS"` before a request is built. -/
+`Failure.build "customer-provided keys require HTTPS"` before a request is built. This entry
+forwards its options to `Blob.Azure.Client.putBlob` and keeps the `Unit` result: it returns no
+metadata and no token, so the conditional/version-token route is
+`Blob.Azure.Client.putBlobWithVersion`, whose `Metadata.version` is the response's quoted `ETag`
+and lets a caller chain the next same-key `.matches` write without a `HEAD`. A lost race is
+`Failure.conflict` for `409` or `412` and `Failure.notFound` for a `.matches` write answered
+`404`, each preserving the status and decoding no provider document; nothing is retried here. -/
 def putBlob {m : Type → Type} [Monad m] [Blob.Transport m]
     (client : Blob.Azure.Client.Client m) (blob : Blob.Azure.Client.BlobRef)
     (body : ByteArray) (options : Blob.Azure.Client.PutBlobOptions := {}) :

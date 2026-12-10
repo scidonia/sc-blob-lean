@@ -5,9 +5,10 @@
   scope region is chosen, which addressing styles the provider documents, the authentication
   scheme, the capability values for `ListBuckets`, bucket creation, multipart upload,
   `UploadPartCopy`, `ListMultipartUploads`, object version listing, presigning, ACLs, object
-  tagging, and multi-object delete, the bucket-retention feature status, and the material
-  quirks that qualify those values. Resolving a descriptor yields an existing `Blob.S3.Endpoint`,
-  so the request builders in `Blob.S3` consume it without knowing which provider produced it.
+  tagging, and multi-object delete, the conditional-write capability and the version token kind
+  it compares, the bucket-retention feature status, and the material quirks that qualify those
+  values. Resolving a descriptor yields an existing `Blob.S3.Endpoint`, so the request builders
+  in `Blob.S3` consume it without knowing which provider produced it.
 
   The capability values are this release's evidence-backed statement, not a claim about what
   the provider protocol can ever do. `Support.unverified` means the available evidence does not
@@ -19,6 +20,16 @@
   `NotImplemented`. A provider page that merely omits the operation is not that evidence. A
   refusal is typed by provider and operation or address style, and never reports an empty
   success.
+
+  `Descriptor.conditionalWrite` is a write precondition's capability rather than an operation
+  this client issues: it records whether the provider documents conditional writes and, when it
+  does, which version token kind it compares. AWS S3 and the GCS XML API document them,
+  comparing an ETag and a generation respectively; the GCS condition is
+  `x-goog-if-generation-match`, not the `If-Match`/`If-None-Match` of a read. Cloudflare R2,
+  Backblaze B2, and Hetzner Object Storage have no established evidence, so their value is
+  `.unverified` and no token kind or mapping is offered. Azure's capability belongs to its own
+  backend and is not represented here. A provider or token kind the capability cannot honor is
+  refused by `Descriptor.preflight` before any request is built.
 
   `Capabilities.retention` is a provider-feature status rather than an operation this client
   issues. It records whether the provider's S3-compatible API offers bucket default retention;
@@ -92,9 +103,12 @@
     and Object Lock retention
     <https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-object-lock-retention/>.
 -/
+import Blob.Condition
 import Blob.S3
 
 namespace Blob.Provider
+
+open Blob.Condition
 
 /-! ## Provider and style identity -/
 
@@ -198,7 +212,7 @@ deriving Repr, BEq, DecidableEq
 /-- The reasons a capability or style can be refused. -/
 inductive RefusalReason where
   /-- The provider documents, or a recorded call reported with a typed `NotImplemented`, that
-  the operation is not implemented. -/
+  the capability is not implemented. -/
   | notImplemented
   /-- The available evidence does not establish that this client can issue the capability;
   fail closed. -/
@@ -233,6 +247,14 @@ deriving Repr, BEq, DecidableEq
 inductive Unsupported where
   | operation (provider : Provider) (operation : Operation) (reason : RefusalReason)
   | addressStyle (provider : Provider) (style : AddressStyle) (reason : RefusalReason)
+  /-- The provider's conditional-write capability does not honor conditional writes; `reason`
+  separates a documented absence from unverified support. -/
+  | conditionalWrite (provider : Provider) (reason : RefusalReason)
+  /-- The provider's conditional-write capability compares another token kind. `accepted` is
+  the kind it honors and `found` is the kind the precondition carries. -/
+  | conditionalWriteToken (provider : Provider) (accepted found : TokenKind)
+  /-- One write supplied both the legacy `ifNoneMatch` and a shared precondition. -/
+  | ifNoneMatchWithPrecondition (provider : Provider)
 deriving Repr, BEq, DecidableEq
 
 /-- The capability values for the operations in scope, and the provider-feature statuses that
@@ -366,6 +388,10 @@ structure Descriptor where
   auth : Auth
   styles : StylePolicy
   capabilities : Capabilities
+  /-- The provider's conditional-write evidence and the token kind it compares, separate from
+  `capabilities` because a conditional write is a precondition on one write, not an operation
+  this module issues. `unverified` is the fail-closed default. -/
+  conditionalWrite : ConditionalWrite := .unverified
   quirks : Quirks
 deriving Repr
 
@@ -393,6 +419,23 @@ def checkStyle (descriptor : Descriptor) (style : AddressStyle) : Except Unsuppo
   | .unsupported => .error (.addressStyle descriptor.provider style .notImplemented)
   | .unverified => .error (.addressStyle descriptor.provider style .unverified)
 
+/-- Validate one write's conditional sources against this descriptor and render the header the
+request builder must add. A provider that does not honor conditional writes, a token kind it
+does not compare, and a write that supplies both the legacy `ifNoneMatch` and a shared
+precondition are refused here, from pure capability data, before the clock is read or a request
+is built, signed, or sent. With no shared precondition the result is `none`, so a lone
+`ifNoneMatch` stays on the caller's existing request path. -/
+def preflight (descriptor : Descriptor) (ifNoneMatch : Option String)
+    (precondition : Option Precondition) : Except Unsupported (Option ConditionalHeader) :=
+  match descriptor.conditionalWrite.preflight ifNoneMatch precondition with
+  | .ok header => .ok header
+  | .error .unsupported => .error (.conditionalWrite descriptor.provider .notImplemented)
+  | .error .unverified => .error (.conditionalWrite descriptor.provider .unverified)
+  | .error (.tokenKind accepted found) =>
+      .error (.conditionalWriteToken descriptor.provider accepted found)
+  | .error .ifNoneMatchWithPrecondition =>
+      .error (.ifNoneMatchWithPrecondition descriptor.provider)
+
 end Descriptor
 
 /-! ## Construction -/
@@ -404,7 +447,8 @@ def sigV4S3 : Auth := .sigV4 "AWS4-HMAC-SHA256" "s3"
 failure is a style the provider does not document, which is typed and fail-closed. -/
 private def build (provider : Provider) (hostTemplate : HostTemplate)
     (hostInput : Option String) (regionPolicy : RegionPolicy) (region : String)
-    (styles : StylePolicy) (capabilities : Capabilities) (quirks : Quirks)
+    (styles : StylePolicy) (capabilities : Capabilities)
+    (conditionalWrite : ConditionalWrite) (quirks : Quirks)
     (style : AddressStyle) : Except Unsupported Descriptor := do
   match styles.support style with
   | .supported | .limited =>
@@ -423,6 +467,7 @@ private def build (provider : Provider) (hostTemplate : HostTemplate)
           auth := sigV4S3
           styles
           capabilities
+          conditionalWrite
           quirks }
   | .unsupported => throw (.addressStyle provider style .notImplemented)
   | .unverified => throw (.addressStyle provider style .unverified)
@@ -459,7 +504,10 @@ it is `.supported` for the general-purpose buckets this descriptor covers. Bucke
 retention and Object Lock are documented
 <https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html>; Object Lock requires
 versioning and is enabled at bucket creation, so `retention` is `.supported` as a provider
-feature. -/
+feature. A conditional write compares the ETag: create-only is `If-None-Match: *` and a match
+is `If-Match: <ETag>`
+<https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html>, so
+`conditionalWrite` is `.supported .etag`. -/
 def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .aws (.parameterized "s3." ".amazonaws.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
@@ -476,6 +524,7 @@ def aws (region : String) (style : AddressStyle) : Except Unsupported Descriptor
       objectTagging := .supported
       multiObjectDelete := .unverified
       retention := .supported }
+    (.supported .etag)
     { presignMaxLifetimeSeconds := some 604800
       dottedBucketVirtualHostTlsRisk := true
       aclDependsOnBucketOwnership := true }
@@ -527,7 +576,11 @@ retention policy and enforcement are documented
 <https://docs.cloud.google.com/storage/docs/bucket-lock>,
 <https://docs.cloud.google.com/storage/docs/using-bucket-lock>, but a live XML `DELETE` of an
 object inside a retained bucket succeeded (issue #13), so the available evidence does not
-establish that retention is enforced on this route and `retention` is `.unverified`. -/
+establish that retention is enforced on this route and `retention` is `.unverified`. A
+conditional write compares `x-goog-if-generation-match`, with `0` meaning create-only, and the
+XML API's `If-Match` and `If-None-Match` condition a read
+<https://docs.cloud.google.com/storage/docs/request-preconditions>, so `conditionalWrite` is
+`.supported .generation`. -/
 def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .gcsXml (.fixed "storage.googleapis.com") none .callerSupplied location
     { path := .supported, virtualHosted := .supported, default := none }
@@ -544,6 +597,7 @@ def gcsXml (location : String) (style : AddressStyle) : Except Unsupported Descr
       objectTagging := .unsupported
       multiObjectDelete := .unverified
       retention := .unverified }
+    (.supported .generation)
     { listBucketsMaxResults := some 1000
       domainNamedBucketVirtualHostUnsupported := true
       nativeJsonApiSeparateEndpointProtocolAuth := true }
@@ -580,7 +634,9 @@ answered with a typed `NotImplemented`; the listing is therefore `.unsupported` 
 observation rather than from the omission. R2's own bucket locks are a separate Cloudflare API,
 while the S3 Object Lock surface is recorded as unimplemented (the `CreateBucket` Object Lock
 headers included), so `retention` is `.unsupported` for the S3 Object Lock surface; this says
-nothing about the native locking API. -/
+nothing about the native locking API. The cited compatibility page does not establish
+conditional-write behavior, so `conditionalWrite` is `.unverified`: no token kind is accepted
+and no mapping is offered. -/
 def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
     Except Unsupported Descriptor :=
   build .r2 (.parameterized "" ".r2.cloudflarestorage.com") (some accountId)
@@ -599,6 +655,7 @@ def r2 (accountId : String) (style : AddressStyle := .virtualHosted) :
       objectTagging := .unsupported
       multiObjectDelete := .supported
       retention := .unsupported }
+    (.unverified)
     { listBucketsDiffersFromRestBearerRoute := true
       reusedMultipartPartReplaces := true
       formPostUploadUnsupported := true }
@@ -632,7 +689,9 @@ requiring Object Lock when the bucket is created
 <https://www.backblaze.com/docs/cloud-storage-object-lock>,
 <https://www.backblaze.com/docs/cloud-storage-enable-object-lock-with-the-s3-compatible-api>,
 so `retention` is `.limited`: Object Lock must be enabled when the bucket is created, and this
-client does not issue that request. -/
+client does not issue that request. The cited S3-compatible pages do not state conditional-write
+behavior, so `conditionalWrite` is `.unverified`: no token kind is accepted and no mapping is
+offered. -/
 def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor :=
   build .b2 (.parameterized "s3." ".backblazeb2.com") (some region) .callerSupplied region
     { path := .supported, virtualHosted := .supported, default := none }
@@ -649,6 +708,7 @@ def b2 (region : String) (style : AddressStyle) : Except Unsupported Descriptor 
       objectTagging := .unsupported
       multiObjectDelete := .supported
       retention := .limited }
+    (.unverified)
     { listBucketsRestrictedKeyPermission := some "listAllBucketNames"
       formPostUploadUnsupported := true
       bucketAclValues := #["private", "public-read"]
@@ -695,7 +755,9 @@ documents listing object versions with `aws s3api list-object-versions`, so
 Default retention is documented, and Object Lock must be enabled at bucket creation
 <https://docs.hetzner.com/storage/object-storage/howto-protect-objects/protect-object-lock-retention/>,
 so `retention` is `.limited`: Object Lock must be enabled when the bucket is created, and this
-client does not issue that request. -/
+client does not issue that request. The supported-actions page does not state conditional-write
+behavior, so `conditionalWrite` is `.unverified`: no token kind is accepted and no mapping is
+offered. -/
 def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
     Except Unsupported Descriptor :=
   build .hetzner (.parameterized "" ".your-objectstorage.com") (some location)
@@ -714,6 +776,7 @@ def hetzner (location : String) (style : AddressStyle := .virtualHosted) :
       objectTagging := .unverified
       multiObjectDelete := .unverified
       retention := .limited }
+    (.unverified)
     { multipartLimitsApply := true
       bucketCreationAclValues := #["private", "public-read"] }
     style

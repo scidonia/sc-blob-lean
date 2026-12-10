@@ -702,6 +702,291 @@ private def checkDeleteBlobNotFoundEmpty (reporter : Reporter)
         reporter.checkEq "AZC1d-missing-empty: Authorization matches the independent signer"
           .exact capture.auth
 
+/-! ## AZP — conditional writes -/
+
+/-- The typed lost-race outcome a conditional write must report. -/
+private inductive LostRace where
+  | conflict
+  | notFound
+
+/-- A create-only `PUT Blob` through the Unit-returning entry point sends exactly
+`If-None-Match: *`, covered by the Shared Key signature, and answers `.ok ()` from one request.
+Why: a caller must be able to create if absent on Azure, and an unsigned condition would not be
+the one the service checks. -/
+private def checkCreateOnlyPut (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/azp1-create-only.txt"
+  withPeer reporter executable "put" capturePath fixtures fun peer => do
+    let body : ByteArray := "AZP1".toUTF8
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult peer (requestOf .put (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+        ("If-None-Match", "*"), ("Content-Length", toString body.size)] body)
+    let result ← runStd (Blob.Azure.Client.putBlob (clientFor peer.port (.sharedKey credentials))
+      blob body { precondition := some .createOnly })
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error _ =>
+        reporter.fail "AZP1: create-only put returns .ok ()" "the operation returned a failure"
+    | .ok () => reporter.pass "AZP1: create-only put returns .ok ()"
+    reporter.checkEq "AZP1: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZP1: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZP1: method" "PUT" capture.method
+        reporter.checkEq "AZP1: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZP1: exact If-None-Match" (some "*")
+          (header? capture "if-none-match")
+        reporter.check "AZP1: no If-Match field" (header? capture "if-match").isNone
+        reporter.checkEq "AZP1: Authorization covers the conditional field" .exact capture.auth
+
+/-- A matching `PUT Blob` sends `If-Match` with exactly the quoted ETag the caller held, covered
+by the Shared Key signature, and returns response metadata from one request.
+Why: replacing a known version must be conditioned on that exact token, not on a lookup of it. -/
+private def checkMatchesPut (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/azp2-matches.txt"
+  withPeer reporter executable "put" capturePath fixtures fun peer => do
+    let body : ByteArray := "AZP2".toUTF8
+    let etag := "\"azp2-held-etag\""
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult peer (requestOf .put (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+        ("If-Match", etag), ("Content-Length", toString body.size)] body)
+    let result ← runStd (Blob.Azure.Client.putBlobWithVersion
+      (clientFor peer.port (.sharedKey credentials)) blob body
+      { precondition := some (.matches (.etag etag)) })
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error _ =>
+        reporter.fail "AZP2: matching put returns metadata" "the operation returned a failure"
+    | .ok _ => reporter.pass "AZP2: matching put returns metadata"
+    reporter.checkEq "AZP2: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZP2: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZP2: method" "PUT" capture.method
+        reporter.checkEq "AZP2: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZP2: exact If-Match" (some etag) (header? capture "if-match")
+        reporter.check "AZP2: no If-None-Match field" (header? capture "if-none-match").isNone
+        reporter.checkEq "AZP2: Authorization covers the conditional field" .exact capture.auth
+
+/-- `GET Blob` exposes the response ETag again as the shared version token: the token is built
+from the very `etag` field the caller receives, and that field is the peer's quoted value.
+Why: a read must hand back the token a later `.matches` write compares, without a second
+request. -/
+private def checkGetVersion (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/azp3-get-version.txt"
+  withPeer reporter executable "get" capturePath fixtures fun peer => do
+    expectAuthResult peer (requestOf .get (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion)])
+    let result ← runStd (Blob.Azure.Client.getBlob
+      (clientFor peer.port (.sharedKey credentials)) (blobRef "photos" "cover.png"))
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error _ => reporter.fail "AZP3: get returns the version token" "the operation returned a failure"
+    | .ok value => do
+        reporter.checkEq "AZP3: status" 200 value.status.code
+        match value.metadata.etag with
+        | none =>
+            reporter.fail "AZP3: version is the response ETag token"
+              "the response metadata carried no ETag to bind"
+        | some etag => do
+            reporter.checkEq "AZP3: the ETag is the peer's quoted value" "\"get-etag-1\"" etag
+            reporter.checkEq "AZP3: version is the response ETag token"
+              (some (Blob.Condition.PreconditionToken.etag etag)) value.metadata.version
+        let _ ← drain value.stream #[]
+        runStd value.stream.close
+    reporter.checkEq "AZP3: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZP3: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZP3: method" "GET" capture.method
+        reporter.checkEq "AZP3: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZP3: Authorization" .exact capture.auth
+
+/-- `HEAD Blob` exposes the response ETag again as the shared version token, built from the
+returned `etag` field itself.
+Why: inspecting a blob must yield the same reusable token a read does. -/
+private def checkHeadVersion (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let capturePath := captureDir ++ "/azp4-head-version.txt"
+  withPeer reporter executable "head" capturePath fixtures fun peer => do
+    expectAuthResult peer (requestOf .head (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion)])
+    let result ← runStd (Blob.Azure.Client.headBlob
+      (clientFor peer.port (.sharedKey credentials)) (blobRef "photos" "cover.png"))
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match result with
+    | .error _ => reporter.fail "AZP4: head returns the version token" "the operation returned a failure"
+    | .ok metadata => do
+        match metadata.etag with
+        | none =>
+            reporter.fail "AZP4: version is the response ETag token"
+              "the response metadata carried no ETag to bind"
+        | some etag => do
+            reporter.checkEq "AZP4: the ETag is the peer's quoted value" "\"head-etag-1\"" etag
+            reporter.checkEq "AZP4: version is the response ETag token"
+              (some (Blob.Condition.PreconditionToken.etag etag)) metadata.version
+    reporter.checkEq "AZP4: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail "AZP4: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq "AZP4: method" "HEAD" capture.method
+        reporter.checkEq "AZP4: target" "/photos/cover.png" capture.target
+        reporter.checkEq "AZP4: Authorization" .exact capture.auth
+
+/-- A write returns its ETag as a shared version token, and that returned token drives the very
+next conditional write: the second `PUT` carries the first response's ETag as `If-Match`, each
+peer serves exactly one request, and no `HEAD` sits between the writes.
+Why: chaining revisions must not need a second lookup of what the write already returned. -/
+private def checkPutVersionChains (reporter : Reporter) (executable captureDir fixtures : String) :
+    IO Unit :=
+  let firstPath := captureDir ++ "/azp5-first.txt"
+  withPeer reporter executable "put-etag" firstPath fixtures fun firstPeer => do
+    let body : ByteArray := "AZP5a".toUTF8
+    let blob := blobRef "photos" "cover.png"
+    expectAuthResult firstPeer (requestOf .put (httpUrl firstPeer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+        ("Content-Length", toString body.size)] body)
+    let first ← runStd (Blob.Azure.Client.putBlobWithVersion
+      (clientFor firstPeer.port (.sharedKey credentials)) blob body)
+    finishPeer firstPeer
+    let firstCaptures ← readCaptures firstPath
+    reporter.checkEq "AZP5: the first write is one PUT" 1 firstCaptures.size
+    match firstCaptures[0]? with
+    | none => reporter.fail "AZP5: first request record" "the peer recorded no request"
+    | some capture => reporter.checkEq "AZP5: first method" "PUT" capture.method
+    match first with
+    | .error _ =>
+        reporter.fail "AZP5: put returns its version token" "the first write returned a failure"
+    | .ok metadata =>
+        match metadata.etag with
+        | none =>
+            reporter.fail "AZP5: put returns its version token"
+              "the first write's metadata carried no ETag to bind"
+        | some etag => do
+            reporter.checkEq "AZP5: the first ETag is the peer's quoted value"
+              "\"put-etag-1\"" etag
+            reporter.checkEq "AZP5: version is the first ETag token"
+              (some (Blob.Condition.PreconditionToken.etag etag)) metadata.version
+            match metadata.version with
+            | none =>
+                reporter.fail "AZP5: the returned version token drives the next write"
+                  "the first write returned no version token to chain"
+            | some token =>
+                match token with
+                | .generation _ =>
+                    reporter.fail "AZP5: the returned version token drives the next write"
+                      "the first write returned a generation token Azure cannot compare"
+                | .etag held => do
+                    let secondBody : ByteArray := "AZP5b".toUTF8
+                    let secondPath := captureDir ++ "/azp5-second.txt"
+                    withPeer reporter executable "put" secondPath fixtures fun secondPeer => do
+                      expectAuthResult secondPeer
+                        (requestOf .put (httpUrl secondPeer.port "/photos/cover.png")
+                          #[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+                            ("If-Match", held),
+                            ("Content-Length", toString secondBody.size)] secondBody)
+                      let second ← runStd (Blob.Azure.Client.putBlobWithVersion
+                        (clientFor secondPeer.port (.sharedKey credentials)) blob secondBody
+                        { precondition := some (.matches token) })
+                      finishPeer secondPeer
+                      let secondCaptures ← readCaptures secondPath
+                      match second with
+                      | .error _ =>
+                          reporter.fail "AZP5: the chained write succeeds"
+                            "the second write returned a failure"
+                      | .ok _ => reporter.pass "AZP5: the chained write succeeds"
+                      reporter.checkEq "AZP5: the second write is one PUT" 1 secondCaptures.size
+                      match secondCaptures[0]? with
+                      | none =>
+                          reporter.fail "AZP5: second request record"
+                            "the peer recorded no request"
+                      | some capture => do
+                          reporter.checkEq "AZP5: second method" "PUT" capture.method
+                          reporter.checkEq "AZP5: second target" "/photos/cover.png"
+                            capture.target
+                          reporter.checkEq "AZP5: If-Match is the returned token"
+                            (some held) (header? capture "if-match")
+                          reporter.checkEq "AZP5: second Authorization" .exact capture.auth
+
+/-- A conditional write that loses its race answers with the typed outcome for the peer's
+status, preserving that status, and the peer serves exactly one request.
+Why: a lost race is returned to the caller, not retried and not flattened into a generic
+status. -/
+private def checkConditionalPutLostRace (reporter : Reporter) (executable captureDir fixtures
+    label mode : String) (code : Nat) (kind : LostRace) : IO Unit :=
+  let capturePath := captureDir ++ "/" ++ label ++ ".txt"
+  withPeer reporter executable mode capturePath fixtures fun peer => do
+    let body : ByteArray := "AZPRACE".toUTF8
+    let held := "\"race-etag\""
+    expectAuthResult peer (requestOf .put (httpUrl peer.port "/photos/cover.png")
+      #[("x-ms-version", apiVersion), ("x-ms-blob-type", "BlockBlob"),
+        ("If-Match", held), ("Content-Length", toString body.size)] body)
+    let result ← runStd (Blob.Azure.Client.putBlob
+      (clientFor peer.port (.sharedKey credentials)) (blobRef "photos" "cover.png") body
+      { precondition := some (.matches (.etag held)) })
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    match kind with
+    | .conflict =>
+        match result with
+        | .error (.conflict status) =>
+            reporter.checkEq s!"{label}: conflict status" code status.code
+        | .error _ =>
+            reporter.fail s!"{label}: typed conflict"
+              "the operation returned a different typed failure"
+        | .ok () => reporter.fail s!"{label}: typed conflict" "the operation succeeded"
+    | .notFound =>
+        match result with
+        | .error (.notFound status) =>
+            reporter.checkEq s!"{label}: not-found status" code status.code
+        | .error _ =>
+            reporter.fail s!"{label}: typed not-found"
+              "the operation returned a different typed failure"
+        | .ok () => reporter.fail s!"{label}: typed not-found" "the operation succeeded"
+    reporter.checkEq s!"{label}: one request" 1 captures.size
+    match captures[0]? with
+    | none => reporter.fail s!"{label}: request record" "the peer recorded no request"
+    | some capture => do
+        reporter.checkEq s!"{label}: method" "PUT" capture.method
+        reporter.checkEq s!"{label}: target" "/photos/cover.png" capture.target
+        reporter.checkEq s!"{label}: exact If-Match" (some held) (header? capture "if-match")
+        reporter.checkEq s!"{label}: Authorization covers the conditional field" .exact capture.auth
+
+/-- A `.matches` write carrying a generation token, which Azure cannot compare, is refused with
+the shared token-kind refusal, and the peer serves nothing: the direct-transport probe proves
+the same listener records and answers a request before the call, and the count is zero after
+it.
+Why: an unhonourable precondition is refused before an exchange, never silently dropped. -/
+private def checkIncompatibleTokenRefused (reporter : Reporter)
+    (executable captureDir fixtures : String) : IO Unit :=
+  let capturePath := captureDir ++ "/azp9-refusal.txt"
+  withPeer reporter executable "unsupported" capturePath fixtures fun peer => do
+    runProbe reporter peer "AZP9"
+    let body : ByteArray := "AZP9".toUTF8
+    let result ← runStd (Blob.Azure.Client.putBlob
+      (clientFor peer.port (.sharedKey credentials)) (blobRef "photos" "cover.png") body
+      { precondition := some (.matches (.generation 7)) })
+    match result with
+    | .error (.precondition refusal) =>
+        reporter.checkEq "AZP9: the shared token-kind refusal"
+          (.tokenKind .etag .generation) refusal
+    | .error _ =>
+        reporter.fail "AZP9: the shared token-kind refusal"
+          "the operation returned a different typed failure"
+    | .ok () => reporter.fail "AZP9: the shared token-kind refusal" "the operation succeeded"
+    expectNoRequest reporter "AZP9: an incompatible token" peer
+    finishPeer peer
+    let captures ← readCaptures capturePath
+    reporter.checkEq "AZP9: only the direct-transport probe was recorded" 1 captures.size
+
 /-! ## C2 — block upload -/
 
 /-- The exact public request body for the block-list commit: a compact `BlockList` with the two
@@ -2505,6 +2790,18 @@ def run (args : List String) : IO UInt32 := do
   checkDeleteBlob reporter executable captureDir fixtures
   checkDeleteBlobNotFound reporter executable captureDir fixtures
   checkDeleteBlobNotFoundEmpty reporter executable captureDir fixtures
+  checkCreateOnlyPut reporter executable captureDir fixtures
+  checkMatchesPut reporter executable captureDir fixtures
+  checkGetVersion reporter executable captureDir fixtures
+  checkHeadVersion reporter executable captureDir fixtures
+  checkPutVersionChains reporter executable captureDir fixtures
+  checkConditionalPutLostRace reporter executable captureDir fixtures
+    "AZP6" "error-412-empty" 412 .conflict
+  checkConditionalPutLostRace reporter executable captureDir fixtures
+    "AZP7" "error-409-empty" 409 .conflict
+  checkConditionalPutLostRace reporter executable captureDir fixtures
+    "AZP8" "error-404-empty" 404 .notFound
+  checkIncompatibleTokenRefused reporter executable captureDir fixtures
   checkGatedGet reporter executable captureDir fixtures
   checkUploadBlocks reporter executable captureDir fixtures
   checkCreateContainer reporter executable captureDir fixtures

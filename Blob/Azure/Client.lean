@@ -45,14 +45,26 @@
   request is assembled and before `authorize` runs, so the Shared Key signer covers them like
   every other `x-ms-*` field. The key value redacts its octets in `Repr`.
 
+  A blob write can carry the shared compare-and-set precondition from `Blob.Condition`. Azure
+  compares an ETag, so `createOnly` adds `If-None-Match: *` and `matches (.etag value)` adds
+  `If-Match: value` before `authorize` signs the request; a token kind Azure does not compare is
+  refused with `Failure.precondition` before the request is built. A conditional write's lost
+  race is a typed outcome, not a retried exchange: `409` and `412` answer `Failure.conflict`, and
+  a `.matches` write answered `404` (the blob was deleted after its token was read) answers
+  `Failure.notFound`; each preserves the status and publishes no provider document. A read, a
+  head, and a metadata-returning write carry the same quoted `ETag` again as an opaque `version`
+  token, so a caller can chain the next `.matches` write with no intervening `HEAD`.
+
   Failure keeps the layer that refused: transport, request construction, signing, a non-success
   status with no error document, a decoded Azure `<Error>`, an undecodable error body, a
-  malformed success document, or a typed `Unsupported` outcome. No `Repr` or error value carries
-  a key, signature, or service-SAS URL.
+  malformed success document, a refused shared precondition, a conditional write's lost race, or
+  a typed `Unsupported` outcome. No `Repr` or error value carries a key, signature, or
+  service-SAS URL.
 -/
 import Http.Value
 import Http.Wire
 import Blob.Transport
+import Blob.Condition
 import Blob.Azure.Auth
 import Blob.Azure.Csek
 import Blob.Azure.Xml
@@ -178,6 +190,14 @@ inductive Failure where
   failure. For Shared Key it also covers a response without an error document (as a `HEAD`
   answer often does). Exchange or body-read failures use `transport`. -/
   | status (status : Http.Status)
+  /-- A conditional blob write lost its race: the service answered `409` or `412` because the
+  precondition no longer held. The status is preserved and no provider document is decoded,
+  because the caller's next move follows from the lost race rather than from the body. -/
+  | conflict (status : Http.Status)
+  /-- A `.matches` conditional blob write answered `404`: the blob was deleted after the caller
+  read its token, so the caller re-creates rather than re-reads. The status is preserved and no
+  provider document is decoded. -/
+  | notFound (status : Http.Status)
   /-- A completed Shared Key non-success response whose body decoded as an Azure `<Error>`
   document; its provider Code and Message are in `response`. A completed service-SAS non-success
   response, and any customer-provided-key non-success, uses `status` instead. -/
@@ -189,6 +209,9 @@ inductive Failure where
   | responseDecode (status : Http.Status) (error : Blob.Azure.Xml.Error)
   /-- A successful status's body was not the expected Azure document. -/
   | xml (status : Http.Status) (error : Blob.Azure.Xml.Error)
+  /-- The shared write precondition was refused before a request was built: the capability, the
+  token kind, or the combination of condition sources cannot be honored. -/
+  | precondition (refusal : Blob.Condition.Refusal)
   /-- The operation or its authorization form is not implemented. -/
   | unsupported (reason : Unsupported)
 deriving Repr
@@ -196,10 +219,14 @@ deriving Repr
 /-! ## Response values -/
 
 /-- The metadata a blob response carries. `etag` keeps its quotes, because Azure echoes it
-verbatim. `userMetadata` holds the `x-ms-meta-*` fields with the prefix removed, in response
-order. -/
+verbatim. `version` is that same response `ETag` as the shared opaque token, so a caller can
+pass it to a `.matches` precondition without a second request; both fields come from the one
+header, which makes `version` exactly `some (.etag etag)` when an ETag was sent.
+`userMetadata` holds the `x-ms-meta-*` fields with the prefix removed, in response order. -/
 structure Metadata where
   etag : Option String := none
+  /-- The same `ETag` as a shared version token, or `none` when the response carried none. -/
+  version : Option Blob.Condition.PreconditionToken := none
   contentType : Option String := none
   contentLength : Option Nat := none
   lastModified : Option String := none
@@ -386,13 +413,15 @@ private def headerValue? (headers : Array Header) (name : String) : Option Strin
 /-- The blob metadata carried by a response head, including the `x-ms-meta-*` fields with their
 prefix removed. -/
 private def metadataOfHeaders (headers : Array Header) : Metadata :=
+  let etag := headerValue? headers "etag"
   let userMetadata := headers.foldl (fun fields header =>
     let name := header.name.toLower
     if name.startsWith "x-ms-meta-" then
       fields.push (name.drop 10 |>.toString, header.value)
     else
       fields) #[]
-  { etag := headerValue? headers "etag"
+  { etag := etag
+    version := etag.map Blob.Condition.PreconditionToken.etag
     contentType := headerValue? headers "content-type"
     contentLength := (headerValue? headers "content-length").bind String.toNat?
     lastModified := headerValue? headers "last-modified"
@@ -941,11 +970,26 @@ private def transportFailure (serviceSas : Bool) (cause : Blob.TransportError) :
   else
     .transport cause
 
+/-- The typed lost-race outcome of one conditional blob write, decided from the status alone. A
+`409` or `412` means the service refused the condition. A `404` answers a `.matches` write whose
+blob was deleted after the caller read its token, so the caller re-creates instead of
+re-reading. Any other status, and any write without a precondition, keeps the operation's
+ordinary failure handling. -/
+private def conditionalPutFailure (precondition : Blob.Condition.Precondition) (status : Status) :
+    Option Failure :=
+  match precondition, status.code with
+  | _, 409 => some (.conflict status)
+  | _, 412 => some (.conflict status)
+  | .matches _, 404 => some (.notFound status)
+  | _, _ => none
+
 /-- A buffered exchange, with the operation's authorization applied first. A success is
 returned; a non-success is decoded from its body onto the typed failure, unless the caller asks
-for the status alone. -/
+for the status alone. A conditional write's lost-race status answers with its typed outcome
+before any body is decoded. -/
 private def sendBuffered {m : Type → Type} [Monad m] [Blob.Transport m]
-    (client : Client m) (mode : Mode) (request : Request) (statusOnly : Bool := false) :
+    (client : Client m) (mode : Mode) (request : Request) (statusOnly : Bool := false)
+    (conditional : Option Blob.Condition.Precondition := none) :
     m (Except Failure Response) := do
   match ← authorize client mode request with
   | .error failure => pure (.error failure)
@@ -953,7 +997,10 @@ private def sendBuffered {m : Type → Type} [Monad m] [Blob.Transport m]
       match ← Blob.Transport.buffered authorized with
       | .error cause => pure (.error (transportFailure mode.isServiceSas cause))
       | .ok response =>
-          pure (checkBuffered mode.isServiceSas statusOnly authorized.url response)
+          match conditional.bind
+              (fun precondition => conditionalPutFailure precondition response.status) with
+          | some failure => pure (.error failure)
+          | none => pure (checkBuffered mode.isServiceSas statusOnly authorized.url response)
 
 /-- A streaming exchange, with authorization applied first. The returned stream is the live
 body; a non-success is read and decoded by the caller. -/
@@ -1067,12 +1114,18 @@ structure GetBlobOptions where
 deriving Repr
 
 /-- The optional headers a `PUT Blob` carries. A metadata name is the suffix after `x-ms-meta-`;
-the prefix is added here. A supplied customer-provided key is sent as this write's
-`x-ms-encryption-*` headers only when the request target is HTTPS; any other scheme is refused
-with `Failure.build "customer-provided keys require HTTPS"` before a request is built. -/
+the prefix is added here. `precondition` is the shared compare-and-set condition, rendered to
+its Azure header (`If-None-Match: *` or `If-Match: <etag>`) while the request is built and
+before `authorize` signs it; a token kind Azure does not compare is refused with
+`Failure.precondition` before a request is built. A supplied customer-provided key is sent as
+this write's `x-ms-encryption-*` headers only when the request target is HTTPS; any other scheme
+is refused with `Failure.build "customer-provided keys require HTTPS"` before a request is
+built. -/
 structure PutBlobOptions where
   contentType : Option String := none
   metadata : Array (String × String) := #[]
+  /-- The compare-and-set condition this write applies, or `none` for an unconditional write. -/
+  precondition : Option Blob.Condition.Precondition := none
   /-- The AES-256 customer-provided key this write must use. -/
   customerProvidedKey : Option CustomerProvidedKey := none
 deriving Repr
@@ -1168,35 +1221,69 @@ def headBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m
           | .error failure => pure (.error failure)
           | .ok response => pure (.ok (metadataOfHeaders response.headers))
 
+/-- The request-building and exchange half of a `PUT Blob`, shared by the `Unit`-returning
+compatibility entry point and the metadata-returning one. The body is carried whole, and
+`Content-Length` names its exact byte count. The shared precondition is rendered to its Azure
+conditional header from the capability data before the request is built, then added before
+`authorize` signs, so the signature covers it. A supplied customer-provided key contributes its
+three `x-ms-encryption-*` headers when the request target is HTTPS; on any other scheme the
+write is refused with `Failure.build "customer-provided keys require HTTPS"` before a request is
+built. A keyed non-success answers with `Failure.status` alone and never decodes its buffered
+document; a conditional write's lost race answers with its typed outcome and no body. -/
+private def putBlobBuffered {m : Type → Type} [Monad m] [Blob.Transport m]
+    (client : Client m) (blob : BlobRef) (body : ByteArray) (options : PutBlobOptions) :
+    m (Except Failure Response) := do
+  match Blob.Condition.ConditionalWrite.preflight (.supported .etag) none options.precondition with
+  | .error refusal => pure (.error (.precondition refusal))
+  | .ok conditional =>
+      match blobPlan client blob with
+      | .error failure => pure (.error failure)
+      | .ok plan =>
+          match csekHttpsGuard plan.url options.customerProvidedKey with
+          | .error failure => pure (.error failure)
+          | .ok () =>
+              let mut headers : Array (String × String) :=
+                #[("x-ms-blob-type", "BlockBlob"), contentLengthHeader body.size]
+              match options.contentType with
+              | some value => headers := headers.push ("Content-Type", value)
+              | none => pure ()
+              for (name, value) in options.metadata do
+                headers := headers.push ("x-ms-meta-" ++ name, value)
+              match conditional with
+              | some header => headers := headers.push (header.name, header.value)
+              | none => pure ()
+              headers := headers ++ csekHeaders options.customerProvidedKey
+              match buildRequest .put plan.url headers body with
+              | .error failure => pure (.error failure)
+              | .ok request =>
+                  sendBuffered client plan.mode request
+                    (statusOnly := options.customerProvidedKey.isSome)
+                    (conditional := options.precondition)
+
+/-- `PUT` a blob in one request and return the metadata the response carried. `Metadata.version`
+is the same quoted `ETag` as `Metadata.etag`, as a shared token, so a caller can chain the next
+`.matches` write without a `HEAD`. Body, precondition, customer-provided key, and lost-race
+handling are the ones `putBlob` has. -/
+def putBlobWithVersion {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
+    (blob : BlobRef) (body : ByteArray) (options : PutBlobOptions := {}) :
+    m (Except Failure Metadata) := do
+  match ← putBlobBuffered client blob body options with
+  | .error failure => pure (.error failure)
+  | .ok response => pure (.ok (metadataOfHeaders response.headers))
+
 /-- `PUT` a blob in one request. The body is carried whole, and `Content-Length` names its exact
-byte count. A supplied customer-provided key contributes its three `x-ms-encryption-*` headers
-when the request target is HTTPS; on any other scheme the write is refused with
-`Failure.build "customer-provided keys require HTTPS"` before a request is built. A keyed
-non-success answers with `Failure.status` alone and never decodes its buffered document. -/
+byte count. A supplied precondition is applied as `putBlobWithVersion` applies it; this entry
+point keeps the `Unit` result for existing callers. A supplied customer-provided key contributes
+its three `x-ms-encryption-*` headers when the request target is HTTPS; on any other scheme the
+write is refused with `Failure.build "customer-provided keys require HTTPS"` before a request is
+built. A keyed non-success answers with `Failure.status` alone and never decodes its buffered
+document. -/
 def putBlob {m : Type → Type} [Monad m] [Blob.Transport m] (client : Client m)
     (blob : BlobRef) (body : ByteArray) (options : PutBlobOptions := {}) :
     m (Except Failure Unit) := do
-  match blobPlan client blob with
+  match ← putBlobBuffered client blob body options with
   | .error failure => pure (.error failure)
-  | .ok plan =>
-      match csekHttpsGuard plan.url options.customerProvidedKey with
-      | .error failure => pure (.error failure)
-      | .ok () =>
-          let mut headers : Array (String × String) :=
-            #[("x-ms-blob-type", "BlockBlob"), contentLengthHeader body.size]
-          match options.contentType with
-          | some value => headers := headers.push ("Content-Type", value)
-          | none => pure ()
-          for (name, value) in options.metadata do
-            headers := headers.push ("x-ms-meta-" ++ name, value)
-          headers := headers ++ csekHeaders options.customerProvidedKey
-          match buildRequest .put plan.url headers body with
-          | .error failure => pure (.error failure)
-          | .ok request =>
-              match ← sendBuffered client plan.mode request
-                  (statusOnly := options.customerProvidedKey.isSome) with
-              | .error failure => pure (.error failure)
-              | .ok _ => pure (.ok ())
+  | .ok _ => pure (.ok ())
 
 /-- `PUT` a copy of `source` to `target`. The source is named by `x-ms-copy-source`; the supplied
 SAS query authenticates that read. Azure copies asynchronously: the accepted answer carries a

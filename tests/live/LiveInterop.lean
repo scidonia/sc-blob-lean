@@ -17,6 +17,12 @@
 
   Every other operation prints PASS or FAIL. No credential, access key, secret, or signed URL
   text is printed; the SAS check prints only whether the rendered link carries a signature.
+
+  `LIVE_DIAGNOSTIC_SELFCHECK=1` runs only a local, synthetic regression of the conditional-write
+  failure diagnostics: a synthetic provider message carrying a sentinel identifier goes through
+  the same redaction the live branches use, the run asserts the sentinel and the full message are
+  absent from the emitted failure row, and the reported synthetic failure makes the exit nonzero.
+  It contacts no provider.
 -/
 
 import Blob.S3
@@ -47,6 +53,10 @@ structure Reporter where
   failures : IO.Ref Nat
   total : IO.Ref Nat
 
+/-- One failure row. The diagnostic regression inspects exactly these bytes, so the row is built
+in one place rather than composed at each print site. -/
+private def failureRow (label detail : String) : String := s!"FAIL {label}: {detail}"
+
 private def Reporter.pass (reporter : Reporter) (label : String) : StdM Unit := do
   liftM (n := StdM) (reporter.total.modify (· + 1) : IO Unit)
   liftM (n := StdM) (IO.println s!"PASS {label}")
@@ -54,7 +64,7 @@ private def Reporter.pass (reporter : Reporter) (label : String) : StdM Unit := 
 private def Reporter.fail (reporter : Reporter) (label detail : String) : StdM Unit := do
   liftM (n := StdM) (reporter.total.modify (· + 1) : IO Unit)
   liftM (n := StdM) (reporter.failures.modify (· + 1) : IO Unit)
-  liftM (n := StdM) (IO.println s!"FAIL {label}: {detail}")
+  liftM (n := StdM) (IO.println (failureRow label detail))
 
 private def Reporter.check (reporter : Reporter) (label : String) (condition : Bool) : StdM Unit :=
   if condition then reporter.pass label else reporter.fail label "the condition was false"
@@ -66,6 +76,90 @@ private def Reporter.note (_reporter : Reporter) (text : String) : StdM Unit :=
 does not count it as a check. -/
 private def Reporter.skip (_reporter : Reporter) (label : String) : StdM Unit :=
   liftM (n := StdM) (IO.println s!"SKIP {label}")
+
+/-! ## Failure diagnostics -/
+
+/-- The detail a failed conditional write reports. The S3 service response carries the provider's
+own message, and a transport or decode failure can quote the exchange, so only the failure kind
+is reported. Nothing provider-supplied reaches the row. -/
+private def conditionalWriteDetail : Blob.S3.Object.Failure → String
+  | .unsupported _ => "the provider descriptor refused the operation before dispatch"
+  | .transport _ => "the carrier did not complete the exchange"
+  | .build _ => "the client refused to build the request"
+  | .sign _ => "the signer refused the request"
+  | .decode _ => "the response body was not a typed S3 error document"
+  | .service _ => "the provider answered with a typed S3 error document"
+
+/-- The same redaction for an Azure conditional write. The provider's code and message are not
+reported. -/
+private def azureConditionalWriteDetail : Blob.Azure.Client.Failure → String
+  | .transport _ => "the carrier did not complete the exchange"
+  | .build _ => "the client refused to build the request"
+  | .sign _ => "the signer refused the request"
+  | .status _ => "the provider answered with a non-success status"
+  | .conflict _ => "the conditional write lost its race"
+  | .notFound _ => "the blob no longer existed"
+  | .service _ _ => "the provider answered with an Azure error document"
+  | .responseDecode _ _ => "the non-success body was not an Azure error document"
+  | .xml _ _ => "the success body was not the expected Azure document"
+  | .precondition _ => "the precondition was refused before the request was built"
+  | .unsupported _ => "the operation or authorization form is not implemented"
+
+/-! ## Diagnostic regression -/
+
+/-- The synthetic identifier the regression's provider message carries. -/
+private def syntheticSentinel : String := "synthetic-id-2f6c1d"
+
+/-- A synthetic provider message. Nothing sends it; the regression only asks whether the
+conditional-write diagnostic repeats it. -/
+private def syntheticProviderMessage : String :=
+  s!"the provider rejected the write for {syntheticSentinel}"
+
+/-- Does `text` mention `needle`? The regression applies this detector first to the supplied
+message, where the sentinel must be found, and then to the emitted failure row. -/
+private def mentions (needle text : String) : Bool := text.contains needle
+
+/-- The focused diagnostic regression: a synthetic provider message carrying a sentinel must not
+reach the conditional-write failure row, and the synthetic failure must still be reported and
+counted toward the exit status. No provider is contacted. -/
+private def diagnosticRegression : StdM UInt32 := do
+  let failures ← liftM (IO.mkRef 0)
+  let total ← liftM (IO.mkRef 0)
+  let reporter : Reporter := { failures, total }
+  -- Positive control: the detector finds the sentinel where it exists, so its absence from the
+  -- emitted row below is evidence rather than an inert matcher.
+  reporter.check "diagnostic.detector sees the sentinel in the supplied message"
+    (mentions syntheticSentinel syntheticProviderMessage)
+  let s3Synthetic : Blob.S3.Object.Failure :=
+    .service { «class» := .conflict, code := "PreconditionFailed", message := syntheticProviderMessage }
+  let s3Row :=
+    failureRow "synthetic conditional write stale token" (conditionalWriteDetail s3Synthetic)
+  reporter.check "diagnostic.redaction s3 omits the sentinel"
+    (!mentions syntheticSentinel s3Row)
+  reporter.check "diagnostic.redaction s3 omits the supplied message"
+    (!mentions syntheticProviderMessage s3Row)
+  let azureSynthetic : Blob.Azure.Client.Failure :=
+    .service { code := 412 }
+      { code := "ConditionNotMet", message := syntheticProviderMessage }
+  let azureRow :=
+    failureRow "synthetic azure conditional write stale token"
+      (azureConditionalWriteDetail azureSynthetic)
+  reporter.check "diagnostic.redaction azure omits the sentinel"
+    (!mentions syntheticSentinel azureRow)
+  reporter.check "diagnostic.redaction azure omits the supplied message"
+    (!mentions syntheticProviderMessage azureRow)
+  -- The synthetic failures reach the exit status through the same counter the live rows use.
+  let before ← liftM (failures.get : IO Nat)
+  reporter.fail "synthetic conditional write stale token" (conditionalWriteDetail s3Synthetic)
+  reporter.fail "synthetic azure conditional write stale token"
+    (azureConditionalWriteDetail azureSynthetic)
+  let after ← liftM (failures.get : IO Nat)
+  reporter.check "diagnostic.result reports and counts the synthetic failures"
+    (after >= before + 2)
+  let n ← liftM (failures.get : IO Nat)
+  reporter.check "diagnostic.exit nonzero after the synthetic failures" (n != 0)
+  let status ← liftM (failures.get : IO Nat)
+  pure (if status == 0 then 0 else 1)
 
 /-! ## Environment -/
 
@@ -172,7 +266,7 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .ok () => reporter.pass s!"{provider} put"
   | .error error => reporter.fail s!"{provider} put" s!"{repr error}"
 
-  -- C1: one PUT carries the caller's own Content-MD5 and If-None-Match values. The digest below
+  -- One PUT carries the caller's own Content-MD5 and If-None-Match values. The digest below
   -- is computed by the caller for the probe body; the client forwards it and never recomputes
   -- it.
   let conditionStamp ← wallSeconds
@@ -189,7 +283,7 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .error error =>
       reporter.fail s!"{provider} conditions cleanup" s!"{repr error}"
 
-  -- C1: exact `If-None-Match: *` is a distinct caller value that asks the provider to create the
+  -- Exact `If-None-Match: *` is a distinct caller value that asks the provider to create the
   -- object only while the key is absent. A fresh timestamped key is created with the caller's
   -- Content-MD5 on the same request and removed during cleanup; success is the first PUT.
   let starEpoch ← wallSeconds
@@ -206,6 +300,82 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
   | .ok () => pure ()
   | .error error =>
       reporter.fail s!"{provider} if-none-match star cleanup" s!"{repr error}"
+
+  -- one-key conditional write through a provider descriptor. The create-only write is
+  -- rendered as the descriptor's own condition (the GCS generation zero, not a read-side
+  -- If-None-Match), and the version token it returns conditions the next write directly, with
+  -- no HEAD in between. That same token is stale after the replacement, so the third write must
+  -- lose the race. R2's descriptor records no conditional-write evidence, so its row is the
+  -- preflight refusal from local capability data, never a provider answer.
+  let writeDescriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
+    if provider == "gcs" then Blob.Provider.gcsXml region .path
+    else Blob.Provider.r2 ((host.takeWhile (· != '.')).toString) .path
+  match writeDescriptor with
+  | .error refusal =>
+      reporter.fail s!"{provider} conditional write descriptor" s!"{repr refusal}"
+  | .ok writeDescriptor =>
+      let writeEpoch ← wallSeconds
+      let writeMillis ← liftM (n := StdM) (BaseIO.toIO IO.monoMsNow)
+      let writeObj : Blob.S3.ObjectRef :=
+        { bucket, key := s!"live-interop/conditional-write-{writeEpoch}-{writeMillis}.txt" }
+      if provider == "gcs" then do
+        let mut createdObject := false
+        match ← Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
+            (.bytes probeBody) { precondition := some (.createOnly) } with
+        | .error error =>
+            reporter.fail s!"{provider} conditional write create-only"
+              (conditionalWriteDetail error)
+        | .ok created => do
+            createdObject := true
+            match created.version with
+            | none =>
+                reporter.fail s!"{provider} conditional write create-only"
+                  "the response carried no version token"
+            | some token => do
+                reporter.pass s!"{provider} conditional write create-only"
+                match ← Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
+                    (.bytes "live-interop conditional replacement\n".toUTF8)
+                    { precondition := some (.matches token) } with
+                | .error error =>
+                    reporter.fail s!"{provider} conditional write matches returned token"
+                      (conditionalWriteDetail error)
+                | .ok replaced =>
+                    match replaced.version with
+                    | none =>
+                        reporter.fail s!"{provider} conditional write matches returned token"
+                          "the response carried no version token"
+                    | some next =>
+                        reporter.check s!"{provider} conditional write token advances"
+                          (next != token)
+                    match ← Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
+                        (.bytes "live-interop conditional stale\n".toUTF8)
+                        { precondition := some (.matches token) } with
+                    | .ok _ =>
+                        reporter.fail s!"{provider} conditional write stale token"
+                          "the write succeeded although the token was stale"
+                    | .error (.service response) =>
+                        reporter.check s!"{provider} conditional write stale token conflict"
+                          (response.code == "PreconditionFailed")
+                    | .error error =>
+                        reporter.fail s!"{provider} conditional write stale token"
+                          (conditionalWriteDetail error)
+        if createdObject then
+          match ← Blob.S3.Object.deleteObject client writeObj with
+          | .ok () => reporter.pass s!"{provider} conditional write cleanup"
+          | .error error =>
+              reporter.fail s!"{provider} conditional write cleanup" (conditionalWriteDetail error)
+      else
+        match ← Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
+            (.bytes probeBody) { precondition := some (.createOnly) } with
+        | .error (.unsupported refusal) =>
+            reporter.check
+              s!"{provider} conditional write preflight refused (local capability; no request sent)"
+              (refusal == .conditionalWrite .r2 .unverified)
+        | .error error =>
+            reporter.fail s!"{provider} conditional write preflight" (conditionalWriteDetail error)
+        | .ok _ =>
+            reporter.fail s!"{provider} conditional write preflight"
+              "the unverified descriptor accepted a conditional write"
 
   -- HEAD
   match ← Blob.S3.Object.headObject client obj with
@@ -241,7 +411,7 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
               | .ok () => reporter.pass s!"{provider} multipart complete"
               | .error error => reporter.fail s!"{provider} multipart complete" s!"{repr error}"
 
-  -- C4: UploadPartCopy binds the source object in x-amz-copy-source and the target part by its
+  -- UploadPartCopy binds the source object in x-amz-copy-source and the target part by its
   -- upload ID and part number. GCS records the operation as unsupported, so its call is the
   -- typed refusal before dispatch; R2 supports it, so its copy returns the quoted ETag. The
   -- upload is aborted whether or not the copy succeeds, so a refused copy leaves nothing behind.
@@ -410,13 +580,13 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
             reporter.fail s!"{provider} versions listing"
               "the R2 listing gate accepted instead of refusing"
 
-  -- F3 provider rows: GCS XML and R2 are the live S3 providers. The descriptor supplies both
-  -- the capability decision and the request/signing endpoint.
-  let f3Descriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
+  -- The descriptor supplies both the capability decision and the request/signing endpoint for
+  -- the live S3 providers, GCS XML and R2.
+  let providerDescriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
     if provider == "gcs" then Blob.Provider.gcsXml region .path
     else Blob.Provider.r2 ((host.takeWhile (· != '.')).toString) .path
-  match f3Descriptor with
-  | .error refusal => reporter.fail s!"{provider} F3 descriptor" s!"{repr refusal}"
+  match providerDescriptor with
+  | .error refusal => reporter.fail s!"{provider} descriptor" s!"{repr refusal}"
   | .ok descriptor =>
       -- object tags: GCS XML and R2 do not implement object tagging. The provider-bound calls
       -- return the typed refusal before reading the clock or sending a request.
@@ -477,14 +647,14 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
           reporter.fail s!"{deleteManyLabel} fixture" "both probe objects were not created"
       deleteEach reporter client deleteManyLabel toClean
 
-      -- C2/C3: ACL reads are read-only. GCS documents both ACL reads, so each must return the
+      -- ACL reads are read-only. GCS documents both ACL reads, so each must return the
       -- provider's document; R2 records no ACL implementation, so each call must be the typed
       -- refusal before the clock or a request. The row targets are recorded without credentials
       -- before any request so a write-back is auditable.
       reporter.note s!"{provider} object ACL target s3://{bucket}/{obj.key}"
       reporter.note s!"{provider} bucket ACL target s3://{bucket}"
       if provider == "gcs" then do
-        -- C2: read the object's current ACL and, only when it is a parseable
+        -- Read the object's current ACL and, only when it is a parseable
         -- `AccessControlPolicy`, write those exact bytes back. The read failure row stays
         -- strict; the write row is environment-conditional when no policy snapshot is obtained,
         -- so an unavailable ACL is never sent a fixed document.
@@ -511,7 +681,7 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
             reporter.fail s!"{provider} object ACL read" s!"{repr error}"
             reporter.skip
               s!"{provider} object ACL write (environment-conditional/unverified: no ACL snapshot)"
-        -- C3: the same read/write-back for the bucket ACL.
+        -- The same read/write-back for the bucket ACL.
         match ← Blob.S3.Object.getBucketAcl client descriptor bucket with
         | .ok body =>
             match Blob.Xml.parse body with
@@ -552,7 +722,7 @@ private def s3Run (reporter : Reporter) (provider host region access secret buck
               (refusal == expectedBucketRefusal)
         | .error error => reporter.fail s!"{provider} bucket ACL read" s!"{repr error}"
         | .ok _ => reporter.fail s!"{provider} bucket ACL read" "expected the typed refusal"
-        -- C2/C3: the writes are refused by the same gate before a request is built, with the
+        -- The writes are refused by the same gate before a request is built, with the
         -- operation-specific exact typed refusal.
         let expectedObjectWriteRefusal : Blob.Provider.Unsupported :=
           .operation .r2 .objectAcl .notImplemented
@@ -786,6 +956,57 @@ private def azRun (reporter : Reporter) (account key : String) : StdM Unit := do
                   reporter.check "azure if-match 412" (status.code == 412 && response.code == "ConditionNotMet")
               | .error other => reporter.fail "azure if-match" s!"{repr other}"
               | .ok _ => reporter.fail "azure if-match" "unexpected success"
+
+  -- one-key compare-and-set through the metadata-returning client route. The create-only
+  -- write returns the ETag token the next `.matches` write compares directly, with no HEAD in
+  -- between; that same token is stale after the replacement, so the third write must report the
+  -- typed lost race.
+  let conditionalBlob : Blob.Azure.Client.BlobRef :=
+    { container := "interop", blob := s!"live-interop/conditional-write-{fixtureSuffix}.txt" }
+  let mut conditionalCreated := false
+  match ← Blob.Azure.Client.putBlobWithVersion client conditionalBlob
+      ("live-interop conditional create\n".toUTF8)
+      { precondition := some (.createOnly) } with
+  | .error error =>
+      reporter.fail "azure conditional write create-only" (azureConditionalWriteDetail error)
+  | .ok created => do
+      conditionalCreated := true
+      match created.version with
+      | none =>
+          reporter.fail "azure conditional write create-only"
+            "the response carried no version token"
+      | some token => do
+          reporter.pass "azure conditional write create-only"
+          match ← Blob.Azure.Client.putBlobWithVersion client conditionalBlob
+              ("live-interop conditional replacement\n".toUTF8)
+              { precondition := some (.matches token) } with
+          | .error error =>
+              reporter.fail "azure conditional write matches returned token"
+                (azureConditionalWriteDetail error)
+          | .ok replaced => do
+              match replaced.version with
+              | none =>
+                  reporter.fail "azure conditional write matches returned token"
+                    "the response carried no version token"
+              | some next =>
+                  reporter.check "azure conditional write token advances" (next != token)
+              match ← Blob.Azure.Client.putBlobWithVersion client conditionalBlob
+                  ("live-interop conditional stale\n".toUTF8)
+                  { precondition := some (.matches token) } with
+              | .ok _ =>
+                  reporter.fail "azure conditional write stale token"
+                    "the write succeeded although the token was stale"
+              | .error (.conflict status) =>
+                  reporter.check "azure conditional write stale token conflict"
+                    (status.code == 409 || status.code == 412)
+              | .error error =>
+                  reporter.fail "azure conditional write stale token"
+                    (azureConditionalWriteDetail error)
+  if conditionalCreated then
+    match ← Blob.Azure.Client.deleteBlob client conditionalBlob with
+    | .ok () => reporter.pass "azure conditional write cleanup"
+    | .error error =>
+        reporter.fail "azure conditional write cleanup" (azureConditionalWriteDetail error)
 
   -- metadata round trip
   let metaBlob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-interop/meta.txt" }
@@ -1284,7 +1505,7 @@ private def s3Surface (reporter : Reporter) (provider host region access secret 
 
   -- multipart listing and abort
   let partObj : Blob.S3.ObjectRef := { bucket, key := "live-interop/parts.txt" }
-  -- C5: ListMultipartUploads is provider-gated. GCS and R2 record it as supported, so the
+  -- ListMultipartUploads is provider-gated. GCS and R2 record it as supported, so the
   -- listing must carry the upload just created; the upload is aborted whether or not it does.
   let uploadsDescriptor : Except Blob.Provider.Unsupported Blob.Provider.Descriptor :=
     if provider == "gcs" then Blob.Provider.gcsXml region .path
@@ -1363,11 +1584,17 @@ private def run : StdM UInt32 := do
 end LiveInterop
 
 def main : IO UInt32 := do
-  let caFile ←
-    match ← IO.getEnv "SSL_CERT_FILE" with
-    | some file => pure (some file)
-    | none =>
-      match ← IO.getEnv "NIX_SSL_CERT_FILE" with
-      | some file => pure (some file)
-      | none => pure none
-  Blob.Transport.Std.runStd ({ tlsCaFile := caFile } : TransportStd.Config) LiveInterop.run
+  match ← IO.getEnv "LIVE_DIAGNOSTIC_SELFCHECK" with
+  | some "1" =>
+      -- The diagnostic regression is local and synthetic: it contacts no provider.
+      Blob.Transport.Std.runStd ({ tlsCaFile := none } : TransportStd.Config)
+        LiveInterop.diagnosticRegression
+  | _ => do
+      let caFile ←
+        match ← IO.getEnv "SSL_CERT_FILE" with
+        | some file => pure (some file)
+        | none =>
+          match ← IO.getEnv "NIX_SSL_CERT_FILE" with
+          | some file => pure (some file)
+          | none => pure none
+      Blob.Transport.Std.runStd ({ tlsCaFile := caFile } : TransportStd.Config) LiveInterop.run

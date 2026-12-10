@@ -36,6 +36,7 @@
  *
  * Modes:
  *   put               201 after reading the declared body
+ *   put-etag          201 after reading the declared body, carrying a fixed quoted ETag
  *   get               200 with an ETag, a content type, and the five bytes `hello`
  *   head              200 with an ETag, a content type, and a declared length of 11, no body
  *   delete            204
@@ -51,6 +52,8 @@
  *   delete-container  204
  *   error-404         404 with the fixed BlobNotFound document
  *   error-404-empty   404 with no body and no provider document
+ *   error-412-empty   412 with no body and no provider document
+ *   error-409-empty   409 with no body and no provider document
  *   close             validate and record one request, then close with no response
  *   unsupported       204 for any request (the direct-transport probe and any stray send)
  *   listbuckets       204 for any request
@@ -192,7 +195,7 @@ static char *trim(char *text) {
 static int observed_header(const char *name) {
   static const char *names[] = {
       "x-ms-version", "x-ms-date", "x-ms-blob-type", "content-type",
-      "content-length"};
+      "content-length", "if-match", "if-none-match"};
   for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
     if (strcasecmp(name, names[i]) == 0)
       return 1;
@@ -547,6 +550,10 @@ static int respond_for(int fd, const char *mode, int index, const char *fixtures
       strcmp(mode, "create") == 0) {
     return respond_meta(fd, 201, "Created", "", 0, NULL, 0);
   }
+  if (strcmp(mode, "put-etag") == 0) {
+    return respond_meta(fd, 201, "Created",
+                        "ETag: \"put-etag-1\"\r\n", 0, NULL, 0);
+  }
   if (strcmp(mode, "get") == 0) {
     static const unsigned char hello[] = "hello";
     return respond_meta(fd, 200, "OK",
@@ -606,6 +613,14 @@ static int respond_for(int fd, const char *mode, int index, const char *fixtures
   }
   if (strcmp(mode, "error-404-empty") == 0) {
     return respond_meta(fd, 404, "Not Found", "Content-Type: application/xml\r\n",
+                        0, NULL, 0);
+  }
+  if (strcmp(mode, "error-412-empty") == 0) {
+    return respond_meta(fd, 412, "Precondition Failed",
+                        "Content-Type: application/xml\r\n", 0, NULL, 0);
+  }
+  if (strcmp(mode, "error-409-empty") == 0) {
+    return respond_meta(fd, 409, "Conflict", "Content-Type: application/xml\r\n",
                         0, NULL, 0);
   }
   if (strcmp(mode, "unexpected-root") == 0) {

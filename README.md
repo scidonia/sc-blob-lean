@@ -34,10 +34,13 @@ runtime.
   against the published NIST/RFC vectors; SigV4 signing and presigning checked against the
   published AWS vectors.
 - The repository gate: `lake build`, the vector and request-render checks, both kernel axiom
-  audits, the IAM vector, and the scripted loopback contract suites.
+  audits, the IAM vector, and the scripted loopback contract suites, which bind the
+  conditional-write chain on both backends: the write returns the version token the next
+  same-key condition carries, with no intervening `HEAD`.
 - The manual loopback S3 smoke against RustFS: bucket create/list, object put/get/head/delete,
-  prefix listing, multipart upload/complete/read, and presigned GET/PUT including an elapsed-link
-  refusal (16/16 rows).
+  prefix listing, multipart upload/complete/read, presigned GET/PUT including an elapsed-link
+  refusal, and a conditional-write sequence on a fresh key. A complete run prints one `PASS` row
+  per call and exits nonzero when a row does not pass.
 - Manual live exercises with real credentials against Google Cloud Storage, Azure Blob Storage,
   and additional S3-compatible services: objects, listings, multipart, presigning, missing-key
   codes, tag and ACL refusal behavior, region-scope behavior, SAS, customer-provided keys, and
@@ -45,6 +48,11 @@ runtime.
 
 ### Not verified
 
+- Conditional-write enforcement is unverified for every named provider: AWS S3 was not exercised,
+  and the Google Cloud Storage and Azure Blob Storage live paths stayed gated and unavailable in
+  this release. The route contracts, the descriptor capability values, and the local RustFS smoke
+  establish the client's side — the condition it sends, the token it returns, the typed lost race,
+  and the fail-closed refusal before a request is built — not a provider's enforcement.
 - AWS S3 has descriptors and request surface but no live runs in v0.1.1.
 - Google Cloud Storage customer-provided keys are `unverified`: the signature-valid PUT returns
   a generic 400 `ExcessHeaderValues`, which establishes neither support nor refusal. Azure
@@ -65,6 +73,19 @@ runtime.
 
 - **Objects**: put (whole or replayable source body), get with a live body stream, head, delete;
   caller-supplied `Content-MD5` and `If-None-Match` on PUT.
+- **Conditional writes**: one key, one `Blob.Condition` precondition per write — create-only, or a
+  match against the version token the caller holds. The descriptor decides the wire form —
+  `If-None-Match: *` or `If-Match: <etag>` where an ETag is compared, and
+  `x-goog-if-generation-match` with a generation for the Google Cloud Storage XML API — and a
+  capability that does not establish conditional writes is refused before any effect. The
+  metadata-returning routes are
+  `Blob.S3.Object.putObjectWithVersion` and `Blob.Azure.Client.putBlobWithVersion`: their result
+  carries the token the next same-key write compares, so a revision chain issues no `HEAD`.
+  `Blob.S3.Object.putObject` carries no descriptor, so it refuses a precondition rather than
+  dropping it. `Blob.Azure.Facade.putBlob` stays `Unit`-returning, and the facade publishes no
+  metadata-returning write, so a chaining Azure caller names the client route. Each route sends
+  the write once: retry and redirect decisions are data the caller applies, and a lost race comes
+  back typed rather than being retried.
 - **Listings**: prefix, delimiter, continuation tokens, and version listing on S3-compatible
   services; Azure blob listing with version fields.
 - **Multipart**: create, upload, complete, abort, and list parts; upload part copy; list
@@ -137,6 +158,7 @@ nix develop path:$PWD -c examples/s3/run.sh
 Blob/SigV4.lean         canonical request, header signing, presigning
 Blob/Provider.lean      provider descriptors: endpoint, capability values, feature status
 Blob/Transport.lean     buffered/streaming transport seam and signing client
+Blob/Condition.lean     one write's shared precondition: token, wire header, capability refusal
 Blob/S3.lean            endpoints, URLs, operation request builders
 Blob/S3/                object, list, multipart, presign, XML decoding, errors
 Blob/Client.lean        high-level S3 client facade
@@ -168,15 +190,16 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.12.0`:
+The package pins `sc-http-lean` at tag `v0.15.1`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.12.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.15.1"
 ```
 
-`lake-manifest.json` records the peeled commit
-`d58f3c419be5b82794a45f9854973884f56051c0`; the annotated tag object is
-`b7dbbe322f46a56cff6462dab8514259f6152ecb`.
+`lake-manifest.json` records the commit `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`; the tag is
+lightweight, so the revision is the commit the tag names. The transport adapters' dependency
+chain pins LeanIn at tag `v0.9.2`, whose manifest revision is
+`10f532be87525381cd681fff1012ebaab7b8757b`.
 
 It also pins `sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`:
 

@@ -152,6 +152,8 @@ structure Capture where
   scopeMatchesService : Option Bool := none
   length : Nat := 0
   bodyHex : String := ""
+  /-- How many requests the peer accepted and answered on its listener. -/
+  requests : Nat := 0
 deriving Repr
 
 private def splitFirst (text : String) : String × String :=
@@ -182,6 +184,7 @@ private def parseCapture (text : String) : Capture :=
             capture := { capture with scopeMatchesService := some (rest == "true") }
         | "LENGTH" => capture := { capture with length := rest.toNat?.getD 0 }
         | "BODY" => capture := { capture with bodyHex := rest }
+        | "REQUESTS" => capture := { capture with requests := rest.toNat?.getD 0 }
         | _ => pure ()
     return capture
 
@@ -868,6 +871,416 @@ private def checkRefused {α : Type} (reporter : Reporter) (executable captureDi
         reporter.checkEq s!"{label}: clock untouched" 0 (← reads.get)
         reporter.check s!"{label}: no request reached the peer" (!(← fileExists capturePath))
 
+/-! ## Version-bearing writes and reads -/
+
+/-- The string a version token compares on the wire. -/
+private def tokenValue : Blob.Condition.PreconditionToken → String
+  | .etag value => value
+  | .generation value => toString value
+
+/-- An ETag version token, kept exactly as the provider sent it. -/
+private def etagVersion (value : String) : Blob.Condition.PreconditionToken := .etag value
+
+/-- A GCS object generation version token. -/
+private def generationVersion (value : Nat) : Blob.Condition.PreconditionToken :=
+  .generation value
+
+/-- A write that applies only when the current ETag is `value`. -/
+private def etagPrecondition (value : String) : Blob.Condition.Precondition :=
+  .matches (.etag value)
+
+/-- A write that applies only when the current GCS generation is `value`. -/
+private def generationPrecondition (value : Nat) : Blob.Condition.Precondition :=
+  .matches (.generation value)
+
+/-- Whether `haystack` carries `needle` as one of its separator-delimited parts. -/
+private def mentions (needle haystack : String) : Bool :=
+  (haystack.splitOn needle).length > 1
+
+/-- The capture at `path`, or an empty capture when the peer wrote none, so each field check
+reports its own outcome instead of a missing file stopping the scenario. -/
+private def captureIfPresent (path : String) : IO Capture := do
+  if ← fileExists path then readCapture path else pure {}
+
+/-- The header names one signed request's `Authorization` value lists in `SignedHeaders`. -/
+private def signedHeaderNames (request : Http.Request) : Array String :=
+  Id.run do
+    let mut names : Array String := #[]
+    match request.header? "authorization" with
+    | none => pure ()
+    | some authorization =>
+        match (authorization.splitOn "SignedHeaders=").drop 1 with
+        | [] => pure ()
+        | rest :: _ =>
+            let segment := (rest.splitOn ",").head?.getD rest
+            for name in segment.splitOn ";" do
+              if !name.isEmpty then
+                names := names.push name.toLower
+    return names
+
+/-- The GCS XML endpoint a signing-only scenario names. -/
+private def gcsSigningEndpoint : Blob.S3.Endpoint :=
+  { scheme := "https", host := "storage.googleapis.com", region := "us", pathStyle := true }
+
+/-- A GCS XML `PUT` request carrying the exact generation condition, built in memory. -/
+private def generationSignedRequest : Except String Http.Request := do
+  let base ← Blob.S3.putObject gcsSigningEndpoint objectRef putBytes
+  match base.withHeader? "x-goog-if-generation-match" "41" with
+  | .ok request => pure request
+  | .error _ => throw "the generation condition could not be attached"
+
+/-- A GCS XML generation condition is part of the signed header set, not merely a field the
+request carries: the signed request's `SignedHeaders` names the exact field.
+Why: the provider reconstructs the signature from the headers it is asked to sign, so a
+condition outside `SignedHeaders` is not authenticated. -/
+private def checkGenerationIsSigned (reporter : Reporter) : IO Unit := do
+  match generationSignedRequest with
+  | .error detail => reporter.fail "conditional put signing: request carries the field" detail
+  | .ok request =>
+      match Blob.SigV4.signRequest
+          { request
+            credentials :=
+              { accessKeyId := "AKIDEXAMPLE"
+                secretAccessKey := "contract-secret-value" }
+            timestamp := { date := "20240101", time := "000000" }
+            region := "us" } with
+      | .error detail => reporter.fail "conditional put signing: request is signed" detail
+      | .ok signed =>
+          reporter.check
+            "conditional put signing: SignedHeaders names x-goog-if-generation-match"
+            ((signedHeaderNames signed).contains "x-goog-if-generation-match")
+
+/-- Two writes chained from the first result's token through distinct loopback peers: the token
+the first response returns is the exact `If-Match` the second request carries, and the second
+response returns its own token. Neither write performs a HEAD.
+Why: a read-modify-write loop needs the write result itself to carry the next version. -/
+private def checkPutChain (reporter : Reporter) (executable captureDir : String) : IO Unit := do
+  let firstPath := captureDir ++ "/put-chain-first.txt"
+  let secondPath := captureDir ++ "/put-chain-second.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "conditional put chain: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "put-version-one" firstPath fun firstPeer => do
+        let firstDescriptor := loopbackDescriptor resolved firstPeer.port
+        let firstClient := objectClient firstPeer.port
+        let first ← runStd
+          (S3.Object.putObjectWithVersion firstClient firstDescriptor objectRef (.bytes putBytes))
+        reporter.check "conditional put chain: first peer capture present"
+          (← fileExists firstPath)
+        match first with
+        | .error failure => do
+            reporter.fail "conditional put chain: first write succeeds" (reprStr failure)
+            reporter.fail "conditional put chain: first result token"
+              "the write returned no result"
+            reporter.fail "conditional put chain: second write" "not attempted"
+        | .ok firstMetadata => do
+            let firstCapture ← readCapture firstPath
+            reporter.checkEq "conditional put chain: first write is a PUT" "PUT"
+              firstCapture.method
+            reporter.checkEq "conditional put chain: first result token"
+              (some (etagVersion "\"version-one\"")) firstMetadata.version
+            match firstMetadata.version with
+            | none =>
+                reporter.fail "conditional put chain: chained token"
+                  "the first result carried no version token"
+            | some token => do
+                let options : S3.Object.PutOptions :=
+                  { precondition := some (.matches token) }
+                withPeer reporter executable "put-version-two" secondPath fun secondPeer => do
+                  let secondDescriptor := loopbackDescriptor resolved secondPeer.port
+                  let secondClient := objectClient secondPeer.port
+                  let second ← runStd
+                    (S3.Object.putObjectWithVersion secondClient secondDescriptor objectRef
+                      (.bytes putBytes) options)
+                  reporter.check "conditional put chain: second peer capture present"
+                    (← fileExists secondPath)
+                  match second with
+                  | .error failure =>
+                      reporter.fail "conditional put chain: second write succeeds"
+                        (reprStr failure)
+                  | .ok secondMetadata => do
+                      let secondCapture ← readCapture secondPath
+                      reporter.checkEq "conditional put chain: second write is a PUT" "PUT"
+                        secondCapture.method
+                      reporter.checkEq "conditional put chain: chained If-Match"
+                        (some (tokenValue token)) (header? secondCapture "if-match")
+                      reporter.check "conditional put chain: signed chained If-Match"
+                        (signed? secondCapture "if-match")
+                      reporter.checkEq "conditional put chain: second result token"
+                        (some (etagVersion "\"version-two\"")) secondMetadata.version
+
+/-- Run one scenario against a descriptor peer that answers, plus a decoy peer the client's
+endpoint names. Both peers capture, so where the request arrived is observable. -/
+private def withDescriptorAndDecoy (reporter : Reporter) (executable : String)
+    (descriptorMode decoyMode : String) (descriptorPath decoyPath : String)
+    (scope : Option (String × String × String)) (body : Peer → Peer → IO Unit) : IO Unit :=
+  withPeerScoped reporter executable decoyMode decoyPath none fun decoy =>
+    withPeerScoped reporter executable descriptorMode descriptorPath scope fun descriptor =>
+      body descriptor decoy
+
+/-- The descriptor's endpoint is the write target even when the client names another endpoint
+that would answer the same way.
+Why: the descriptor carries the provider and endpoint a conditional write is validated and
+signed against. -/
+private def checkDescriptorEndpointWrite (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let descriptorPath := captureDir ++ "/put-descriptor-endpoint.txt"
+  let decoyPath := captureDir ++ "/put-descriptor-decoy.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "conditional put endpoint: descriptor resolves" (reprStr refusal)
+  | .ok resolved => do
+      let scope := some (resolved.endpoint.region, resolved.endpoint.region,
+        resolved.endpoint.service)
+      withDescriptorAndDecoy reporter executable "put" "put" descriptorPath decoyPath scope
+        fun descriptorPeer decoy => do
+          let descriptor := loopbackDescriptor resolved descriptorPeer.port
+          let client := objectClient decoy.port
+          match ← runStd
+              (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes)) with
+          | .error failure =>
+              reporter.fail "conditional put endpoint: operation succeeds" (reprStr failure)
+          | .ok _ => reporter.pass "conditional put endpoint: operation succeeds"
+          reporter.check "conditional put endpoint: descriptor peer capture present"
+            (← fileExists descriptorPath)
+          let capture ← captureIfPresent descriptorPath
+          reporter.checkEq "conditional put endpoint: descriptor peer captured method" "PUT"
+            capture.method
+          reporter.check "conditional put endpoint: decoy peer captured nothing"
+            (!(← fileExists decoyPath))
+
+/-- An ETag precondition reaches the signed request as the exact caller value, and the response
+token is the provider's response ETag.
+Why: an ETag compare is only a compare-and-set when the caller's token is the one signed. -/
+private def checkEtagMatch (reporter : Reporter) (executable captureDir : String) : IO Unit := do
+  let inputTag := "\"input-version\""
+  let responseTag := "\"response-one\""
+  let capturePath := captureDir ++ "/put-etag-match.txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "conditional put ETag: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "put-response-etag" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let client := objectClient peer.port
+        let options : S3.Object.PutOptions :=
+          { precondition := some (etagPrecondition inputTag) }
+        match ← runStd
+            (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes)
+              options) with
+        | .error failure =>
+            reporter.fail "conditional put ETag: operation succeeds" (reprStr failure)
+        | .ok metadata => do
+            let capture ← readCapture capturePath
+            reporter.checkEq "conditional put ETag: captured If-Match" (some inputTag)
+              (header? capture "if-match")
+            reporter.check "conditional put ETag: signed If-Match"
+              (signed? capture "if-match")
+            reporter.checkEq "conditional put ETag: response ETag preserved"
+              (some responseTag) metadata.etag
+            reporter.checkEq "conditional put ETag: result token"
+              (some (etagVersion responseTag)) metadata.version
+
+/-- A GCS generation precondition is signed as the generation condition, and the result carries
+the response generation while the response ETag stays a separate field.
+Why: the GCS XML API compares a write against a generation, not against an ETag. -/
+private def checkGenerationMatch (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let inputGeneration := 41
+  let responseGeneration := 42
+  let responseTag := "\"gcs-etag\""
+  let capturePath := captureDir ++ "/put-generation-match.txt"
+  match Blob.Provider.gcsXml "us" .path with
+  | .error refusal =>
+      reporter.fail "conditional put generation: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "put-gcs-generation" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let client := objectClient peer.port
+        let options : S3.Object.PutOptions :=
+          { precondition := some (generationPrecondition inputGeneration) }
+        match ← runStd
+            (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes)
+              options) with
+        | .error failure =>
+            reporter.fail "conditional put generation: operation succeeds" (reprStr failure)
+        | .ok metadata => do
+            let capture ← readCapture capturePath
+            reporter.checkEq "conditional put generation: captured generation condition"
+              (some (toString inputGeneration))
+              (header? capture "x-goog-if-generation-match")
+            reporter.check "conditional put generation: signed generation condition"
+              (signed? capture "x-goog-if-generation-match")
+            reporter.checkEq "conditional put generation: response ETag preserved"
+              (some responseTag) metadata.etag
+            reporter.checkEq "conditional put generation: result token"
+              (some (generationVersion responseGeneration)) metadata.version
+
+/-- A create-only precondition on the GCS XML API is generation `0`, signed as the same field.
+Why: create-only is the reserved generation zero, not the read-side `If-None-Match`. -/
+private def checkGenerationCreateOnly (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let capturePath := captureDir ++ "/put-generation-create-only.txt"
+  match Blob.Provider.gcsXml "us" .path with
+  | .error refusal =>
+      reporter.fail "conditional put create only: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "put" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let client := objectClient peer.port
+        let options : S3.Object.PutOptions := { precondition := some (.createOnly) }
+        match ← runStd
+            (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes)
+              options) with
+        | .error failure =>
+            reporter.fail "conditional put create only: operation succeeds" (reprStr failure)
+        | .ok _ =>
+            let capture ← readCapture capturePath
+            reporter.checkEq "conditional put create only: captured generation zero" (some "0")
+              (header? capture "x-goog-if-generation-match")
+            reporter.check "conditional put create only: signed generation condition"
+              (signed? capture "x-goog-if-generation-match")
+
+/-- A provider whose conditional-write support is not established is refused before the clock,
+the request builder, the signer, or the transport, naming the provider and the reason.
+Why: a write must never drop a condition it cannot honor. -/
+private def checkUnsupportedConditionalWrite (reporter : Reporter) (executable captureDir :
+    String) : IO Unit := do
+  let capturePath := captureDir ++ "/put-unsupported.txt"
+  match Blob.Provider.r2 "contract-account" .path with
+  | .error refusal =>
+      reporter.fail "conditional put refusal: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "put" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let reads ← IO.mkRef 0
+        let client := countingClockClient descriptor.endpoint reads
+        let options : S3.Object.PutOptions := { precondition := some (.createOnly) }
+        match ← runStd
+            (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes)
+              options) with
+        | .error (.unsupported refusal) =>
+            reporter.checkEq "conditional put refusal: exact provider, capability, and reason"
+              (Blob.Provider.Unsupported.conditionalWrite .r2 .unverified) refusal
+        | .error failure =>
+            reporter.fail "conditional put refusal: typed unsupported refusal"
+              (reprStr failure)
+        | .ok _ =>
+            reporter.fail "conditional put refusal: typed unsupported refusal"
+              "the operation succeeded"
+        reporter.checkEq "conditional put refusal: clock untouched" 0 (← reads.get)
+        reporter.check "conditional put refusal: no request reached the peer"
+          (!(← fileExists capturePath))
+
+/-- The compatibility `putObject` route refuses a shared precondition with an actionable build
+failure naming the result-bearing route, before the clock or the wire.
+Why: the descriptor-less route cannot honor a condition, so it must not silently drop one. -/
+private def checkLegacyPreconditionRefusal (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let capturePath := captureDir ++ "/put-legacy-precondition.txt"
+  withPeer reporter executable "put" capturePath fun peer => do
+    let endpoint : Blob.S3.Endpoint :=
+      { scheme := "http", host := "127.0.0.1", port := some peer.port, region := "test" }
+    let reads ← IO.mkRef 0
+    let client := countingClockClient endpoint reads
+    let options : S3.Object.PutOptions :=
+      { precondition := some (etagPrecondition "\"stale-version\"") }
+    match ← runStd (S3.Object.putObject client objectRef (.bytes putBytes) options) with
+    | .error (.build detail) =>
+        reporter.check "legacy conditional put: refusal names the result-bearing route"
+          (mentions "putObjectWithVersion" detail)
+    | .error failure =>
+        reporter.fail "legacy conditional put: build refusal" (reprStr failure)
+    | .ok () =>
+        reporter.fail "legacy conditional put: build refusal" "the operation succeeded"
+    reporter.checkEq "legacy conditional put: clock untouched" 0 (← reads.get)
+    reporter.check "legacy conditional put: no request reached the peer"
+      (!(← fileExists capturePath))
+
+/-- One `GET` response's metadata binds the ETag field and the version token to the same fixed
+answer.
+Why: a caller chains a write from the token a read returned. -/
+private def checkGetVersion (reporter : Reporter) (executable capturePath label mode : String)
+    (expectedEtag : String) (expectedVersion : Blob.Condition.PreconditionToken) : IO Unit :=
+  withPeer reporter executable mode capturePath fun peer => do
+    let client := objectClient peer.port
+    match ← runStd (S3.Object.getObject client objectRef) with
+    | .error failure => reporter.fail s!"{label}: operation succeeds" (reprStr failure)
+    | .ok result => do
+        reporter.checkEq s!"{label}: status" 200 result.status.code
+        reporter.checkEq s!"{label}: exact ETag" (some expectedEtag) result.metadata.etag
+        reporter.checkEq s!"{label}: version token" (some expectedVersion)
+          result.metadata.version
+        match ← drain result.stream #[] with
+        | .error error => reporter.fail s!"{label}: stream drain" (reprStr error)
+        | .ok _ => reporter.pass s!"{label}: stream completes"
+        runStd result.stream.close
+
+/-- One `HEAD` response's metadata binds the ETag field and the version token to the same fixed
+answer, without reading a body.
+Why: a caller chains a write from the token a HEAD returned. -/
+private def checkHeadVersion (reporter : Reporter) (executable capturePath label mode : String)
+    (expectedEtag : String) (expectedVersion : Blob.Condition.PreconditionToken) : IO Unit :=
+  withPeer reporter executable mode capturePath fun peer => do
+    let client := objectClient peer.port
+    match ← runStd (S3.Object.headObject client objectRef) with
+    | .error failure => reporter.fail s!"{label}: operation succeeds" (reprStr failure)
+    | .ok metadata => do
+        reporter.checkEq s!"{label}: exact ETag" (some expectedEtag) metadata.etag
+        reporter.checkEq s!"{label}: version token" (some expectedVersion) metadata.version
+
+/-- One conditional write's typed service answer, its provider fields, and the conditional
+request that produced it.
+Why: a lost race and an absent conditioned key are different caller decisions, so the class,
+code, and message must each survive. -/
+private def checkConditionalPutService (reporter : Reporter) (executable captureDir : String)
+    (label captureName mode : String) (expectedClass : S3.Error.ResponseClass)
+    (expectedCode expectedMessage condition : String) : IO Unit :=
+  let capturePath := captureDir ++ "/" ++ captureName ++ ".txt"
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal => reporter.fail s!"{label}: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable mode capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let client := objectClient peer.port
+        let options : S3.Object.PutOptions :=
+          { precondition := some (etagPrecondition condition) }
+        let result ← runStd
+          (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes) options)
+        if ← expectService reporter label expectedClass expectedCode expectedMessage result then do
+          let capture ← readCapture capturePath
+          reporter.checkEq s!"{label}: peer captured method" "PUT" capture.method
+          reporter.checkEq s!"{label}: peer captured target" "/bucket/key" capture.target
+          reporter.checkEq s!"{label}: captured conditional If-Match" (some condition)
+            (header? capture "if-match")
+          reporter.check s!"{label}: signed conditional If-Match" (signed? capture "if-match")
+
+/-- A lost race is returned after exactly one exchange: the peer answers 412 and stays
+listening until the caller stops it, so any synchronous retry would be counted.
+Why: the caller, not the client, decides whether to re-read or re-create. -/
+private def checkSingleExchange (reporter : Reporter) (executable captureDir : String) :
+    IO Unit := do
+  let capturePath := captureDir ++ "/put-single-exchange.txt"
+  let condition := "\"raced-version\""
+  match Blob.Provider.aws "us-east-1" .path with
+  | .error refusal =>
+      reporter.fail "single exchange put: descriptor resolves" (reprStr refusal)
+  | .ok resolved =>
+      withPeer reporter executable "put-count-412" capturePath fun peer => do
+        let descriptor := loopbackDescriptor resolved peer.port
+        let client := objectClient peer.port
+        let options : S3.Object.PutOptions :=
+          { precondition := some (etagPrecondition condition) }
+        let result ← runStd
+          (S3.Object.putObjectWithVersion client descriptor objectRef (.bytes putBytes) options)
+        let _ ← expectService reporter "single exchange put" .conflict "PreconditionFailed"
+          "At least one of the pre-conditions you specified did not hold." result
+        signalPeer peer
+        let _ ← peer.child.wait
+        let capture ← readCapture capturePath
+        reporter.checkEq "single exchange put: one request observed" 1 capture.requests
+
 /-! ## Supported AWS object tagging routes -/
 
 private def taggingTags : Array (String × String) := #[("color", "blue")]
@@ -1420,6 +1833,45 @@ def run (args : List String) : IO UInt32 := do
     (.operation .hetzner .bucketAcl .unverified)
     fun client descriptor =>
       S3.Object.putBucketAcl client descriptor controlBucket callerAclDocument.toUTF8
+  -- Why: the GCS generation condition must be within the signed header set.
+  checkGenerationIsSigned reporter
+  -- Why: the first result's token is the positive control for the chained write and for the
+  -- refusal cases below, which rely on the same capture detector.
+  checkPutChain reporter executable captureDir
+  -- Why: a conditional write must target the descriptor's endpoint, not the client's.
+  checkDescriptorEndpointWrite reporter executable captureDir
+  -- Why: an ETag compare binds the caller's token to the signed If-Match.
+  checkEtagMatch reporter executable captureDir
+  -- Why: the GCS XML write condition is the signed generation field, never a read condition.
+  checkGenerationMatch reporter executable captureDir
+  checkGenerationCreateOnly reporter executable captureDir
+  -- Why: a provider with unestablished conditional writes is refused before any effect.
+  checkUnsupportedConditionalWrite reporter executable captureDir
+  -- Why: the descriptor-less route must refuse a supplied condition rather than drop it.
+  checkLegacyPreconditionRefusal reporter executable captureDir
+  -- Why: a read's metadata carries the token a later write compares.
+  checkGetVersion reporter executable (captureDir ++ "/get-etag-metadata.txt")
+    "GET ETag metadata" "get-etag" "\"get-version\"" (etagVersion "\"get-version\"")
+  checkHeadVersion reporter executable (captureDir ++ "/head-etag-metadata.txt")
+    "HEAD ETag metadata" "head-etag" "\"head-version\"" (etagVersion "\"head-version\"")
+  checkGetVersion reporter executable (captureDir ++ "/get-generation-metadata.txt")
+    "GET generation metadata" "get-generation" "\"get-etag-control\""
+    (generationVersion 42)
+  checkHeadVersion reporter executable (captureDir ++ "/head-generation-metadata.txt")
+    "HEAD generation metadata" "head-generation" "\"head-etag-control\""
+    (generationVersion 42)
+  -- Why: each lost-race or absent-key answer keeps its typed class and provider fields.
+  checkConditionalPutService reporter executable captureDir
+    "conditional put 412" "put-412" "error-412" .conflict "PreconditionFailed"
+    "At least one of the pre-conditions you specified did not hold." "\"held-version\""
+  checkConditionalPutService reporter executable captureDir
+    "conditional put 409" "put-409" "error-409" .conflict "ConditionalRequestConflict"
+    "The conditional request conflicted with another request." "\"held-version\""
+  checkConditionalPutService reporter executable captureDir
+    "conditional put 404" "put-404" "error-404" .notFound "NoSuchKey"
+    "The specified key does not exist." "\"held-version\""
+  -- Why: the lost race is returned after one exchange, never retried inside the client.
+  checkSingleExchange reporter executable captureDir
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

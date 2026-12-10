@@ -19,6 +19,16 @@
     fields, the content type, and `x-amz-meta-*` are part of the canonical request. A `PUT` also
     forwards a caller-supplied `Content-MD5` verbatim; the module never computes one.
 
+  A conditional write is the one route that takes a provider descriptor: the shared
+  `Blob.Condition` token is validated against the descriptor's capability and rendered as the
+  provider's own condition header, `If-Match`/`If-None-Match` or the GCS
+  `x-goog-if-generation-match`, before the request is built and signed. With no descriptor the
+  condition would have to be guessed or dropped, so the descriptor-less `putObject` keeps its
+  `Unit` result and refuses a shared precondition instead. `putObjectWithVersion` returns the
+  response metadata, including the version token a later write compares, so a read-modify-write
+  needs no HEAD. A lost race is returned as the provider's typed failure; nothing here retries,
+  because the caller owns the decision to re-read or re-create.
+
   The object and bucket ACL routes name the `?acl` subresource. The wire target is the bare
   `?acl` subresource the documented APIs show. SigV4 canonicalizes a value-less subresource as
   the pair `acl=`, so each request is signed in the constructing pair form and the signed
@@ -33,6 +43,7 @@
 -/
 import Blob.S3
 import Blob.S3.Error
+import Blob.Condition
 import Blob.Provider
 import Http.Time
 import Blob.Transport
@@ -45,9 +56,16 @@ open Http
 
 /-- The metadata an object response carries. `etag` keeps its quotes, because it is echoed back
 verbatim by a later multipart completion. `userMetadata` holds the `x-amz-meta-*` fields with the
-prefix removed, in response order. -/
+prefix removed, in response order.
+
+`version` is the opaque token a conditional write compares: the response's `x-goog-generation`
+when one was sent, because the GCS XML API compares a write against a generation, and otherwise
+the ETag, the token an ETag-comparing provider compares. The ETag field stays where it was, so
+an existing multipart caller reads the same value; a caller that chains a conditional write
+carries `version` instead. -/
 structure Metadata where
   etag : Option String := none
+  version : Option Blob.Condition.PreconditionToken := none
   contentType : Option String := none
   contentLength : Option Nat := none
   userMetadata : Array (String × String) := #[]
@@ -107,12 +125,19 @@ computes a digest, and a source-backed body is never opened to produce one. `ifN
 forwarded verbatim as well: `*` requests create-only semantics, while an entity-tag value is a
 nonmatch precondition that the current tag must not match. The client never evaluates the
 condition itself; both values join the canonical request because every header is added before
-signing. -/
+signing.
+
+`precondition` is the shared `Blob.Condition` write condition, so a caller carries the token it
+read without the write surface being ETag-typed. Only `putObjectWithVersion` has a provider
+descriptor to validate it against; `putObject` refuses a set precondition rather than dropping
+it, and either route refuses a write that supplies both `ifNoneMatch` and a precondition,
+because one write carries one condition. -/
 structure PutOptions where
   contentType : Option String := none
   metadata : Array (String × String) := #[]
   contentMd5 : Option String := none
   ifNoneMatch : Option String := none
+  precondition : Option Blob.Condition.Precondition := none
 deriving Repr
 
 /-! ## Helpers -/
@@ -129,6 +154,18 @@ private def isGetSuccess (status : Http.Status) : Bool :=
 private def headerValue? (headers : Array Http.Header) (name : String) : Option String :=
   headers.findSome? fun header => if header.nameEq name then some header.value else none
 
+/-- The version token a response head carries. A GCS generation is the token a GCS write
+compares, so it wins when the response has one; otherwise the ETag is the token an
+ETag-comparing provider compares. -/
+private def versionOfHeaders (headers : Array Http.Header) :
+    Option Blob.Condition.PreconditionToken :=
+  match (headerValue? headers "x-goog-generation").bind String.toNat? with
+  | some generation => some (Blob.Condition.PreconditionToken.generation generation)
+  | none =>
+      match headerValue? headers "etag" with
+      | some value => some (Blob.Condition.PreconditionToken.etag value)
+      | none => none
+
 /-- The object metadata carried by a response head. -/
 private def metadataOfHeaders (headers : Array Http.Header) : Metadata :=
   let userMetadata := headers.foldl (fun fields header =>
@@ -138,6 +175,7 @@ private def metadataOfHeaders (headers : Array Http.Header) : Metadata :=
     else
       fields) #[]
   { etag := headerValue? headers "etag"
+    version := versionOfHeaders headers
     contentType := headerValue? headers "content-type"
     contentLength := (headerValue? headers "content-length").bind String.toNat?
     userMetadata }
@@ -230,12 +268,12 @@ private def buildGet (client : Blob.Client m) (object : ObjectRef)
     request ← addHeader request name value
   pure request
 
-private def buildPut (client : Blob.Client m) (object : ObjectRef) (body : PutBody)
+private def buildPutRequest (endpoint : Blob.S3.Endpoint) (object : ObjectRef) (body : PutBody)
     (options : PutOptions) : Except Failure Http.Request := do
   let built :=
     match body with
-    | .bytes data => Blob.S3.putObject client.endpoint object data options.contentType
-    | .source _ => Blob.S3.putObject client.endpoint object .empty options.contentType
+    | .bytes data => Blob.S3.putObject endpoint object data options.contentType
+    | .source _ => Blob.S3.putObject endpoint object .empty options.contentType
   let base ←
     match built with
     | .ok request => pure request
@@ -251,6 +289,28 @@ private def buildPut (client : Blob.Client m) (object : ObjectRef) (body : PutBo
   if let some value := options.ifNoneMatch then
     request ← addHeader request "If-None-Match" value
   pure request
+
+/-- Sign one `PUT` request and make exactly one exchange, returning the response head's
+metadata. A whole body is signed by its digest; a source is signed with `UNSIGNED-PAYLOAD` and
+is never opened here. A non-success status is decoded onto its typed provider failure, so a
+`412`/`409` lost race or the `404` of a match against a deleted key reaches the caller as the
+provider reported it. The exchange is not repeated: the caller owns the retry. -/
+private def exchangePut (client : Blob.Client m) [Monad m] [Blob.Transport m]
+    (endpoint : Blob.S3.Endpoint) (timestamp : Blob.SigV4.Timestamp) (body : PutBody)
+    (request : Http.Request) : m (Except Failure Metadata) := do
+  let unsignedPayload :=
+    match body with
+    | .bytes _ => false
+    | .source _ => true
+  match signRequest client endpoint timestamp request unsignedPayload with
+  | .error failure => pure (.error failure)
+  | .ok signed =>
+    match ← Blob.Transport.buffered signed with
+    | .error cause => pure (.error (.transport cause))
+    | .ok response =>
+      match checkBuffered response with
+      | .error failure => pure (.error failure)
+      | .ok _ => pure (.ok (metadataOfHeaders response.headers))
 
 /-- The ACL subresource in the constructing pair form the signer canonicalizes: the name `acl`
 with an empty value, which SigV4 writes as `acl=`. -/
@@ -349,26 +409,59 @@ def headObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : O
         | .ok _ => pure (.ok (metadataOfHeaders response.headers))
 
 /-- `PUT` an object from a whole body or a body source. The whole body is signed by its digest;
-a source is signed with `UNSIGNED-PAYLOAD` and is never opened here. -/
+a source is signed with `UNSIGNED-PAYLOAD` and is never opened here.
+
+This route has no provider descriptor, so it cannot honor a shared precondition: a
+`PutOptions.precondition` is refused rather than dropped. A lone `ifNoneMatch` is still
+forwarded as before. Use `putObjectWithVersion` for a conditional write. -/
 def putObject (client : Blob.Client m) [Monad m] [Blob.Transport m] (object : ObjectRef)
     (body : PutBody) (options : PutOptions := {}) : m (Except Failure Unit) := do
-  let timestamp ← client.clock
-  match buildPut client object body options with
-  | .error failure => pure (.error failure)
-  | .ok request =>
-    let unsignedPayload :=
-      match body with
-      | .bytes _ => false
-      | .source _ => true
-    match signRequest client client.endpoint timestamp request unsignedPayload with
+  match options.precondition with
+  | some _ =>
+    pure (.error (.build ("putObject carries no provider descriptor, so it cannot honor a " ++
+      "precondition; use Blob.S3.Object.putObjectWithVersion with a descriptor")))
+  | none => do
+    let timestamp ← client.clock
+    match buildPutRequest client.endpoint object body options with
     | .error failure => pure (.error failure)
-    | .ok signed =>
-      match ← Blob.Transport.buffered signed with
-      | .error cause => pure (.error (.transport cause))
-      | .ok response =>
-        match checkBuffered response with
-        | .error failure => pure (.error failure)
-        | .ok _ => pure (.ok ())
+    | .ok request =>
+      match ← exchangePut client client.endpoint timestamp body request with
+      | .error failure => pure (.error failure)
+      | .ok _ => pure (.ok ())
+
+/-- `PUT` an object with the shared `Blob.Condition` precondition, returning the response
+metadata. `descriptor` supplies both the capability that decides the condition and the endpoint
+the request is built and signed against, so the condition reaches the wire as the provider's
+own field: `If-None-Match: *` or `If-Match: <etag>` for an ETag-comparing provider, and
+`x-goog-if-generation-match: 0` or that generation for the GCS XML API. The condition is
+attached before signing, so it is part of the canonical request.
+
+The descriptor's preflight runs first, from pure capability data: a provider that does not
+honor conditional writes, a token kind it does not compare, and a write that supplies both the
+legacy `ifNoneMatch` and a precondition all return a typed refusal before the clock is read or a
+request is built. A lone `ifNoneMatch` stays on the caller's existing path.
+
+The result carries the response metadata, including the version token a later write compares,
+so a caller can chain revisions without a HEAD. The exchange is made once: a `412` or `409` lost
+race and the `404` of a match against a deleted key are returned as the provider's typed
+failure, never retried here. -/
+def putObjectWithVersion (client : Blob.Client m) (descriptor : Blob.Provider.Descriptor)
+    [Monad m] [Blob.Transport m] (object : ObjectRef) (body : PutBody)
+    (options : PutOptions := {}) : m (Except Failure Metadata) := do
+  match descriptor.preflight options.ifNoneMatch options.precondition with
+  | .error reason => pure (.error (.unsupported reason))
+  | .ok conditional => do
+    let timestamp ← client.clock
+    match buildPutRequest descriptor.endpoint object body options with
+    | .error failure => pure (.error failure)
+    | .ok request =>
+      let conditioned : Except Failure Http.Request :=
+        match conditional with
+        | some header => addHeader request header.name header.value
+        | none => .ok request
+      match conditioned with
+      | .error failure => pure (.error failure)
+      | .ok request => exchangePut client descriptor.endpoint timestamp body request
 
 /-- `HEAD` a bucket: a 2xx answer is the whole outcome. -/
 def headBucket (client : Blob.Client m) [Monad m] [Blob.Transport m]

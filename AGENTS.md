@@ -28,10 +28,30 @@ the two ran.
   Lean. Provider behavior uses a scripted loopback peer. No check depends on a live cloud
   service, a language model, or the public network.
 - Live provider interop is a manual, gated exercise reported as observed; it is not a CI gate.
+  A local preflight refusal is reported as itself, never as a provider wire result: a provider
+  path whose configuration is absent has no row, and an absent row is not evidence that the
+  provider enforced anything.
 - The local S3-compatible smoke is a separate manual, loopback-only exercise. It starts a pinned
   RustFS server with temporary data and non-production credentials, uses no cloud endpoints or
-  credentials, and is not part of the default `lake build` or CI.
+  credentials, and is not part of the default `lake build` or CI. Its conditional-write row is a
+  loopback observation, not provider evidence.
 - From the repository root, run `nix develop path:$PWD -c tests/s3-smoke/run.sh`.
+
+## Conditional writes
+
+- One write carries one key and one precondition: create-only, or a match against the version
+  token the caller holds. A write that supplies two conditions, or a token kind the target does
+  not compare, is refused before a request is built rather than having a condition dropped.
+- The metadata-returning routes are `Blob.S3.Object.putObjectWithVersion` and
+  `Blob.Azure.Client.putBlobWithVersion`. Each result carries the token the next same-key write
+  compares, so a read-modify-write chain issues no `HEAD`.
+- `Blob.Azure.Facade.putBlob` keeps its `Unit` result. The facade publishes no
+  metadata-returning write, so a chaining Azure caller names the client route.
+- A route sends the write once. `Blob.Driver` returns retry and redirect decisions as data the
+  caller applies, so a conditional write's lost race comes back typed and the caller decides
+  whether to re-read, re-create, or stop. Nothing in the client is retried on its own.
+- A provider capability that does not establish conditional writes fails closed before any
+  effect; it is never attempted optimistically.
 
 ## Package boundary
 
@@ -55,16 +75,18 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.12.0`, whose manifest revision is
-`d58f3c419be5b82794a45f9854973884f56051c0` (annotated tag object
-`b7dbbe322f46a56cff6462dab8514259f6152ecb`). The tag keeps the earlier v0.5.1 `sc_tls` v0.3.0
-TLS change and the #53 early-response exchange, and adds one-shot HTTP/2 and TLS post-handshake
-authentication. The blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2
-refusal by class (`unsupported` for a caller request, `failed` for carrier, peer-protocol, and
-header-compression refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure.
-A tag or revision change requires re-running the build, the check executable, and the axiom
-probe; a result belongs to the pinned revision it observed. The sibling path checkout is no
-longer used.
+The package pins `sc-http-lean` at tag `v0.15.1`, whose manifest revision is
+`337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`. The tag is lightweight, so that revision is the
+commit the tag names. It carries the #53 early-response exchange, the one-shot HTTP/2 and TLS
+post-handshake work, and the #85 fix that keeps typed close and deadline outcomes on the LeanIn
+transport carrier. The upstream LeanIn adapter pins LeanIn at tag `v0.9.2`, whose manifest
+revision is `10f532be87525381cd681fff1012ebaab7b8757b` (annotated tag object
+`eb3068d9430bae0eaeed1895a349a907ad7d57a0`); both adapters pin `sc_tls` at tag `v0.6.0`. The
+blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2 refusal by class
+(`unsupported` for a caller request, `failed` for carrier, peer-protocol, and header-compression
+refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure. A tag or revision
+change requires re-running the build, the check executable, and the axiom probe; a result
+belongs to the pinned revision it observed. The sibling path checkout is no longer used.
 
 The package pins `scidonia/sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`, whose
 manifest revision is `1183ccc29997213aeccc631367b389e5e61ec031` (annotated tag object
