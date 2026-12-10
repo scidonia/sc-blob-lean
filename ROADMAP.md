@@ -236,6 +236,35 @@ caller owns retries; a lost race is returned, not retried.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "C3 review found the existing Blob/Azure/Facade.lean PutBlobOptions docstring omits the new precondition; C4 owns documentation reconciliation before any public claim. Add the docstring path to C4's documentation scope; C3 does not edit it.",
+      "changes": [
+        {
+          "item": "C4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "tests/live",
+            "tests/live-leanin",
+            "tests/s3-smoke",
+            "README.md",
+            "AGENTS.md",
+            "SPIKE.md"
+          ],
+          "to": [
+            "tests/live",
+            "tests/live-leanin",
+            "tests/s3-smoke",
+            "README.md",
+            "AGENTS.md",
+            "SPIKE.md",
+            "Blob/Azure/Facade.lean"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/conditional-put",
@@ -344,7 +373,8 @@ caller owns retries; a lost race is returned, not retried.
         "tests/s3-smoke",
         "README.md",
         "AGENTS.md",
-        "SPIKE.md"
+        "SPIKE.md",
+        "Blob/Azure/Facade.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
