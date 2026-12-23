@@ -35,6 +35,11 @@ require «blob-transport-std» from "../../packages/transport-std"
 and LeanIn pins. -/
 require «blob-transport-leanin» from "../../packages/transport-leanin"
 
+/-- LeanIn is the concurrency runtime the LeanIn adapter carries its exchange over, pinned to
+the `v0.34.0` release tag. This package declares it directly so its manifest resolves the
+inherited `leanin-core` package from its own LeanIn checkout in a clean tree. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
+
 /-- The one consumer program, the package root module. It imports both public roots and the root
 `Blob` library; the shared loopback peer is passed as its argument. Both adapters link TLS and
 LeanIn links libuv, so the consumer executable carries those libraries itself. -/
