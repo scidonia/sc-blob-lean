@@ -1,0 +1,139 @@
+import Blob.Transfer
+
+/-
+Structural check for the shared transfer and plan types.
+
+Constructs every new type and every `Failure` constructor, reads each documented field, and
+compares the types that derive `BEq` and `DecidableEq` against their defaults and each other.
+Each case prints one PASS or FAIL line and the program exits nonzero when any case fails.
+-/
+
+private def check (failures : IO.Ref Nat) (name : String) (ok : Bool) : IO Unit := do
+  if ok then
+    IO.println s!"PASS {name}"
+  else
+    failures.modify (· + 1)
+    IO.println s!"FAIL {name}"
+
+private def rangeA : Blob.Transfer.Plan.Range := { offset := 4, length := 3 }
+
+private def rangeB : Blob.Transfer.Plan.Range := { offset := 0, length := 4 }
+
+private def planA : Blob.Transfer.Plan.RangePlan :=
+  { inputLength := 11, chunkSize := 4, ranges := #[rangeA, rangeB] }
+
+private def planLiteral : Blob.Transfer.Plan.RangePlan :=
+  { inputLength := 11, chunkSize := 4, ranges := #[rangeA, rangeB] }
+
+private def planErrorValue : Blob.Transfer.Plan.PlanError := .chunkSizeZero
+
+private def downloadDefaults : Blob.Transfer.DownloadOptions := {}
+
+private def downloadExplicit : Blob.Transfer.DownloadOptions :=
+  { chunkSize := 8388608, concurrency := 4, temporarySuffix := ".part" }
+
+private def uploadDefaults : Blob.Transfer.UploadOptions := {}
+
+private def uploadExplicit : Blob.Transfer.UploadOptions :=
+  { partSize := 8388608, concurrency := 4, maxAttempts := 3,
+    multipartThreshold := 67108864 }
+
+private def downloadResultDefault : Blob.Transfer.DownloadResult :=
+  { bytesWritten := 11, rangeCount := 3 }
+
+private def downloadResultExplicit : Blob.Transfer.DownloadResult :=
+  { bytesWritten := 11, rangeCount := 3, etag := none }
+
+private def downloadResultTagged : Blob.Transfer.DownloadResult :=
+  { bytesWritten := 11, rangeCount := 3, etag := some "etag" }
+
+private def uploadResultDefault : Blob.Transfer.UploadResult :=
+  { bytesRead := 11, partCount := 3 }
+
+private def uploadResultExplicit : Blob.Transfer.UploadResult :=
+  { bytesRead := 11, partCount := 3, etag := none }
+
+private def uploadResultTagged : Blob.Transfer.UploadResult :=
+  { bytesRead := 11, partCount := 3, etag := some "etag" }
+
+private def rangeFailureValue : Blob.Transfer.RangeFailure :=
+  { index := 2, range := rangeA, failure := .options "detail" }
+
+def main : IO Unit := do
+  let failures ← IO.mkRef (0 : Nat)
+
+  check failures "plan-types"
+    (rangeA.offset == 4 && rangeA.length == 3 &&
+      rangeA == { offset := 4, length := 3 } &&
+      rangeA != rangeB &&
+      decide (rangeA = { offset := 4, length := 3 }) &&
+      planA.inputLength == 11 && planA.chunkSize == 4 && planA.ranges.size == 2 &&
+      planA == planLiteral && decide (planA = planLiteral) &&
+      planErrorValue == .chunkSizeZero && decide (planErrorValue = .chunkSizeZero))
+
+  check failures "download-options-defaults"
+    (downloadDefaults.chunkSize == 8388608 &&
+      downloadDefaults.concurrency == 4 &&
+      downloadDefaults.temporarySuffix == ".part" &&
+      downloadDefaults == downloadExplicit &&
+      decide (downloadDefaults = downloadExplicit) &&
+      downloadDefaults != ({ concurrency := 5 } : Blob.Transfer.DownloadOptions))
+
+  check failures "upload-options-defaults"
+    (uploadDefaults.partSize == 8388608 &&
+      uploadDefaults.concurrency == 4 &&
+      uploadDefaults.maxAttempts == 3 &&
+      uploadDefaults.multipartThreshold == 67108864 &&
+      uploadDefaults == uploadExplicit &&
+      decide (uploadDefaults = uploadExplicit) &&
+      uploadDefaults != ({ maxAttempts := 4 } : Blob.Transfer.UploadOptions))
+
+  check failures "download-result-fields"
+    (downloadResultDefault.bytesWritten == 11 &&
+      downloadResultDefault.rangeCount == 3 &&
+      downloadResultDefault.etag == none &&
+      downloadResultDefault == downloadResultExplicit &&
+      decide (downloadResultDefault = downloadResultExplicit) &&
+      downloadResultTagged.etag == some "etag" &&
+      downloadResultTagged != downloadResultDefault)
+
+  check failures "upload-result-fields"
+    (uploadResultDefault.bytesRead == 11 &&
+      uploadResultDefault.partCount == 3 &&
+      uploadResultDefault.etag == none &&
+      uploadResultDefault == uploadResultExplicit &&
+      decide (uploadResultDefault = uploadResultExplicit) &&
+      uploadResultTagged.etag == some "etag" &&
+      uploadResultTagged != uploadResultDefault)
+
+  let fPlan : Blob.Transfer.Failure := .plan .chunkSizeZero
+  let fOptions : Blob.Transfer.Failure := .options "detail"
+  let fIo : Blob.Transfer.Failure := .io "detail"
+  let fTransport : Blob.Transfer.Failure := .transport (.failed "detail")
+  let fObject : Blob.Transfer.Failure := .object (.build "detail")
+  let fCancelled : Blob.Transfer.Failure := .cancelled
+  check failures "failure-constructors"
+    ((match fPlan with | .plan .chunkSizeZero => true | _ => false) &&
+      (match fOptions with | .options detail => detail == "detail" | _ => false) &&
+      (match fIo with | .io detail => detail == "detail" | _ => false) &&
+      (match fTransport with
+        | .transport (.failed detail) => detail == "detail"
+        | _ => false) &&
+      (match fObject with
+        | .object (.build detail) => detail == "detail"
+        | _ => false) &&
+      (match fCancelled with | .cancelled => true | _ => false) &&
+      !(reprStr fPlan).isEmpty && !(reprStr fCancelled).isEmpty)
+
+  check failures "range-failure-fields"
+    (rangeFailureValue.index == 2 &&
+      rangeFailureValue.range.offset == 4 &&
+      rangeFailureValue.range.length == 3 &&
+      (match rangeFailureValue.failure with
+        | .options detail => detail == "detail"
+        | _ => false) &&
+      !(reprStr rangeFailureValue).isEmpty)
+
+  let failed ← failures.get
+  if failed > 0 then
+    IO.Process.exit 1
