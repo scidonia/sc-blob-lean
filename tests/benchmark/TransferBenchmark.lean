@@ -1,0 +1,619 @@
+/-
+  The transfer benchmark program.
+
+  One process measures exactly one transfer mode (`std` or `leanin`) and one direction
+  (`download` or `upload`) against an explicit S3-compatible endpoint, so the child's CPU time
+  and peak RSS belong to a single structured row. All endpoint, credential, and size settings
+  arrive through `BENCHMARK_*` environment variables supplied by `run.sh`; the program reads no
+  ambient AWS or GCS setting and opens no cloud endpoint unless the caller points it there.
+
+  Before timing, the program creates its bucket when absent (tolerating an already-owned bucket),
+  writes a deterministic source file into the working directory, and — for a download — uploads
+  that source as the object to read. The timed window wraps only the transfer iteration through
+  the public `Blob.Transfer.Std` or `Blob.Transfer.Leanin` route. Result fields and the transferred
+  bytes are verified outside the timed window: a download's destination is compared byte-for-byte
+  with the source, and an upload's object is read back and compared with the source pattern.
+
+  Timing uses `IO.monoNanosNow` per iteration. The row reports configured bytes and iterations,
+  total bytes, wall time in ns and ms, throughput in MiB/s, latency min/median/max in ms, CPU user
+  and system milliseconds, peak RSS KiB, verification, and status. The CPU and RSS fields are the
+  literal tokens `@CPU_USER_MS@`, `@CPU_SYS_MS@`, and `@PEAK_RSS_KIB@`; the `rusage.c` wrapper
+  replaces them from `wait4` for the child process before the row reaches stdout.
+-/
+import Blob.S3
+import Blob.S3.Object
+import Blob.Transfer
+import Blob.Transfer.Plan
+import BlobTransportStd
+import BlobTransferStd
+import BlobTransportLeanin
+import BlobTransferLeanin
+import BlobTransferLeanin.Download
+import BlobTransferLeanin.Upload
+import Http.Time
+import TransportLeanin
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Io
+import LeanIn.Runtime.Leaf
+import LeanIn.Sched.Executor
+import LeanIn.Task.Error
+
+open Blob
+open Http
+
+namespace TransferBenchmark
+
+/-! ## Configuration -/
+
+/-- Every explicit input for one mode and direction invocation. Credentials are bearer material:
+the structure derives no `Repr` and never reaches a row or an error. -/
+structure BenchmarkConfig where
+  scheme : String
+  host : String
+  port : Option Nat
+  region : String
+  bucket : String
+  accessKey : String
+  secretKey : String
+  mode : String
+  direction : String
+  bytes : Nat
+  iterations : Nat
+  chunkSize : Nat
+  concurrency : Nat
+  partSize : Nat
+  maxAttempts : Nat
+  multipartThreshold : Nat
+  workDir : System.FilePath
+
+private def missingEnv (name : String) : IO α :=
+  throw (IO.userError s!"missing required environment variable {name}")
+
+private def requiredEnv (name : String) : IO String := do
+  match ← IO.getEnv name with
+  | some value =>
+      if value.trimAscii.toString.isEmpty then missingEnv name else pure value
+  | none => missingEnv name
+
+private def optionalEnv (name : String) (default : String) : IO String := do
+  match ← IO.getEnv name with
+  | some value =>
+      if value.trimAscii.toString.isEmpty then pure default else pure value
+  | none => pure default
+
+private def parseNat (name value : String) : IO Nat :=
+  match value.trimAscii.toString.toNat? with
+  | some parsed => pure parsed
+  | none =>
+      throw (IO.userError s!"{name} must be a nonnegative integer, got {reprStr value}")
+
+private def natEnv (name : String) (default : Nat) : IO Nat := do
+  match ← IO.getEnv name with
+  | some value =>
+      if value.trimAscii.toString.isEmpty then pure default else parseNat name value
+  | none => pure default
+
+private def optionalPort (name : String) : IO (Option Nat) := do
+  match ← IO.getEnv name with
+  | some value =>
+      if value.trimAscii.toString.isEmpty then pure none
+      else some <$> parseNat name value
+  | none => pure none
+
+private def loadConfig : IO BenchmarkConfig := do
+  let scheme ← optionalEnv "BENCHMARK_SCHEME" "http"
+  let host ← requiredEnv "BENCHMARK_HOST"
+  let port ← optionalPort "BENCHMARK_PORT"
+  let region ← optionalEnv "BENCHMARK_REGION" "us-east-1"
+  let bucket ← requiredEnv "BENCHMARK_BUCKET"
+  let accessKey ← requiredEnv "BENCHMARK_ACCESS_KEY"
+  let secretKey ← requiredEnv "BENCHMARK_SECRET_KEY"
+  let mode ← requiredEnv "BENCHMARK_MODE"
+  let direction ← requiredEnv "BENCHMARK_DIRECTION"
+  let bytes ← natEnv "BENCHMARK_BYTES" 16777216
+  let iterations ← natEnv "BENCHMARK_ITERATIONS" 3
+  let chunkSize ← natEnv "BENCHMARK_CHUNK_SIZE" 8388608
+  let concurrency ← natEnv "BENCHMARK_CONCURRENCY" 4
+  let partSize ← natEnv "BENCHMARK_PART_SIZE" 8388608
+  let maxAttempts ← natEnv "BENCHMARK_MAX_ATTEMPTS" 3
+  let multipartThreshold ← natEnv "BENCHMARK_MULTIPART_THRESHOLD" 4194304
+  let workDir ← requiredEnv "BENCHMARK_WORK_DIR"
+  if mode != "std" && mode != "leanin" then
+    throw (IO.userError s!"BENCHMARK_MODE must be std or leanin, got {reprStr mode}")
+  if direction != "download" && direction != "upload" then
+    throw (IO.userError s!"BENCHMARK_DIRECTION must be download or upload, got {reprStr direction}")
+  if bytes == 0 then
+    throw (IO.userError "BENCHMARK_BYTES must be positive")
+  if iterations == 0 then
+    throw (IO.userError "BENCHMARK_ITERATIONS must be positive")
+  if chunkSize == 0 then
+    throw (IO.userError "BENCHMARK_CHUNK_SIZE must be positive")
+  if concurrency == 0 then
+    throw (IO.userError "BENCHMARK_CONCURRENCY must be positive")
+  if partSize == 0 then
+    throw (IO.userError "BENCHMARK_PART_SIZE must be positive")
+  if maxAttempts == 0 then
+    throw (IO.userError "BENCHMARK_MAX_ATTEMPTS must be positive")
+  pure
+    { scheme, host, port, region, bucket, accessKey, secretKey, mode, direction, bytes,
+      iterations, chunkSize, concurrency, partSize, maxAttempts, multipartThreshold,
+      workDir := System.FilePath.mk workDir }
+
+private def BenchmarkConfig.endpoint (config : BenchmarkConfig) : Blob.S3.Endpoint :=
+  { scheme := config.scheme
+    host := config.host
+    port := config.port
+    region := config.region }
+
+private def BenchmarkConfig.objectRef (config : BenchmarkConfig) : Blob.S3.ObjectRef :=
+  { bucket := config.bucket, key := "benchmark-object.bin" }
+
+private def downloadOptions (config : BenchmarkConfig) : Blob.Transfer.DownloadOptions :=
+  { chunkSize := config.chunkSize
+    concurrency := config.concurrency
+    temporarySuffix := ".part" }
+
+private def uploadOptions (config : BenchmarkConfig) : Blob.Transfer.UploadOptions :=
+  { partSize := config.partSize
+    concurrency := config.concurrency
+    maxAttempts := config.maxAttempts
+    multipartThreshold := config.multipartThreshold }
+
+/-! ## Reporting helpers -/
+
+private def transferFailureText : Blob.Transfer.Failure → String
+  | .plan _ => "plan failure"
+  | .options detail => s!"options failure: {detail}"
+  | .io detail => s!"io failure: {detail}"
+  | .transport _ => "transport failure"
+  | .object _ => "object failure"
+  | .cancelled => "cancelled"
+
+private def downloadFailureText : Blob.Transfer.Leanin.DownloadFailure → String
+  | .failure cause => transferFailureText cause
+  | .range cause => s!"range {cause.index} failure: {transferFailureText cause.failure}"
+
+private def objectFailureText : Blob.S3.Object.Failure → String
+  | .unsupported _ => "object unsupported"
+  | .transport _ => "object transport failure"
+  | .build detail => s!"object request failure: {detail}"
+  | .sign detail => s!"object sign failure: {detail}"
+  | .decode _ => "object response decode failure"
+  | .service response => s!"service {response.code}: {response.message}"
+
+private def padLeft (width : Nat) (text : String) : String :=
+  if text.length >= width then text
+  else String.ofList (List.replicate (width - text.length) '0') ++ text
+
+private def fixed3 (scaled : Nat) : String :=
+  s!"{scaled / 1000}.{padLeft 3 (toString (scaled % 1000))}"
+
+private def msOfNs (nanos : Nat) : String :=
+  fixed3 (nanos / 1000)
+
+/-! ## Deterministic source file and verification -/
+
+private def patternByte (index : Nat) : UInt8 :=
+  UInt8.ofNat (index % 251)
+
+private def patternBlockSize : Nat := 251 * 256
+
+private def patternBlock : ByteArray :=
+  ByteArray.mk ((List.range patternBlockSize).toArray.map fun index => patternByte index)
+
+private partial def matchesPatternFrom (bytes : ByteArray) (offset index : Nat) : Bool :=
+  if index >= bytes.size then true
+  else if bytes.get! index == patternByte (offset + index) then
+    matchesPatternFrom bytes offset (index + 1)
+  else false
+
+private def matchesPattern (bytes : ByteArray) (offset : Nat) : Bool :=
+  matchesPatternFrom bytes offset 0
+
+private def writePatternFile (path : System.FilePath) (size : Nat) : IO Unit := do
+  let handle ← IO.FS.Handle.mk path .write
+  let mut offset := 0
+  while offset < size do
+    let take := min patternBlockSize (size - offset)
+    let piece :=
+      if take == patternBlockSize then patternBlock
+      else
+        ByteArray.mk
+          ((List.range take).toArray.map fun index => patternByte (offset + index))
+    handle.write piece
+    offset := offset + take
+  handle.flush
+
+private def removeIfExists (path : System.FilePath) : IO Unit := do
+  try
+    IO.FS.removeFile path
+  catch _ =>
+    pure ()
+
+/-- Largest chunk read while verifying a file; fixed so verification retains no whole-file buffer. -/
+private def verifyChunkSize : Nat := 65536
+
+/-- Read `path` in fixed-size chunks and require every byte to match the deterministic pattern at
+its offset, and the total byte count to equal `size`. -/
+private def verifyPatternFile (label : String) (path : System.FilePath) (size : Nat) :
+    IO Unit := do
+  let handle ← IO.FS.Handle.mk path .read
+  let mut offset := 0
+  let mut finished := false
+  while !finished do
+    let chunk ← handle.read (USize.ofNat verifyChunkSize)
+    if chunk.size == 0 then
+      finished := true
+    else
+      if !matchesPattern chunk offset then
+        throw (IO.userError s!"{label} bytes do not match the deterministic source pattern")
+      offset := offset + chunk.size
+  if offset != size then
+    throw (IO.userError s!"{label} file carries {offset} bytes, expected {size}")
+
+private def prepareSource (config : BenchmarkConfig) (source : System.FilePath) : IO Unit := do
+  writePatternFile source config.bytes
+  let metadata ← System.FilePath.metadata source
+  if metadata.byteSize.toNat != config.bytes then
+    throw (IO.userError "the prepared source file size does not match the configuration")
+  verifyPatternFile "source" source config.bytes
+
+/-- Verify both files in fixed-size chunks against the deterministic pattern rather than retaining
+either whole file. -/
+private def verifyFilesEqual (label : String) (source destination : System.FilePath)
+    (size : Nat) : IO Unit := do
+  let sourceMetadata ← System.FilePath.metadata source
+  let destinationMetadata ← System.FilePath.metadata destination
+  if sourceMetadata.byteSize.toNat != size then
+    throw (IO.userError
+      s!"{label} source file carries {sourceMetadata.byteSize.toNat} bytes, expected {size}")
+  if destinationMetadata.byteSize.toNat != size then
+    throw (IO.userError
+      s!"{label} destination file carries {destinationMetadata.byteSize.toNat} bytes, expected {size}")
+  verifyPatternFile s!"{label} source" source size
+  verifyPatternFile s!"{label} destination" destination size
+
+private def verifyUploadedObject (config : BenchmarkConfig)
+    (client : Blob.Client Blob.Transport.Std.StdM) : IO Unit := do
+  match ← Blob.Transport.Std.runStd {} (Blob.S3.Object.getObject client config.objectRef) with
+  | .error failure =>
+      throw (IO.userError s!"upload verification failed: {objectFailureText failure}")
+  | .ok result =>
+      if result.status.code != 200 then
+        throw (IO.userError s!"upload verification returned status {result.status.code}")
+      let mut offset := 0
+      let mut stream := result.stream
+      let mut finished := false
+      while !finished do
+        match ← Blob.Transport.Std.runStd {} stream.next with
+        | .error _ =>
+            let _ ← Blob.Transport.Std.runStd {} stream.close
+            throw (IO.userError "upload verification response stream failed")
+        | .ok none =>
+            finished := true
+        | .ok (some (.trailers _)) =>
+            pure ()
+        | .ok (some (.data bytes)) =>
+            if !matchesPattern bytes offset then
+              let _ ← Blob.Transport.Std.runStd {} stream.close
+              throw (IO.userError "uploaded object bytes do not match the source pattern")
+            offset := offset + bytes.size
+      let _ ← Blob.Transport.Std.runStd {} stream.close
+      if offset != config.bytes then
+        throw (IO.userError s!"uploaded object carries {offset} bytes, expected {config.bytes}")
+
+/-! ## Runtime setup -/
+
+private abbrev Executor := LeanIn.Runtime.Executor 256
+
+private def nowTimestamp : IO Blob.SigV4.Timestamp := do
+  let stamp ← Std.Time.Timestamp.now
+  let seconds := Int.toNat stamp.toSecondsSinceUnixEpoch.toInt
+  match Blob.SigV4.Timestamp.ofEpoch? seconds with
+  | some timestamp => pure timestamp
+  | none => throw (IO.userError "the host clock is outside the supported timestamp range")
+
+private def stdClient (config : BenchmarkConfig) : Blob.Client Blob.Transport.Std.StdM :=
+  { endpoint := config.endpoint
+    credentials :=
+      { accessKeyId := config.accessKey
+        secretAccessKey := config.secretKey }
+    clock := fun _ => nowTimestamp }
+
+private def leaninClient (config : BenchmarkConfig) :
+    Blob.Client Blob.Transport.Leanin.PooledM :=
+  { endpoint := config.endpoint
+    credentials :=
+      { accessKeyId := config.accessKey
+        secretAccessKey := config.secretKey }
+    clock := fun _ => nowTimestamp }
+
+private def poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+  { maxIdlePerOrigin := 1, now := pure 0 }
+
+private def leaninConfig : TransportLeanin.Config :=
+  { connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000 }
+
+private def newStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← LeanIn.Task.Cancel.new
+  pure { cell := cell, token := token }
+
+private def liveControls : IO TransportLeanin.Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  pure
+    { hooks := hooks
+      clock := LeanIn.Runtime.Clock.live hooks
+      stop := ← newStop }
+
+/-- Run `body` with a fresh blocking pool, executor, and carrier loop, shutting the pool and
+executor down before returning or rethrowing. -/
+private def withLeaninRuntime {α : Type}
+    (body : Blob.Transfer.Leanin.FileEnv → Executor → LeanIn.Runtime.Io.CarrierLoop → IO α) :
+    IO α := do
+  let blockPool ← LeanIn.Runtime.BlockingPool.new 1
+  let fileHooks ← LeanIn.Runtime.Hooks.new
+  let env : Blob.Transfer.Leanin.FileEnv := { pool := blockPool, hooks := fileHooks }
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let outcome : Except IO.Error α ←
+    try
+      pure (.ok (← LeanIn.Runtime.withCarrierLoop fun lp => body env executor lp))
+    catch error => pure (.error error)
+  try LeanIn.Runtime.BlockingPool.shutdownAndWait blockPool catch _ => pure ()
+  try executor.stop catch _ => pure ()
+  match outcome with
+  | .ok value => pure value
+  | .error error => throw error
+
+/-! ## Bucket and pre-upload -/
+
+private def bucketExistsCode (code : String) : Bool :=
+  code == "BucketAlreadyOwnedByYou" || code == "BucketAlreadyExists"
+
+private def ensureBucket (config : BenchmarkConfig)
+    (client : Blob.Client Blob.Transport.Std.StdM) : IO Unit := do
+  match ← Blob.Transport.Std.runStd {}
+      (Blob.S3.Object.createBucket client config.bucket) with
+  | .ok () => pure ()
+  | .error (.service response) =>
+      if bucketExistsCode response.code then pure ()
+      else
+        throw (IO.userError s!"bucket creation failed: {objectFailureText (.service response)}")
+  | .error failure =>
+      throw (IO.userError s!"bucket creation failed: {objectFailureText failure}")
+
+private def preuploadForDownload (config : BenchmarkConfig)
+    (client : Blob.Client Blob.Transport.Std.StdM) (source : System.FilePath) : IO Unit := do
+  match ← Blob.Transport.Std.runStd {}
+      (Blob.Transfer.Std.uploadFileToObject client config.objectRef source (uploadOptions config)) with
+  | .error failure =>
+      throw (IO.userError s!"preparing download object failed: {transferFailureText failure}")
+  | .ok result =>
+      if result.bytesRead != config.bytes then
+        throw (IO.userError
+          s!"preparing download object read {result.bytesRead} bytes, expected {config.bytes}")
+
+/-! ## Timed routes -/
+
+private def expectedDownloadRanges (config : BenchmarkConfig) : IO Nat := do
+  match Blob.Transfer.Plan.planRanges config.bytes config.chunkSize with
+  | .ok plan => pure plan.ranges.size
+  | .error error =>
+      throw (IO.userError s!"download range plan refused: {reprStr error}")
+
+private def expectedLeaninParts (config : BenchmarkConfig) : IO Nat := do
+  match Blob.Transfer.Leanin.planUpload config.bytes (uploadOptions config) with
+  | .error failure =>
+      throw (IO.userError s!"upload plan refused: {transferFailureText failure}")
+  | .ok (.single _) => pure 1
+  | .ok (.multipart plan) => pure plan.parts.size
+
+private def runStdDownload (config : BenchmarkConfig)
+    (client : Blob.Client Blob.Transport.Std.StdM)
+    (source destination : System.FilePath) (expectedRanges : Nat) : IO (Array Nat) := do
+  removeIfExists destination
+  removeIfExists (System.FilePath.mk (destination.toString ++ ".part"))
+  let mut times : Array Nat := #[]
+  for _ in List.range config.iterations do
+    let start ← IO.monoNanosNow
+    let outcome ← Blob.Transport.Std.runStd {}
+      (Blob.Transfer.Std.downloadObjectToFile client config.objectRef destination
+        (downloadOptions config))
+    let stop ← IO.monoNanosNow
+    match outcome with
+    | .error failure =>
+        throw (IO.userError s!"download failed: {transferFailureText failure}")
+    | .ok result =>
+        if result.bytesWritten != config.bytes then
+          throw (IO.userError
+            s!"download reported {result.bytesWritten} bytes, expected {config.bytes}")
+        if result.rangeCount != expectedRanges then
+          throw (IO.userError
+            s!"download reported {result.rangeCount} ranges, expected {expectedRanges}")
+    times := times.push (stop - start)
+  verifyFilesEqual "download" source destination config.bytes
+  pure times
+
+private def runStdUpload (config : BenchmarkConfig)
+    (client : Blob.Client Blob.Transport.Std.StdM)
+    (source : System.FilePath) : IO (Array Nat) := do
+  let mut times : Array Nat := #[]
+  for _ in List.range config.iterations do
+    let start ← IO.monoNanosNow
+    let outcome ← Blob.Transport.Std.runStd {}
+      (Blob.Transfer.Std.uploadFileToObject client config.objectRef source
+        (uploadOptions config))
+    let stop ← IO.monoNanosNow
+    match outcome with
+    | .error failure =>
+        throw (IO.userError s!"upload failed: {transferFailureText failure}")
+    | .ok result =>
+        if result.bytesRead != config.bytes then
+          throw (IO.userError
+            s!"upload reported {result.bytesRead} bytes, expected {config.bytes}")
+        if result.partCount != 1 then
+          throw (IO.userError s!"std upload reported {result.partCount} parts, expected 1")
+    times := times.push (stop - start)
+  verifyUploadedObject config client
+  pure times
+
+private def runLeaninDownload (config : BenchmarkConfig)
+    (source destination : System.FilePath) (expectedRanges : Nat) : IO (Array Nat) := do
+  removeIfExists destination
+  removeIfExists (System.FilePath.mk (destination.toString ++ ".part"))
+  withLeaninRuntime fun env executor lp => do
+    let pooled ←
+      Blob.Transport.Leanin.Pooled.createShared poolConfig leaninConfig executor lp liveControls
+    let client := leaninClient config
+    let request : Blob.Transfer.Leanin.DownloadRequest :=
+      { client := client
+        object := config.objectRef
+        destination := destination.toString
+        options := downloadOptions config }
+    let mut times : Array Nat := #[]
+    for _ in List.range config.iterations do
+      let start ← IO.monoNanosNow
+      let outcome ← Blob.Transfer.Leanin.download pooled env executor lp request
+      let stop ← IO.monoNanosNow
+      match outcome with
+      | .error failure =>
+          throw (IO.userError s!"download failed: {downloadFailureText failure}")
+      | .ok result =>
+          if result.bytesWritten != config.bytes then
+            throw (IO.userError
+              s!"download reported {result.bytesWritten} bytes, expected {config.bytes}")
+          if result.rangeCount != expectedRanges then
+            throw (IO.userError
+              s!"download reported {result.rangeCount} ranges, expected {expectedRanges}")
+      times := times.push (stop - start)
+    verifyFilesEqual "download" source destination config.bytes
+    pure times
+
+/-- Run one upload on a non-owner task while the owner thread drives worker 0 and the carrier
+loop, as `Pooled.createShared` requires for a loopless caller. -/
+private def runUploadOnShared {cap : Nat}
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : LeanIn.Runtime.Executor cap)
+    (pooled : Blob.Transport.Leanin.Pooled)
+    (client : Blob.Client Blob.Transport.Leanin.PooledM)
+    (env : Blob.Transfer.Leanin.FileEnv) (object : Blob.S3.ObjectRef)
+    (source : String) (options : Blob.Transfer.UploadOptions) :
+    IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
+  let done ←
+    (IO.Promise.new :
+      IO (IO.Promise (Except IO.Error
+        (Except Blob.Transfer.Failure Blob.Transfer.UploadResult))))
+  let task ← IO.asTask (do
+      let outcome : Except IO.Error
+          (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) ←
+        try
+          pure (.ok (← Blob.Transport.Leanin.runPooled pooled
+            (Blob.Transfer.Leanin.uploadFile client env object source options)))
+        catch error => pure (.error error)
+      done.resolve outcome
+      pure outcome) _root_.Task.Priority.dedicated
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let driven : Except IO.Error
+      (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) ←
+    try
+      LeanIn.Runtime.runOn lp executor
+        (LeanIn.Runtime.Leaf.awaitPromiseE hooks done)
+    catch error => pure (.error error)
+  let _ ← IO.wait task
+  match driven with
+  | .ok outcome => pure outcome
+  | .error error => throw (IO.userError s!"upload harness failed: {toString error}")
+
+private def runLeaninUpload (config : BenchmarkConfig) (source : System.FilePath)
+    (expectedParts : Nat) : IO (Array Nat) := do
+  withLeaninRuntime fun env executor lp => do
+    let pooled ←
+      Blob.Transport.Leanin.Pooled.createShared poolConfig leaninConfig executor lp liveControls
+    let client := leaninClient config
+    let mut times : Array Nat := #[]
+    for _ in List.range config.iterations do
+      let start ← IO.monoNanosNow
+      let outcome ← runUploadOnShared lp executor pooled client env config.objectRef
+        source.toString (uploadOptions config)
+      let stop ← IO.monoNanosNow
+      match outcome with
+      | .error failure =>
+          throw (IO.userError s!"upload failed: {transferFailureText failure}")
+      | .ok result =>
+          if result.bytesRead != config.bytes then
+            throw (IO.userError
+              s!"upload reported {result.bytesRead} bytes, expected {config.bytes}")
+          if result.partCount != expectedParts then
+            throw (IO.userError
+              s!"upload reported {result.partCount} parts, expected {expectedParts}")
+      times := times.push (stop - start)
+    verifyUploadedObject config (stdClient config)
+    pure times
+
+/-! ## Row assembly and entry point -/
+
+private def routeName (config : BenchmarkConfig) : String :=
+  match config.mode, config.direction with
+  | "std", "download" => "Blob.Transfer.Std.downloadObjectToFile"
+  | "std", "upload" => "Blob.Transfer.Std.uploadFileToObject"
+  | "leanin", "download" => "Blob.Transfer.Leanin.download"
+  | "leanin", "upload" => "Blob.Transfer.Leanin.uploadFile"
+  | _, _ => "unknown"
+
+private def buildRow (config : BenchmarkConfig) (times : Array Nat) : IO String := do
+  if times.size == 0 then
+    throw (IO.userError "no timed iterations were recorded")
+  let sorted := (times.toList.mergeSort fun left right => left < right).toArray
+  let minNs := sorted[0]!
+  let maxNs := sorted[sorted.size - 1]!
+  let medianNs :=
+    if sorted.size % 2 == 1 then
+      sorted[sorted.size / 2]!
+    else
+      (sorted[sorted.size / 2 - 1]! + sorted[sorted.size / 2]!) / 2
+  let wallNs := times.foldl (fun total duration => total + duration) 0
+  if wallNs == 0 then
+    throw (IO.userError "total wall time was zero")
+  let bytesTotal := config.bytes * config.iterations
+  let throughput :=
+    fixed3 ((bytesTotal * 1_000_000_000 * 1000) / (1048576 * wallNs))
+  pure
+    s!"BENCHMARK route={routeName config} mode={config.mode} direction={config.direction} bytes={config.bytes} iterations={config.iterations} bytes_total={bytesTotal} wall_ns={wallNs} wall_ms={msOfNs wallNs} throughput_mib_s={throughput} latency_min_ms={msOfNs minNs} latency_median_ms={msOfNs medianNs} latency_max_ms={msOfNs maxNs} cpu_user_ms=@CPU_USER_MS@ cpu_sys_ms=@CPU_SYS_MS@ peak_rss_kib=@PEAK_RSS_KIB@ verified=PASS status=PASS"
+
+private def runBenchmark (config : BenchmarkConfig) : IO (Array Nat) := do
+  IO.FS.createDirAll config.workDir
+  let source := config.workDir / "source.bin"
+  let destination := config.workDir / "download.bin"
+  prepareSource config source
+  let expectedRanges ← expectedDownloadRanges config
+  let client := stdClient config
+  ensureBucket config client
+  if config.direction == "download" then
+    preuploadForDownload config client source
+    if config.mode == "std" then
+      runStdDownload config client source destination expectedRanges
+    else
+      runLeaninDownload config source destination expectedRanges
+  else
+    if config.mode == "std" then
+      runStdUpload config client source
+    else
+      let expectedParts ← expectedLeaninParts config
+      runLeaninUpload config source expectedParts
+
+def runMain : IO UInt32 := do
+  try
+    let config ← loadConfig
+    let times ← runBenchmark config
+    let row ← buildRow config times
+    IO.println row
+    pure 0
+  catch error =>
+    IO.eprintln s!"FAIL benchmark: {toString error}"
+    pure 1
+
+end TransferBenchmark
+
+def main (_args : List String) : IO UInt32 :=
+  TransferBenchmark.runMain

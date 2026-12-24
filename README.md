@@ -127,7 +127,7 @@ failures, and completes or aborts with typed failures. See `docs/transfer-leanin
 Both transfer routes run over the pooled LeanIn HTTP/1.1 transport below. A single upload `PUT`
 may use an owner-local `Pooled.create` pool; every multipart upload requires
 `Pooled.createShared` with the owner thread driving worker 0 and the carrier loop. The transfer
-checks are separate from the repository gate:
+checks are part of the repository gate and can also be run directly:
 
 ```bash
 nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
@@ -141,12 +141,12 @@ steps run on worker 0's pinned lane of the caller-supplied executor; at the pinn
 `v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is tracked by `sc-http-lean` issue #237.
 See `packages/transport-leanin/README.md` for the pooled API, preconditions, and checks.
 
-The transfer package check, the download and upload loopback suites, and the pooled loopback
-suite are not yet part of the repository gate; run them with
-`nix develop path:$PWD -c packages/transfer-leanin/check/run.sh`,
-`nix develop path:$PWD -c tests/transfer-leanin-download/run.sh`,
-`nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh`, and
-`nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh`.
+The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
+the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,
+`tests/transfer-std/run.sh`), the LeanIn download and upload loopback suites
+(`tests/transfer-leanin-download/run.sh`, `tests/transfer-leanin-upload/run.sh`), the pooled
+loopback suite (`tests/transport-leanin-pooled/run.sh`), and a loopback benchmark smoke. Each
+check or suite can also be run on its own from the repository root in the dev shell.
 
 ## Standalone Std file transfers
 
@@ -162,7 +162,8 @@ leaves the destination untouched. `uploadFileToObject` sends the local file in o
 is sequential: no multipart upload, automatic retry, redirect following, or concurrent ranges;
 `UploadOptions.partSize`, `concurrency`, and `maxAttempts` are validated without changing the
 single `PUT`, and `multipartThreshold` has no effect. See `docs/transfer-std.md` for the API,
-failure mapping, option use, and limits; the suite runs from the repository root:
+failure mapping, option use, and limits; the suite runs in the repository gate and can be run
+directly from the repository root:
 
 ```bash
 nix develop path:$PWD -c tests/transfer-std/run.sh
@@ -176,11 +177,14 @@ Every command runs through the flake; no activated shell is needed.
 nix develop path:$PWD -c lake build
 nix develop path:$PWD -c bash -c 'lake build blob-spike-check && lake exe blob-spike-check'
 nix develop path:$PWD -c tests/gate/run.sh
+nix develop path:$PWD -c tests/benchmark/run.sh
 ```
 
 `lake build` compiles the library and its theorems. The check executable prints one `PASS`/`FAIL`
 line per case and exits nonzero on a mismatch. The gate adds both axiom audits, the IAM and
-SigV4 vectors, and the loopback contract suites.
+SigV4 vectors, the loopback contract suites, the transfer checks and suites, and a small loopback
+benchmark smoke. The benchmark command runs the default loopback measurement; see
+[Benchmark](#benchmark).
 
 The manual loopback exercise against a real S3-compatible server (RustFS, temporary data,
 non-production credentials, no cloud endpoint) is separate:
@@ -188,6 +192,26 @@ non-production credentials, no cloud endpoint) is separate:
 ```bash
 nix develop path:$PWD -c tests/s3-smoke/run.sh
 ```
+
+## Benchmark
+
+The benchmark measures download and upload rows for the Std and LeanIn transfer modes against
+the locked loopback RustFS service by default:
+
+```bash
+nix develop path:$PWD -c tests/benchmark/run.sh
+```
+
+The default run is loopback-only and uses no cloud endpoint or ambient credential. `BENCHMARK_*`
+variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes, and
+directions. The GCS lane is a manual, explicitly gated comparison exercise: set
+`BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`, `BENCHMARK_GCS_ACCESS_KEY`, and
+`BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`, default
+`https://storage.googleapis.com`). The default run and the repository gate never contact GCS, and
+no provider result is claimed unless an operator runs the lane and records the observed rows.
+The repository gate runs a small loopback benchmark smoke. See `docs/benchmark.md` for the row
+schema, measurement method, configuration defaults, GCS gating, limitations, and the optional
+comparison matrix for rclone, s5cmd, the AWS CLI, and gcloud storage.
 
 ## Use
 

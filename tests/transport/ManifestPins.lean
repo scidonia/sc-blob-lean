@@ -5,9 +5,9 @@ import Lean.Data.Json
 
   Actor: a repository operator or downstream consumer of the materialized Lake package graph,
   reading the manifests a checkout ships.
-  Boundary: the 16 `lake-manifest.json` files in this repository read as structured JSON. No Lake resolution,
-  build, network, model, clock, or external service is involved.
-  Given: the checkout contains all 16 manifests.
+  Boundary: the 23 `lake-manifest.json` files in this repository read as structured JSON. No Lake
+  resolution, build, network, model, clock, or external service is involved.
+  Given: the checkout contains all 23 manifests.
   When: the operator runs `tests/transport/manifest-pins.sh`, which parses each manifest as JSON
   and binds its package objects by `name`.
   Then: each manifest parses as a JSON object carrying a `packages` array; every `http`,
@@ -95,6 +95,18 @@ private def repositoryManifests : List (String × List String) :=
     ("tests/s3-object/lake-manifest.json", ["http", "«transport-std»", "sc_tls"]),
     ("tests/s3-smoke/lake-manifest.json", ["http", "«transport-std»", "sc_tls"]),
     ("tests/transport/lake-manifest.json",
+      ["http", "«transport-std»", "«transport-leanin»", "sc_tls", "leanin", "«leanin-core»"]),
+    ("packages/transfer-leanin/lake-manifest.json",
+      ["http", "«transport-leanin»", "sc_tls", "leanin", "«leanin-core»"]),
+    ("packages/transfer-std/lake-manifest.json", ["http", "«transport-std»", "sc_tls"]),
+    ("tests/transfer-std/lake-manifest.json", ["http", "«transport-std»", "sc_tls"]),
+    ("tests/transfer-leanin-download/lake-manifest.json",
+      ["http", "«transport-leanin»", "sc_tls", "leanin", "«leanin-core»"]),
+    ("tests/transfer-leanin-upload/lake-manifest.json",
+      ["http", "«transport-leanin»", "sc_tls", "leanin", "«leanin-core»"]),
+    ("tests/transport-leanin-pooled/lake-manifest.json",
+      ["http", "«transport-leanin»", "sc_tls", "leanin", "«leanin-core»"]),
+    ("tests/benchmark/lake-manifest.json",
       ["http", "«transport-std»", "«transport-leanin»", "sc_tls", "leanin", "«leanin-core»"]) ]
 
 private def fieldRaw? (j : Json) (key : String) : Option Json :=
@@ -280,7 +292,7 @@ def main : IO Unit := do
 
   let failedCount ← failures.get
   if failedCount == 0 then
-    IO.println "PASS manifest pins: all 16 materialized manifests resolve the transport stack"
+    IO.println "PASS manifest pins: all 23 materialized manifests resolve the transport stack"
   else
     IO.println s!"FAIL manifest pins: {failedCount} assertion(s) failed"
     IO.Process.exit 1
