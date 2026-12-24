@@ -6,7 +6,7 @@ subpackage entries come from `sc-http-lean`, `sc_tls` from `sc-tls-lean`, and `l
 `leanin`, whose inherited `«leanin-core»` path entry is a sibling in the same manifest's
 `packages` array.
 
-`ManifestPins.lean` reads the 16 manifests in this repository as structured JSON, binds each package object
+`ManifestPins.lean` reads the 23 manifests in this repository as structured JSON, binds each package object
 by `name` to that object's own `url`, `rev`, and `inputRev` fields, and binds `leanin` to the
 sibling `«leanin-core»` object's `type`, `inherited`, and `dir` fields in the same manifest. It
 prints one `PASS`/`FAIL` line per assertion and exits nonzero on any mismatch. No Lake
@@ -27,6 +27,13 @@ The 16 manifests under check are `lake-manifest.json`, `packages/transport-std/l
 `tests/provider/lake-manifest.json`, `tests/s3-list/lake-manifest.json`,
 `tests/s3-multipart/lake-manifest.json`, `tests/s3-object/lake-manifest.json`,
 `tests/s3-smoke/lake-manifest.json`, and `tests/transport/lake-manifest.json`.
+
+The 7 additional manifests under check are `packages/transfer-leanin/lake-manifest.json`,
+`packages/transfer-std/lake-manifest.json`, `tests/transfer-std/lake-manifest.json`,
+`tests/transfer-leanin-download/lake-manifest.json`,
+`tests/transfer-leanin-upload/lake-manifest.json`,
+`tests/transport-leanin-pooled/lake-manifest.json`, and
+`tests/benchmark/lake-manifest.json`.
 
 ### D1P1 — Materialized manifests resolve the upgraded transport stack
 
@@ -89,3 +96,115 @@ its sibling `«leanin-core»` path entry — fails.
 the repository builds from; binding each package object's revision fields by name, and binding
 `leanin` to its inherited `«leanin-core»` path entry in the same manifest, ensures every
 package resolves the three target pins and carries no old pin.
+
+## Base revision observation
+
+The scenario invocation boundary `tests/transport/manifest-pins.sh` exists at the pre-slice base
+revision `89d61065102beb3a70e4ee7825627315aae93e1d`, so this is changed behavior at an existing
+boundary and the reachability is `red`. The base checker reads only the 16 original manifests and
+emits no rows for the 7 new manifest paths.
+
+Absence of the transfer and benchmark coverage in the base checker:
+
+```
+$ git show 89d61065102beb3a70e4ee7825627315aae93e1d:tests/transport/ManifestPins.lean \
+    | grep -n -E 'packages/transfer-leanin|packages/transfer-std|tests/transfer-std|tests/transfer-leanin-download|tests/transfer-leanin-upload|tests/transport-leanin-pooled|tests/benchmark'
+exit 1 (no matches)
+```
+
+Base inventory: `git show 89d61065102beb3a70e4ee7825627315aae93e1d:tests/transport/ManifestPins.lean
+| sed -n '79,98p'` shows `repositoryManifests` has exactly the 16 original entries, ending at
+`tests/transport/lake-manifest.json`; base lines 10 and 283 state `all 16` manifests.
+
+Detector-validity control on the same `git show | grep` detector and the same base file:
+
+```
+$ git show 89d61065102beb3a70e4ee7825627315aae93e1d:tests/transport/ManifestPins.lean \
+    | grep -n -E 'repositoryManifests|all 16'
+10:  Given: the checkout contains all 16 manifests.
+79:private def repositoryManifests : List (String × List String) :=
+244:  for (path, required) in repositoryManifests do
+283:    IO.println "PASS manifest pins: all 16 materialized manifests resolve the transport stack"
+exit 0
+```
+
+Path-existence detector `git cat-file -e` at the base revision: exits 0 for the base checker
+`tests/transport/ManifestPins.lean` and entry point `tests/transport/manifest-pins.sh`, and exits
+0 for all seven new manifest inputs: `packages/transfer-leanin/lake-manifest.json`,
+`packages/transfer-std/lake-manifest.json`, `tests/transfer-std/lake-manifest.json`,
+`tests/transfer-leanin-download/lake-manifest.json`,
+`tests/transfer-leanin-upload/lake-manifest.json`,
+`tests/transport-leanin-pooled/lake-manifest.json`, and
+`tests/benchmark/lake-manifest.json`. Both the checker and its new inputs exist at the base.
+
+Equivalent exposure: no alternate checker covers the 7 new manifests in the base tree (the grep
+above is empty); the `manifest-pins.sh` boundary exists and checks only the original 16 manifests.
+This is changed behavior at an existing boundary, not a `new surface` and not a vacuous pass.
+
+Expected failure against the base: `manifest-pins.sh` exits 0 after parsing the 16 original
+manifests and printing `PASS manifest pins: all 16 materialized manifests resolve the transport
+stack`; it emits no parse, required-package, pin, co-presence, or old-pin rows for the 7 new
+manifest paths, so the D7P1 assertions on those rows and on the 23-manifest final line fail at the
+assertion.
+
+### D7P1 — Transfer and benchmark manifests resolve the transport stack
+
+- **Actor:** a repository operator or downstream consumer of the materialized Lake package
+  graph, reading the manifests a checkout ships.
+- **Boundary:** the 7 additional `lake-manifest.json` files in this repository read as structured
+  JSON. No Lake resolution, build, network, model, clock, or external service is involved.
+- **Given:** the checkout contains all 23 manifests listed above, including the 7 additional
+  transfer and benchmark manifests.
+- **When:** the actor runs `nix develop path:$PWD -c tests/transport/manifest-pins.sh`, which
+  parses each manifest as JSON and binds its package objects by `name`.
+- **Then:**
+  1. The process exits 0, and the original 16 manifests still emit all their D1P1 parse,
+     required-package, pin, `leanin` / `«leanin-core»` co-presence, and old-pin rows unchanged.
+  2. Each of the 7 additional files parses as a JSON object carrying a `packages` array, emitting
+     `PASS parse <path>`.
+  3. Each of the 7 additional manifests emits `PASS required packages <path>` only when it carries
+     its required package objects:
+     - `packages/transfer-leanin/lake-manifest.json`: `http`, `«transport-leanin»`, `sc_tls`,
+       `leanin`, `«leanin-core»`.
+     - `packages/transfer-std/lake-manifest.json`, `tests/transfer-std/lake-manifest.json`:
+       `http`, `«transport-std»`, `sc_tls`.
+     - `tests/transfer-leanin-download/lake-manifest.json`,
+       `tests/transfer-leanin-upload/lake-manifest.json`, and
+       `tests/transport-leanin-pooled/lake-manifest.json`: `http`, `«transport-leanin»`, `sc_tls`,
+       `leanin`, `«leanin-core»`.
+     - `tests/benchmark/lake-manifest.json`: `http`, `«transport-std»`, `«transport-leanin»`,
+       `sc_tls`, `leanin`, `«leanin-core»`.
+  4. Each of the 7 additional manifests emits a `PASS <name> pin <path>` row for every package
+     object present and required in it, binding that object's own `url`, `rev`, and `inputRev`
+     fields:
+     - `http` and every present `«transport-std»` or `«transport-leanin»` object:
+       `url = "https://github.com/scidonia/sc-http-lean.git"`,
+       `rev = "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b"`, and `inputRev = "v0.27.0"`.
+     - `sc_tls`: `url = "https://github.com/scidonia/sc-tls-lean.git"`,
+       `rev = "766d720d0cc55416b634772b192f807265c2e6c2"`, and `inputRev = "v0.8.0"`.
+     - `leanin`: `url = "https://github.com/scidonia/leanin"`,
+       `rev = "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"`, and `inputRev = "v0.34.0"`.
+  5. Every additional manifest carrying `leanin` also emits
+     `PASS leanin-core co-presence <path>`, binding the sibling `«leanin-core»` package object in
+     the same `packages` array to `type = "path"`, `inherited = true`, and
+     `dir = ".lake/packages/leanin/leanin-core"`.
+  6. Each of the 7 additional manifests emits `PASS no old pin rev/inputRev <path>` (no package
+     object's own `rev` or `inputRev` is in the old sets
+     `{"337aec8f443c59efdffd8f7e5a10880b7bb1b4aa", "10f532be87525381cd681fff1012ebaab7b8757b",
+     "de0adf131e4ee262e2ec9777b2f5fe9084857970"}` and `{"v0.15.1", "v0.9.2", "v0.6.0"}`) and
+     `PASS no old literal in raw text <path>` (no old literal in the raw manifest text, using the
+     affirmative-control-protected raw-text detector).
+  7. The final line is
+     `PASS manifest pins: all 23 materialized manifests resolve the transport stack`.
+
+Package name (looked up in the parsed `packages` array) binds to that object's own `url`, `rev`,
+and `inputRev` fields; `leanin` binds by per-manifest co-presence to the sibling `«leanin-core»`
+object's `type`, `inherited`, and `dir` fields. The check reads each value from the named package
+object rather than searching for tokens in concatenated text, so a token-preserving near-miss
+fails.
+
+- **Why:** the transfer and benchmark packages and suites build from materialized manifests that
+  must resolve the same transport stack pins and carry no old pin as the original 16, while the
+  original manifests' assertions remain intact.
+- **Reachability:** `red` at pre-slice base `89d61065102beb3a70e4ee7825627315aae93e1d`; base
+  observation under "Base revision observation".

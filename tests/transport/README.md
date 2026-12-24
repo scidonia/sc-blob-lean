@@ -30,11 +30,17 @@ contacts the public network.
 
 ## Materialized-manifest pin contract
 
-`manifest-pins.sh` runs `lean --run ManifestPins.lean`, which reads the repository's 16
+`manifest-pins.sh` runs `lean --run ManifestPins.lean`, which reads the repository's 23
 `lake-manifest.json` files as structured JSON and binds each package object by name to its `url`,
 `rev`, and `inputRev`. It asserts the `http`, adapter-subpackage, `sc_tls`, and `leanin` pins,
 the per-manifest `leanin` / `«leanin-core»` co-presence, the required package objects in each
-manifest, and the absence of old pins; `pin-contract.md` states the scenario and its assertions.
+manifest, and the absence of old pins; `pin-contract.md` states the scenarios and their assertions.
+The 23 manifests are `lake-manifest.json`; the `packages/` manifests `transport-std`,
+`transport-leanin`, `transfer-std`, and `transfer-leanin`; the `examples/` manifests `s3` and
+`azure`; and the `tests/` suite manifests `azure-auth`, `azure`, `benchmark`, `driver`, `live`,
+`live-leanin`, `provider`, `s3-list`, `s3-multipart`, `s3-object`, `s3-smoke`,
+`transfer-leanin-download`, `transfer-leanin-upload`, `transfer-std`, `transport`, and
+`transport-leanin-pooled`.
 It is separate from `run.sh` and runs no Lake build:
 
 ```bash
