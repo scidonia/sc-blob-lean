@@ -34,7 +34,8 @@ package from its own LeanIn checkout in a clean tree. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
 /-- The transfer foundation library. Its import root is `BlobTransferLeanin`; the helpers live in
-the `Blob.Transfer.Leanin` namespace. Download and Upload arrive as later submodules. -/
+the `Blob.Transfer.Leanin` namespace. Download is `BlobTransferLeanin/Download.lean` (import the
+`BlobTransferLeanin.Download` submodule directly); Upload arrives as a later submodule. -/
 @[default_target]
 lean_lib BlobTransferLeanin where
   globs := #[.one `BlobTransferLeanin, .submodules `BlobTransferLeanin]

@@ -1,8 +1,9 @@
 # blob-transfer-leanin
 
 The shared file-transfer foundation over LeanIn's asynchronous filesystem surface
-(`LeanIn.FS.File` and `LeanIn.FS.Namespace`). It reuses the root package's `Blob.Transfer` failure
-and options model and adds no transport, pool, clock, or download/upload orchestration of its own.
+(`LeanIn.FS.File` and `LeanIn.FS.Namespace`). The Common helpers reuse the root package's
+`Blob.Transfer` failure and options model and add no transport, pool, clock, or orchestration of
+their own; the Download submodule adds parallel ranged download over the pooled LeanIn transport.
 
 ## Import
 
@@ -11,9 +12,9 @@ import BlobTransferLeanin
 open Blob.Transfer.Leanin
 ```
 
-The root module exports `BlobTransferLeanin/Common.lean`. Download and Upload arrive in later
-submodules (`BlobTransferLeanin.Download`, `BlobTransferLeanin.Upload`); this root does not
-re-export them.
+The root module exports `BlobTransferLeanin/Common.lean`. Download is implemented in
+`BlobTransferLeanin.Download`; Upload arrives as a later submodule (`BlobTransferLeanin.Upload`);
+this root does not re-export them.
 
 ## Helpers
 
@@ -34,6 +35,7 @@ buffer, and `LeanIn.FS.File` stays an opaque handle.
 ## Pins
 
 - root `blob` package at `../..`
+- `blob-transport-leanin` from `../transport-leanin`
 - `sc-http-lean` at tag `v0.27.0` (manifest revision `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`)
 - `LeanIn` at tag `v0.34.0` (manifest revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`)
 
@@ -51,11 +53,14 @@ nix develop path:$PWD -c packages/transfer-leanin/check/run.sh
 The package-local check runs against a fresh temporary directory and prints one `PASS`/`FAIL` line
 per case, exiting nonzero on a mismatch.
 
-## What arrives later
+## Download and Upload
 
-- Download (`BlobTransferLeanin.Download`) owns range planning, per-range pooled streaming GETs,
-  concurrency, temporary-file download and `commitRename`, cancellation, and typed `RangeFailure`s.
-- Upload (`BlobTransferLeanin.Upload`) owns single-PUT vs multipart, the streaming `Http.BodySource`
-  over `LeanIn.FS.File.readAt`, retry, and complete/abort typed errors.
+- Download (`BlobTransferLeanin.Download`) is implemented: it owns range planning, per-range pooled
+  streaming GETs, bounded concurrency, temporary-file download and `commitRename`, cancellation,
+  and typed `RangeFailure`s. See `docs/transfer-leanin-download.md` for the API, preconditions, and
+  checks.
+- Upload (`BlobTransferLeanin.Upload`) arrives as a later submodule and owns single-PUT vs
+  multipart, the streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, retry, and complete/abort
+  typed errors.
 
 `Common` supplies only the shared positional-file primitives those build on.
