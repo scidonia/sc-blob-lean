@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Loopback transfer benchmark for the Std and LeanIn transfer modes.
+# Transfer benchmark for the Std and LeanIn transfer modes, loopback by default.
 #
-# The service is the locked nixpkgs RustFS package, running on loopback only in a temporary
-# volume with explicit non-production credentials and region. The benchmark program is built in
-# this directory and run once per requested mode x direction through the compiled rusage wrapper,
-# which merges the child's CPU milliseconds and peak RSS KiB into the row. Both the server and
-# every benchmark process receive clean environments; no ambient AWS or GCS endpoint, credential,
-# or profile reaches them.
+# By default the service is the locked nixpkgs RustFS package, running on loopback only in a
+# temporary volume with explicit non-production credentials and region. The benchmark program is
+# built in this directory and run once per requested mode x direction through the compiled rusage
+# wrapper, which merges the child's CPU milliseconds and peak RSS KiB into the row. Both the
+# server and every benchmark process receive clean environments; no ambient AWS or GCS endpoint,
+# credential, or profile reaches them.
+#
+# Setting BENCHMARK_GCS=1 selects the explicit GCS lane instead: no loopback server is resolved or
+# started, and the benchmark runs against BENCHMARK_GCS_ENDPOINT (default
+# https://storage.googleapis.com) with region `auto` and only the supplied GCS credentials. Any
+# other value of BENCHMARK_GCS leaves the default loopback lane and ignores GCS-related variables.
 #
 # Run this from the repository root in the dev shell:
 #   nix develop path:$PWD -c tests/benchmark/run.sh
@@ -21,6 +26,12 @@
 #   BENCHMARK_MULTIPART_THRESHOLD=4194304  upload single-PUT threshold
 #   BENCHMARK_MODES=std,leanin          comma-separated modes
 #   BENCHMARK_DIRECTIONS=download,upload  comma-separated directions
+# GCS lane only (the default lane ignores these):
+#   BENCHMARK_GCS=1                     select the GCS lane
+#   BENCHMARK_GCS_BUCKET=<bucket>       required with BENCHMARK_GCS=1
+#   BENCHMARK_GCS_ACCESS_KEY=<key>      required with BENCHMARK_GCS=1; never printed
+#   BENCHMARK_GCS_SECRET_KEY=<secret>   required with BENCHMARK_GCS=1; never printed
+#   BENCHMARK_GCS_ENDPOINT=https://storage.googleapis.com  optional endpoint override
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -71,6 +82,40 @@ require_uint() {
   fi
 }
 
+# Parse an explicit GCS endpoint into scheme, host, and optional port. Returns nonzero when the
+# endpoint is not http(s)://host[:port]. The values are left in gcs_scheme/gcs_host/gcs_port.
+parse_gcs_endpoint() {
+  local endpoint=$1 remainder
+  gcs_scheme=""
+  gcs_host=""
+  gcs_port=""
+  case "$endpoint" in
+    https://*) gcs_scheme=https; remainder=${endpoint#https://} ;;
+    http://*) gcs_scheme=http; remainder=${endpoint#http://} ;;
+    *) return 1 ;;
+  esac
+  case "$remainder" in
+    "" | */* | *:*:*) return 1 ;;
+  esac
+  if [[ "$remainder" =~ ^([^:@]+):([0-9]+)$ ]]; then
+    gcs_host=${BASH_REMATCH[1]}
+    gcs_port=$((10#${BASH_REMATCH[2]}))
+  elif [[ "$remainder" =~ ^[^:@]+$ ]]; then
+    gcs_host=$remainder
+  else
+    return 1
+  fi
+  if [ -z "$gcs_host" ] || [[ "$gcs_host" =~ [[:space:]] ]]; then
+    return 1
+  fi
+  if [ -n "$gcs_port" ]; then
+    if [ "$gcs_port" -lt 1 ] || [ "$gcs_port" -gt 65535 ]; then
+      return 1
+    fi
+  fi
+  return 0
+}
+
 bytes=${BENCHMARK_BYTES:-16777216}
 iterations=${BENCHMARK_ITERATIONS:-3}
 chunk_size=${BENCHMARK_CHUNK_SIZE:-8388608}
@@ -80,6 +125,38 @@ max_attempts=${BENCHMARK_MAX_ATTEMPTS:-3}
 multipart_threshold=${BENCHMARK_MULTIPART_THRESHOLD:-4194304}
 modes=${BENCHMARK_MODES:-std,leanin}
 directions=${BENCHMARK_DIRECTIONS:-download,upload}
+
+# The GCS lane is reachable only through the explicit BENCHMARK_GCS=1 opt-in. Required inputs
+# are checked here, before any build, RustFS resolution, server start, or network contact.
+gcs_lane=0
+gcs_scheme=""
+gcs_host=""
+gcs_port=""
+gcs_bucket=""
+gcs_access_key=""
+gcs_secret_key=""
+gcs_endpoint="https://storage.googleapis.com"
+if [ "${BENCHMARK_GCS:-}" = "1" ]; then
+  gcs_lane=1
+  if [ -z "${BENCHMARK_GCS_BUCKET:-}" ]; then
+    fail "config.BENCHMARK_GCS_BUCKET reason=missing required environment variable BENCHMARK_GCS_BUCKET"
+  fi
+  if [ -z "${BENCHMARK_GCS_ACCESS_KEY:-}" ]; then
+    fail "config.BENCHMARK_GCS_ACCESS_KEY reason=missing required environment variable BENCHMARK_GCS_ACCESS_KEY"
+  fi
+  if [ -z "${BENCHMARK_GCS_SECRET_KEY:-}" ]; then
+    fail "config.BENCHMARK_GCS_SECRET_KEY reason=missing required environment variable BENCHMARK_GCS_SECRET_KEY"
+  fi
+  gcs_bucket=$BENCHMARK_GCS_BUCKET
+  gcs_access_key=$BENCHMARK_GCS_ACCESS_KEY
+  gcs_secret_key=$BENCHMARK_GCS_SECRET_KEY
+  if [ -n "${BENCHMARK_GCS_ENDPOINT:-}" ]; then
+    gcs_endpoint=$BENCHMARK_GCS_ENDPOINT
+  fi
+  if ! parse_gcs_endpoint "$gcs_endpoint"; then
+    fail "config.BENCHMARK_GCS_ENDPOINT reason=endpoint must be http(s)://host[:port]"
+  fi
+fi
 
 require_uint BENCHMARK_BYTES "$bytes" positive
 require_uint BENCHMARK_ITERATIONS "$iterations" positive
@@ -124,15 +201,6 @@ if [ ! -x "$bench_exe" ]; then
 fi
 rusage_exe="$artifacts/blob-benchmark-rusage"
 
-# The service package is resolved from the locked nixpkgs revision, never from PATH.
-if ! rustfs_bin=$(nix shell --inputs-from "path:$repo_root" nixpkgs#rustfs \
-    -c sh -c 'command -v rustfs'); then
-  fail "server.binary reason=locked nixpkgs rustfs package could not be resolved"
-fi
-if [ -z "$rustfs_bin" ] || [ ! -x "$rustfs_bin" ]; then
-  fail "server.binary reason=locked nixpkgs rustfs package did not provide an executable"
-fi
-
 pick_port() {
   local attempt candidate
   for attempt in $(seq 1 50); do
@@ -160,48 +228,86 @@ health_ready() {
   ' _ "$1" 2>/dev/null
 }
 
-if ! port=$(pick_port); then
-  fail "server.port reason=no free loopback port could be found"
-fi
+mkdir -p "$artifacts/home" "$artifacts/tmp"
 
-access_key="benchmark-test-access-key"
-secret_key="benchmark-test-secret-key"
-region="us-east-1"
-bucket="blob-transfer-benchmark"
+endpoint_scheme=""
+endpoint_host=""
+endpoint_port=""
+endpoint_region=""
+client_bucket=""
+client_access_key=""
+client_secret_key=""
 
-mkdir -p "$artifacts/home" "$artifacts/tmp" "$artifacts/vol"
-
-# The server environment is built from scratch: no ambient AWS setting, endpoint, profile, or
-# configuration file can reach it.
-"$(command -v env)" -i \
-  "PATH=/usr/bin:/bin" \
-  "HOME=$artifacts/home" \
-  "TMPDIR=$artifacts/tmp" \
-  "RUSTFS_VOLUMES=$artifacts/vol" \
-  "RUSTFS_ADDRESS=127.0.0.1:$port" \
-  "RUSTFS_REGION=$region" \
-  "RUSTFS_OBS_ENDPOINT=" \
-  "RUSTFS_CONSOLE_ENABLE=false" \
-  "RUSTFS_ACCESS_KEY=$access_key" \
-  "RUSTFS_SECRET_KEY=$secret_key" \
-  "$rustfs_bin" >"$artifacts/rustfs.log" 2>&1 &
-server_pid=$!
-
-ready=0
-for _ in $(seq 1 600); do
-  if ! kill -0 "$server_pid" 2>/dev/null; then
-    break
+if [ "$gcs_lane" -eq 1 ]; then
+  endpoint_scheme=$gcs_scheme
+  endpoint_host=$gcs_host
+  endpoint_port=$gcs_port
+  endpoint_region="auto"
+  client_bucket=$gcs_bucket
+  client_access_key=$gcs_access_key
+  client_secret_key=$gcs_secret_key
+  echo "INFO benchmark lane=gcs endpoint=$endpoint_scheme://$endpoint_host region=auto" >&2
+else
+  # The service package is resolved from the locked nixpkgs revision, never from PATH.
+  if ! rustfs_bin=$(nix shell --inputs-from "path:$repo_root" nixpkgs#rustfs \
+      -c sh -c 'command -v rustfs'); then
+    fail "server.binary reason=locked nixpkgs rustfs package could not be resolved"
   fi
-  if health_ready "$port"; then
-    ready=1
-    break
+  if [ -z "$rustfs_bin" ] || [ ! -x "$rustfs_bin" ]; then
+    fail "server.binary reason=locked nixpkgs rustfs package did not provide an executable"
   fi
-  sleep 0.2
-done
 
-if [ "$ready" -ne 1 ]; then
-  tail -n 20 "$artifacts/rustfs.log" >&2 || true
-  fail "server.ready reason=RustFS did not become ready on 127.0.0.1:$port"
+  if ! port=$(pick_port); then
+    fail "server.port reason=no free loopback port could be found"
+  fi
+
+  access_key="benchmark-test-access-key"
+  secret_key="benchmark-test-secret-key"
+  region="us-east-1"
+  bucket="blob-transfer-benchmark"
+
+  mkdir -p "$artifacts/vol"
+
+  # The server environment is built from scratch: no ambient AWS setting, endpoint, profile, or
+  # configuration file can reach it.
+  "$(command -v env)" -i \
+    "PATH=/usr/bin:/bin" \
+    "HOME=$artifacts/home" \
+    "TMPDIR=$artifacts/tmp" \
+    "RUSTFS_VOLUMES=$artifacts/vol" \
+    "RUSTFS_ADDRESS=127.0.0.1:$port" \
+    "RUSTFS_REGION=$region" \
+    "RUSTFS_OBS_ENDPOINT=" \
+    "RUSTFS_CONSOLE_ENABLE=false" \
+    "RUSTFS_ACCESS_KEY=$access_key" \
+    "RUSTFS_SECRET_KEY=$secret_key" \
+    "$rustfs_bin" >"$artifacts/rustfs.log" 2>&1 &
+  server_pid=$!
+
+  ready=0
+  for _ in $(seq 1 600); do
+    if ! kill -0 "$server_pid" 2>/dev/null; then
+      break
+    fi
+    if health_ready "$port"; then
+      ready=1
+      break
+    fi
+    sleep 0.2
+  done
+
+  if [ "$ready" -ne 1 ]; then
+    tail -n 20 "$artifacts/rustfs.log" >&2 || true
+    fail "server.ready reason=RustFS did not become ready on 127.0.0.1:$port"
+  fi
+
+  endpoint_scheme="http"
+  endpoint_host="127.0.0.1"
+  endpoint_port=$port
+  endpoint_region=$region
+  client_bucket=$bucket
+  client_access_key=$access_key
+  client_secret_key=$secret_key
 fi
 
 declare -A seen_routes=()
@@ -322,13 +428,13 @@ for mode in "${mode_list[@]}"; do
     client_env=("$(command -v env)" -i
       "HOME=$artifacts/home"
       "TMPDIR=$artifacts/tmp"
-      "BENCHMARK_SCHEME=http"
-      "BENCHMARK_HOST=127.0.0.1"
-      "BENCHMARK_PORT=$port"
-      "BENCHMARK_REGION=$region"
-      "BENCHMARK_BUCKET=$bucket"
-      "BENCHMARK_ACCESS_KEY=$access_key"
-      "BENCHMARK_SECRET_KEY=$secret_key"
+      "BENCHMARK_SCHEME=$endpoint_scheme"
+      "BENCHMARK_HOST=$endpoint_host"
+      "BENCHMARK_PORT=$endpoint_port"
+      "BENCHMARK_REGION=$endpoint_region"
+      "BENCHMARK_BUCKET=$client_bucket"
+      "BENCHMARK_ACCESS_KEY=$client_access_key"
+      "BENCHMARK_SECRET_KEY=$client_secret_key"
       "BENCHMARK_MODE=$mode"
       "BENCHMARK_DIRECTION=$direction"
       "BENCHMARK_BYTES=$bytes"
@@ -344,6 +450,18 @@ for mode in "${mode_list[@]}"; do
     fi
     if [ -n "${LD_LIBRARY_PATH:-}" ]; then
       client_env+=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
+    fi
+    if [ "$gcs_lane" -eq 1 ]; then
+      # TLS trust settings are not cloud credentials; forward them so an HTTPS endpoint verifies.
+      if [ -n "${SSL_CERT_FILE:-}" ]; then
+        client_env+=("SSL_CERT_FILE=$SSL_CERT_FILE")
+      fi
+      if [ -n "${SSL_CERT_DIR:-}" ]; then
+        client_env+=("SSL_CERT_DIR=$SSL_CERT_DIR")
+      fi
+      if [ -n "${NIX_SSL_CERT_FILE:-}" ]; then
+        client_env+=("NIX_SSL_CERT_FILE=$NIX_SSL_CERT_FILE")
+      fi
     fi
 
     if ! output=$("${client_env[@]}" "$rusage_exe" "$bench_exe" 2>"$artifacts/benchmark-$mode-$direction.err"); then
