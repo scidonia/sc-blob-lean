@@ -23,6 +23,8 @@
  *   dl3-5             range 0 correct 206; range 1 206 Content-Range bytes 4-7/8, CL 3, "efg".
  *   dl3-6             range 0 correct 206; range 1 206 chunked body "ef" (short).
  *   dl3-7             range 0 correct 206; range 1 206 chunked body "efghij" (long).
+ *   dl4-conc          object "abcdefghijklmnop"; cap 2; gated bodies released by RELEASE.
+ *   dl4-seq           object "abcdefgh"; cap 1; gated bodies released by RELEASE.
  */
 
 #include <arpa/inet.h>
@@ -47,8 +49,26 @@
 
 static const char object_hello[] = "hello world"; /* 11 bytes */
 static const char object_abcdefgh[] = "abcdefgh";  /* 8 bytes */
+static const char object_abcdefghijklmnop[] = "abcdefghijklmnop"; /* 16 bytes */
 
 static const char *mode = "good11";
+
+static int is_dl4_mode(void) {
+  return strcmp(mode, "dl4-conc") == 0 || strcmp(mode, "dl4-seq") == 0;
+}
+
+static int dl4_cap(void) {
+  return strcmp(mode, "dl4-conc") == 0 ? 2 : 1;
+}
+
+static const char *dl4_object(int *total) {
+  if (strcmp(mode, "dl4-conc") == 0) {
+    *total = 16;
+    return object_abcdefghijklmnop;
+  }
+  *total = 8;
+  return object_abcdefgh;
+}
 
 static void emit(const char *format, ...) {
   va_list args;
@@ -83,10 +103,18 @@ typedef struct {
   int ordinal;
   unsigned char head[HEAD_CAP];
   size_t head_length;
+  int gated;
+  int pending_start;
+  int pending_length;
+  const char *pending_object;
 } Conn;
 
 static Conn conns[MAX_CONNS];
 static int next_accept_id = 1;
+static int dl4_open = 0;
+static int dl4_max_open = 0;
+static int dl4_requested = 0;
+static int dl4_over = 0;
 
 static void close_conn(int index, int report) {
   Conn *conn = &conns[index];
@@ -96,11 +124,18 @@ static void close_conn(int index, int report) {
   if (report) {
     emit("CLOSED %d\n", conn->accept_id);
   }
+  if (is_dl4_mode()) {
+    dl4_open--;
+  }
   close(conn->fd);
   conn->fd = -1;
   conn->accept_id = 0;
   conn->ordinal = 0;
   conn->head_length = 0;
+  conn->gated = 0;
+  conn->pending_start = 0;
+  conn->pending_length = 0;
+  conn->pending_object = NULL;
 }
 
 typedef struct {
@@ -287,6 +322,84 @@ static int send_head_good(int fd, const char *content_length, const char *etag) 
   return send_buffered(fd, 200, "OK", NULL, content_length, etag, NULL, 0);
 }
 
+static int send_gated_head(int fd, int start, int end, int total) {
+  int length = end - start + 1;
+  char head[512];
+  int used = snprintf(head, sizeof head,
+                      "HTTP/1.1 206 Partial Content\r\n"
+                      "Content-Range: bytes %d-%d/%d\r\n"
+                      "Content-Length: %d\r\n"
+                      "Content-Type: text/plain\r\n"
+                      "Connection: keep-alive\r\n\r\n",
+                      start, end, total, length);
+  if (used < 0 || (size_t)used >= sizeof head) {
+    return -1;
+  }
+  return send_all(fd, head, (size_t)used);
+}
+
+static int handle_dl4_request(int index, const Head *head) {
+  Conn *conn = &conns[index];
+  if (conn->gated) {
+    emit("OVER %d request while body pending\n", conn->accept_id);
+    dl4_over += 1;
+    return -1;
+  }
+  if (strcmp(head->method, "HEAD") == 0) {
+    int total = 0;
+    dl4_object(&total);
+    char content_length[32];
+    snprintf(content_length, sizeof content_length, "%d", total);
+    return send_buffered(conn->fd, 200, "OK", NULL, content_length, NULL, NULL, 0);
+  }
+  if (strcmp(head->method, "GET") != 0) {
+    return send_buffered(conn->fd, 405, "Method Not Allowed", NULL, "0", NULL, NULL, 0);
+  }
+  int start = 0;
+  int end = 0;
+  if (!parse_range_value(head->range, &start, &end)) {
+    return send_buffered(conn->fd, 400, "Bad Request", NULL, "0", NULL, NULL, 0);
+  }
+  int total = 0;
+  const char *object = dl4_object(&total);
+  if (start < 0) {
+    start = 0;
+  }
+  if (end >= total) {
+    end = total - 1;
+  }
+  if (end < start) {
+    return send_buffered(conn->fd, 416, "Range Not Satisfiable", NULL, "0", NULL, NULL, 0);
+  }
+  int length = end - start + 1;
+  if (send_gated_head(conn->fd, start, end, total) != 0) {
+    return -1;
+  }
+  conn->gated = 1;
+  conn->pending_start = start;
+  conn->pending_length = length;
+  conn->pending_object = object;
+  return 0;
+}
+
+static void dl4_release(int accept_id) {
+  for (int i = 0; i < MAX_CONNS; i++) {
+    Conn *conn = &conns[i];
+    if (conn->fd >= 0 && conn->accept_id == accept_id && conn->gated) {
+      conn->gated = 0;
+      if (send_all(conn->fd, conn->pending_object + conn->pending_start,
+                   (size_t)conn->pending_length) != 0) {
+        close_conn(i, 1);
+      }
+      return;
+    }
+  }
+}
+
+static void dl4_emit_census(void) {
+  emit("CENSUS %d %d %d %d\n", dl4_open, dl4_max_open, dl4_requested, dl4_over);
+}
+
 static int handle_request(int fd, const Head *head) {
   if (strcmp(head->method, "HEAD") == 0) {
     if (strcmp(mode, "head-no-length11") == 0) {
@@ -402,6 +515,9 @@ static void handle_conn(int index) {
       return;
     }
     conn->ordinal += 1;
+    if (is_dl4_mode()) {
+      dl4_requested += 1;
+    }
     emit("REQUEST %d %d %s %s %s\n", conn->accept_id, conn->ordinal, parsed.method, parsed.path,
          parsed.range[0] != '\0' ? parsed.range : "-");
     size_t remainder = conn->head_length - head_end;
@@ -409,7 +525,12 @@ static void handle_conn(int index) {
       memmove(conn->head, conn->head + head_end, remainder);
     }
     conn->head_length = remainder;
-    if (handle_request(conn->fd, &parsed) != 0) {
+    if (is_dl4_mode()) {
+      if (handle_dl4_request(index, &parsed) != 0) {
+        close_conn(index, 1);
+        return;
+      }
+    } else if (handle_request(conn->fd, &parsed) != 0) {
       close_conn(index, 1);
       return;
     }
@@ -461,6 +582,10 @@ int main(int argc, char **argv) {
     conns[i].accept_id = 0;
     conns[i].ordinal = 0;
     conns[i].head_length = 0;
+    conns[i].gated = 0;
+    conns[i].pending_start = 0;
+    conns[i].pending_length = 0;
+    conns[i].pending_object = NULL;
   }
 
   int stdin_open = 1;
@@ -526,13 +651,34 @@ int main(int argc, char **argv) {
                 break;
               }
             }
-            if (slot < 0) {
+            if (is_dl4_mode()) {
+              int accept_id = next_accept_id++;
+              if (slot < 0 || dl4_open >= dl4_cap()) {
+                emit("OVER %d connection cap exceeded\n", accept_id);
+                dl4_over += 1;
+                close(fd);
+              } else {
+                conns[slot].fd = fd;
+                conns[slot].accept_id = accept_id;
+                conns[slot].ordinal = 0;
+                conns[slot].head_length = 0;
+                conns[slot].gated = 0;
+                conns[slot].pending_start = 0;
+                conns[slot].pending_length = 0;
+                conns[slot].pending_object = NULL;
+                dl4_open += 1;
+                if (dl4_open > dl4_max_open) {
+                  dl4_max_open = dl4_open;
+                }
+              }
+            } else if (slot < 0) {
               close(fd);
             } else {
               conns[slot].fd = fd;
               conns[slot].accept_id = next_accept_id++;
               conns[slot].ordinal = 0;
               conns[slot].head_length = 0;
+              conns[slot].gated = 0;
             }
           }
         }
@@ -563,6 +709,25 @@ int main(int argc, char **argv) {
               }
               if (size == 4 && memcmp(stdin_buffer + start, "QUIT", 4) == 0) {
                 quit = 1;
+              } else if (size == 6 && memcmp(stdin_buffer + start, "CENSUS", 6) == 0) {
+                if (is_dl4_mode()) {
+                  dl4_emit_census();
+                }
+              } else if (size > 8 &&
+                         memcmp(stdin_buffer + start, "RELEASE ", 8) == 0) {
+                if (is_dl4_mode()) {
+                  int accept_id = 0;
+                  for (size_t j = start + 8; j < start + size; j++) {
+                    char c = stdin_buffer[j];
+                    if (c < '0' || c > '9') {
+                      break;
+                    }
+                    accept_id = accept_id * 10 + (c - '0');
+                  }
+                  if (accept_id > 0) {
+                    dl4_release(accept_id);
+                  }
+                }
               }
               start = i + 1;
             }

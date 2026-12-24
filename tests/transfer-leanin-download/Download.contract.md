@@ -189,3 +189,68 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
   logging parsed `REQUEST` records; no model, clock, or public network.
 - **Paths:** same suite files.
 - **Focused command:** same as DL1.
+
+### DL4 — bounded concurrency and incremental writes to the temporary file
+
+- **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and
+  `BlobTransportLeanin` and invoking `Blob.Transfer.Leanin.download` on the carrier-loop owner
+  thread inside `LeanIn.Runtime.withCarrierLoop` with `Pooled.create` on the same executor and
+  loop, a caller-owned `FileEnv`, and a fixed-clock `Blob.Client PooledM`, while a separate
+  controller task drives the scripted peer over its standard input and output.
+- **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback TCP peer on `127.0.0.1`
+  whose gated responses are driven by a controller task; temporary destination directory.
+- **Given / When / Then:** two independent fresh setups (each its own peer, temporary directory,
+  and carrier loop), one `download` call per setup, `declaredLength` supplied (so no `HEAD`),
+  `temporarySuffix := ".part"`, destination `<tmp>/object.bin`, and pool configuration
+  `maxIdlePerOrigin := 4`, `now := pure 0`:
+  1. **Concurrency 2 over 4 gated ranges.** Object length 16 bytes `abcdefghijklmnop`,
+     `chunkSize := 4`, `concurrency := 2` (ranges `{0,4}`, `{4,4}`, `{8,4}`, `{12,4}`). Peer mode
+     `dl4-conc` accepts at most 2 open connections (cap 2), sends every range response head
+     immediately with exact `Content-Range`/`Content-Length`, and holds each range body until
+     `RELEASE <acceptId>`. The peer records `REQUEST <accept> <ordinal> GET /bucket/key <range>`,
+     emits `CENSUS <open> <maxOpen> <requested> <over>` on a `CENSUS` line on its standard input,
+     emits `OVER <accept> <reason>` and closes the connection if a new connection is accepted
+     while `open ≥ cap` or a new request arrives on a connection whose previous response body has
+     not been sent, and counts open TCP connections from accept until close. The controller task
+     is the sole peer stdout reader during the interaction: it reads events until it has parsed
+     exactly two `REQUEST` records (the first two planned ranges `{(0,3), (4,7)}` in either
+     order); before sending any `RELEASE` it sends `CENSUS` and records the reply; it then sends
+     `RELEASE` for both accept ids; for each subsequent `REQUEST` (the remaining ranges
+     `{(8,11), (12,15)}`) it sends `RELEASE <acceptId>`; after all four requests have been seen
+     and released it sends a final `CENSUS`, reads the reply, and returns its collected events
+     and census records. The controller blocks on peer stdout lines (read timeout is a watchdog
+     only) and never sleeps or polls. After the download returns, the test body sends `QUIT` and
+     collects any remaining lines; all peer stdin writes are serialized. Then: the result is
+     `.ok` with `bytesWritten = 16`, `rangeCount = 4`, `etag = none`; destination bytes equal
+     `abcdefghijklmnop`; the temporary path is absent; the parsed `REQUEST` records are exactly
+     four `GET /bucket/key` with range-pair set `{(0,3), (4,7), (8,11), (12,15)}` each once and
+     no `HEAD`; the first `CENSUS` is `(open=2, maxOpen=2, requested=2, over=0)`; the final
+     `CENSUS` has `requested = 4`, `maxOpen ≤ 2`, `over = 0`; no `OVER` record appears anywhere
+     in the collected peer lines.
+  2. **Concurrency 1 over 2 gated ranges.** Object length 8 bytes `abcdefgh`, `chunkSize := 4`,
+     `concurrency := 1` (ranges `{0,4}`, `{4,4}`). Peer mode `dl4-seq` is the same gated peer
+     with cap 1, object `abcdefgh`. The controller task reads the first `REQUEST` (range
+     `bytes=0-3`) and sends `RELEASE` for its accept id; it reads until the second `REQUEST`
+     (range `bytes=4-7`) is observed; before releasing range 1's body it reads the temporary
+     path `<tmp>/object.bin.part` and checks the destination path `<tmp>/object.bin` directly
+     from the filesystem; it then sends `CENSUS` and records the reply; it sends `RELEASE` for
+     the second accept id and a final `CENSUS` and records the reply. After the download
+     returns, the test body sends `QUIT` and collects remaining lines. Then: the temporary path
+     observed at the second `REQUEST` exists and contains exactly `abcd` (range 0's bytes, 4
+     bytes); the destination path is absent at that observation; the final result is `.ok` with
+     `bytesWritten = 8`, `rangeCount = 2`, `etag = none`; destination bytes equal `abcdefgh`;
+     the temporary path is absent after commit; the parsed `REQUEST` sequence is exactly
+     `GET /bucket/key bytes=0-3` then `GET /bucket/key bytes=4-7` with no `HEAD`; no `OVER`
+     record; the first `CENSUS` is `(open=1, maxOpen=1, requested=2, over=0)`; the final
+     `CENSUS` has `requested = 2`, `maxOpen = 1`, `over = 0`.
+- **Why:** the download must bound in-flight ranges by the configured concurrency and write
+  received pieces into the temporary file as they arrive rather than buffering the object or
+  waiting for commit.
+- **Reachability:** `new surface`; absent boundary recorded above.
+- **Mock shape:** existing loopback `peer.c` extended with `dl4-conc` (cap 2, 16-byte object)
+  and `dl4-seq` (cap 1, 8-byte object) modes: immediate response heads, bodies held until
+  `RELEASE <acceptId>`, `CENSUS`/`OVER` records on stdout, and `RELEASE`/`CENSUS`/`QUIT` lines
+  on stdin, with connection-cap enforcement; the contract appends a controller task and DL4
+  assertions; no model, clock, sleep/polling, or public network.
+- **Paths:** same suite files.
+- **Focused command:** same as DL1.

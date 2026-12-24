@@ -472,6 +472,312 @@ private def checkDl3Refused (reporter : Reporter) (executable : String)
         checkRequestsAll reporter label requests "GET" "/bucket/key"
         checkRangeSet reporter label requests [(0, 3), (4, 7)]
 
+/-! ## DL4 -/
+
+private structure Dl4Census where
+  openCount : Nat
+  maxOpen : Nat
+  requested : Nat
+  overCount : Nat
+deriving Repr, BEq, Inhabited
+
+private structure Dl4Observation where
+  lines : Array String
+  firstCensus : Dl4Census
+  finalCensus : Dl4Census
+  tempPresent : Bool := false
+  tempBytes : ByteArray := ByteArray.empty
+  destinationPresent : Bool := false
+
+private inductive Dl4Line where
+  | request (event : PeerEvent)
+  | closed (acceptId : Nat)
+  | over (acceptId : Nat)
+  | census (census : Dl4Census)
+
+private def parseDl4Line (line : String) : Except String Dl4Line :=
+  let fields := (line.trimAscii.toString).splitOn " "
+  match fields with
+  | ["REQUEST", accept, ordinal, method, path, range] =>
+      match accept.toNat?, ordinal.toNat? with
+      | some acceptId, some ord =>
+          pure (.request { kind := "REQUEST", acceptId, ordinal := ord, method, path, range })
+      | _, _ => .error s!"unparsed peer line {reprStr line}"
+  | ["CLOSED", accept] =>
+      match accept.toNat? with
+      | some acceptId => pure (.closed acceptId)
+      | none => .error s!"unparsed peer line {reprStr line}"
+  | ["CENSUS", openCount, maxOpen, requested, overCount] =>
+      match openCount.toNat?, maxOpen.toNat?, requested.toNat?, overCount.toNat? with
+      | some o, some m, some r, some v =>
+          pure (.census { openCount := o, maxOpen := m, requested := r, overCount := v })
+      | _, _, _, _ => .error s!"unparsed peer line {reprStr line}"
+  | "OVER" :: accept :: rest =>
+      if rest.isEmpty then
+        .error s!"unparsed peer line {reprStr line}"
+      else
+        match accept.toNat? with
+        | some acceptId => pure (.over acceptId)
+        | none => .error s!"unparsed peer line {reprStr line}"
+  | _ => .error s!"unparsed peer line {reprStr line}"
+
+private def parseDl4Lines (lines : Array String) : Except String (Array Dl4Line) := do
+  let mut parsed : Array Dl4Line := #[]
+  for line in lines do
+    let text := line.trimAscii.toString
+    if !text.isEmpty then
+      parsed := parsed.push (← parseDl4Line text)
+  pure parsed
+
+private def dl4Requests (parsed : Array Dl4Line) : Array PeerEvent :=
+  parsed.filterMap fun
+    | .request event => some event
+    | _ => none
+
+private def dl4OverCount (parsed : Array Dl4Line) : Nat :=
+  parsed.foldl (fun count line => match line with | .over _ => count + 1 | _ => count) 0
+
+private def dl4WriteLine (peer : Peer) (line : String) : IO Unit := do
+  peer.child.stdin.putStr (line ++ "\n")
+  peer.child.stdin.flush
+
+private def dl4ReadLine (peer : Peer) (lines : IO.Ref (Array String)) : IO String := do
+  match ← readLineFrom peer.child.stdout 4096 15000 with
+  | none => throw (IO.userError "timed out waiting for the peer")
+  | some line =>
+      if line.isEmpty then
+        throw (IO.userError "the peer closed its output")
+      else do
+        lines.modify (·.push line)
+        pure line
+
+private def dl4ReadUntilCensus (peer : Peer) (lines : IO.Ref (Array String)) :
+    IO Dl4Census := do
+  let mut found : Option Dl4Census := none
+  while found.isNone do
+    let line ← dl4ReadLine peer lines
+    match parseDl4Line line with
+    | .error detail => throw (IO.userError detail)
+    | .ok (.census census) => found := some census
+    | .ok _ => pure ()
+  pure found.get!
+
+private def dl4ConcController (peer : Peer) : IO Dl4Observation := do
+  let lineRef ← IO.mkRef (#[] : Array String)
+  let mut requestCount := 0
+  let mut initialIds : Array Nat := #[]
+  while requestCount < 2 do
+    let line ← dl4ReadLine peer lineRef
+    match parseDl4Line line with
+    | .error detail => throw (IO.userError detail)
+    | .ok (.request event) =>
+        requestCount := requestCount + 1
+        initialIds := initialIds.push event.acceptId
+    | .ok _ => pure ()
+  dl4WriteLine peer "CENSUS"
+  let firstCensus ← dl4ReadUntilCensus peer lineRef
+  for acceptId in initialIds do
+    dl4WriteLine peer s!"RELEASE {acceptId}"
+  while requestCount < 4 do
+    let line ← dl4ReadLine peer lineRef
+    match parseDl4Line line with
+    | .error detail => throw (IO.userError detail)
+    | .ok (.request event) =>
+        requestCount := requestCount + 1
+        dl4WriteLine peer s!"RELEASE {event.acceptId}"
+    | .ok _ => pure ()
+  dl4WriteLine peer "CENSUS"
+  let finalCensus ← dl4ReadUntilCensus peer lineRef
+  let lines ← lineRef.get
+  pure { lines, firstCensus, finalCensus }
+
+private def dl4SeqController (peer : Peer) (dir : System.FilePath) :
+    IO Dl4Observation := do
+  let lineRef ← IO.mkRef (#[] : Array String)
+  let mut firstId : Option Nat := none
+  while firstId.isNone do
+    let line ← dl4ReadLine peer lineRef
+    match parseDl4Line line with
+    | .error detail => throw (IO.userError detail)
+    | .ok (.request event) => firstId := some event.acceptId
+    | .ok _ => pure ()
+  dl4WriteLine peer s!"RELEASE {firstId.get!}"
+  let mut secondId : Option Nat := none
+  while secondId.isNone do
+    let line ← dl4ReadLine peer lineRef
+    match parseDl4Line line with
+    | .error detail => throw (IO.userError detail)
+    | .ok (.request event) => secondId := some event.acceptId
+    | .ok _ => pure ()
+  let tempPath := dir / "object.bin.part"
+  let destinationPath := dir / "object.bin"
+  let tempPresent ← System.FilePath.pathExists tempPath
+  let tempBytes ← if tempPresent then IO.FS.readBinFile tempPath else pure ByteArray.empty
+  let destinationPresent ← System.FilePath.pathExists destinationPath
+  dl4WriteLine peer "CENSUS"
+  let firstCensus ← dl4ReadUntilCensus peer lineRef
+  dl4WriteLine peer s!"RELEASE {secondId.get!}"
+  dl4WriteLine peer "CENSUS"
+  let finalCensus ← dl4ReadUntilCensus peer lineRef
+  let lines ← lineRef.get
+  pure { lines, firstCensus, finalCensus, tempPresent, tempBytes, destinationPresent }
+
+private def dl4PoolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+  { maxIdlePerOrigin := 4, now := pure 0 }
+
+private def runDl4Download (peer : Peer) (dir : System.FilePath) (env : FileEnv)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (declaredLength : Option Nat) (chunkSize concurrency : Nat) :
+    IO (Except DownloadFailure DownloadResult) := do
+  let pooled ← Pooled.create dl4PoolConfig leaninConfig executor lp liveControls
+  let request : DownloadRequest :=
+    { client := clientFor peer.port
+      object := { bucket := "bucket", key := "key" }
+      destination := (dir / "object.bin").toString
+      options := { chunkSize := chunkSize, concurrency := concurrency,
+                   temporarySuffix := ".part" }
+      declaredLength := declaredLength }
+  download pooled env executor lp request
+
+private abbrev Dl4ControllerTask := Task (Except IO.Error Dl4Observation)
+
+private def withDl4Scenario (reporter : Reporter) (label executable mode : String)
+    (body : Peer → System.FilePath → FileEnv → LeanIn.Runtime.Io.CarrierLoop →
+      IO.Ref (Option Dl4ControllerTask) → IO Unit) : IO Unit := do
+  let dir ← IO.FS.createTempDir
+  let peerRef ← IO.mkRef (none : Option Peer)
+  let poolRef ← IO.mkRef (none : Option LeanIn.Runtime.BlockingPool)
+  let controllerRef ← IO.mkRef (none : Option Dl4ControllerTask)
+  let stopPeerRef : IO Unit := do
+    match ← peerRef.get with
+    | some peer =>
+        peerRef.set none
+        stopPeerBestEffort peer
+    | none => pure ()
+  let finishController : IO Unit := do
+    match ← controllerRef.get with
+    | some task =>
+        controllerRef.set none
+        match ← IO.wait task with
+        | .error error => reporter.fail (label ++ " controller") (toString error)
+        | .ok _ => pure ()
+    | none => pure ()
+  try
+    let peer ← startPeer executable mode
+    peerRef.set (some peer)
+    let pool ← LeanIn.Runtime.BlockingPool.new 1
+    poolRef.set (some pool)
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let env : FileEnv := { pool := pool, hooks := hooks }
+    let outcome ←
+      try
+        LeanIn.Runtime.withCarrierLoop fun lp => body peer dir env lp controllerRef
+        pure (none : Option IO.Error)
+      catch error => pure (some error)
+    match outcome with
+    | some error => do
+        stopPeerRef
+        finishController
+        reporter.fail (label ++ " setup") (toString error)
+    | none => finishController
+  catch error => do
+    stopPeerRef
+    finishController
+    reporter.fail (label ++ " setup") (toString error)
+  finally
+    stopPeerRef
+    finishController
+    match ← poolRef.get with
+    | some pool => (try LeanIn.Runtime.BlockingPool.shutdownAndWait pool catch _ => pure ())
+    | none => pure ()
+    try IO.FS.removeDirAll dir catch _ => pure ()
+
+private def checkDl4Conc (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withDl4Scenario reporter "DL4.1" executable "dl4-conc"
+      fun peer dir env lp controllerRef => do
+    let controller ← IO.asTask (dl4ConcController peer) _root_.Task.Priority.dedicated
+    controllerRef.set (some controller)
+    let outcome ← runDl4Download peer dir env lp executor (some 16) 4 2
+    let controllerOutcome ← IO.wait controller
+    controllerRef.set none
+    match controllerOutcome with
+    | .error error => reporter.fail "DL4.1 controller" (toString error)
+    | .ok observation => do
+        let tail ← stopPeerAndCollect peer
+        let lines := observation.lines ++ tail
+        match parseDl4Lines lines with
+        | .error detail => reporter.fail "DL4.1 peer records" detail
+        | .ok parsed => do
+            let requests := dl4Requests parsed
+            let overs := dl4OverCount parsed
+            checkResultOk reporter "DL4.1" outcome 16 4 none
+            checkDestination reporter "DL4.1" dir "abcdefghijklmnop"
+            checkAbsent reporter "DL4.1 temporary path" (dir / "object.bin.part")
+            checkNoHead reporter "DL4.1" requests
+            reporter.checkEq "DL4.1 request count is 4" 4 requests.size
+            checkRequestsAll reporter "DL4.1" requests "GET" "/bucket/key"
+            checkRangeSet reporter "DL4.1" requests
+              [(0, 3), (4, 7), (8, 11), (12, 15)]
+            reporter.checkEq "DL4.1 no OVER records" 0 overs
+            reporter.checkEq "DL4.1 first census (openCount,maxOpen,requested,overCount)"
+              ({ openCount := 2, maxOpen := 2, requested := 2, overCount := 0 } : Dl4Census)
+              observation.firstCensus
+            reporter.checkEq "DL4.1 final census requested" 4
+              observation.finalCensus.requested
+            reporter.check "DL4.1 final census maxOpen <= 2"
+              (observation.finalCensus.maxOpen <= 2)
+            reporter.checkEq "DL4.1 final census overCount" 0
+              observation.finalCensus.overCount
+
+private def checkDl4Seq (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withDl4Scenario reporter "DL4.2" executable "dl4-seq"
+      fun peer dir env lp controllerRef => do
+    let controller ← IO.asTask (dl4SeqController peer dir) _root_.Task.Priority.dedicated
+    controllerRef.set (some controller)
+    let outcome ← runDl4Download peer dir env lp executor (some 8) 4 1
+    let controllerOutcome ← IO.wait controller
+    controllerRef.set none
+    match controllerOutcome with
+    | .error error => reporter.fail "DL4.2 controller" (toString error)
+    | .ok observation => do
+        let tail ← stopPeerAndCollect peer
+        let lines := observation.lines ++ tail
+        match parseDl4Lines lines with
+        | .error detail => reporter.fail "DL4.2 peer records" detail
+        | .ok parsed => do
+            let requests := dl4Requests parsed
+            let overs := dl4OverCount parsed
+            reporter.check "DL4.2 temporary path exists at the second REQUEST"
+              observation.tempPresent
+            if observation.tempBytes == "abcd".toUTF8 then
+              reporter.pass "DL4.2 temporary bytes at the second REQUEST"
+            else
+              reporter.fail "DL4.2 temporary bytes at the second REQUEST"
+                s!"got {observation.tempBytes.size} octets"
+            reporter.check "DL4.2 destination path absent at the second REQUEST"
+              (!observation.destinationPresent)
+            checkResultOk reporter "DL4.2" outcome 8 2 none
+            checkDestination reporter "DL4.2" dir "abcdefgh"
+            checkAbsent reporter "DL4.2 temporary path" (dir / "object.bin.part")
+            checkNoHead reporter "DL4.2" requests
+            reporter.checkEq "DL4.2 request count is 2" 2 requests.size
+            checkRequestsAll reporter "DL4.2" requests "GET" "/bucket/key"
+            reporter.checkEq "DL4.2 request Range sequence"
+              (["bytes=0-3", "bytes=4-7"] : List String)
+              (requests.map fun request => request.range).toList
+            reporter.checkEq "DL4.2 no OVER records" 0 overs
+            reporter.checkEq "DL4.2 first census (openCount,maxOpen,requested,overCount)"
+              ({ openCount := 1, maxOpen := 1, requested := 2, overCount := 0 } : Dl4Census)
+              observation.firstCensus
+            reporter.checkEq "DL4.2 final census requested" 2
+              observation.finalCensus.requested
+            reporter.checkEq "DL4.2 final census maxOpen" 1
+              observation.finalCensus.maxOpen
+            reporter.checkEq "DL4.2 final census overCount" 0
+              observation.finalCensus.overCount
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -493,6 +799,8 @@ def run (args : List String) : IO UInt32 := do
   checkDl3Refused reporter executable executor "DL3.5" "dl3-5"
   checkDl3Refused reporter executable executor "DL3.6" "dl3-6"
   checkDl3Refused reporter executable executor "DL3.7" "dl3-7"
+  checkDl4Conc reporter executable executor
+  checkDl4Seq reporter executable executor
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

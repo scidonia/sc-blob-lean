@@ -67,10 +67,6 @@ private def mapObjectFailure (cause : Blob.S3.Object.Failure) : Blob.Transfer.Fa
       if isCancelledTransport error then .cancelled else .object cause
   | _ => .object cause
 
-/-- Map a transport failure onto the transfer failure model, keeping cancellation distinct. -/
-private def mapTransport (cause : Blob.TransportError) : Blob.Transfer.Failure :=
-  if isCancelledTransport cause then .cancelled else .transport cause
-
 /-- Read the cancellation token, if the request carries one. -/
 private def isCancelled (cancel : Option LeanIn.Task.Cancel) : IO Bool := do
   match cancel with
@@ -158,96 +154,142 @@ private def validateRangeHead (inputLength : Nat) (plan : Blob.Transfer.Plan.Ran
   | none => pure ()
   pure ()
 
-/-- Pull one range's pieces in arrival order, writing each `.data` piece immediately at
-`range.offset + received`. Trailers are ignored; a piece that would exceed `range.length` and a
-body that ends before `range.length` are refused. Cancellation is checked before each pull and
-after each received piece. -/
-private partial def streamRange {cap : Nat}
-    (pooled : Blob.Transport.Leanin.Pooled)
-    (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (handle : LeanIn.FS.File) (range : Blob.Transfer.Plan.Range)
-    (stream : Blob.Stream Blob.Transport.Leanin.PooledM)
-    (cancel : Option LeanIn.Task.Cancel) (received : Nat) :
-    IO (Except Blob.Transfer.Failure Nat) := do
-  if ← isCancelled cancel then
-    pure (.error .cancelled)
-  else
-    match ← Blob.Transport.Leanin.runPooled pooled stream.next with
-    | .error cause => pure (.error (mapTransport cause))
-    | .ok none =>
-        if received != range.length then
-          pure (.error (.object (.build "range body ended before the requested length")))
-        else
-          pure (.ok received)
-    | .ok (some piece) =>
-        if ← isCancelled cancel then
-          pure (.error .cancelled)
-        else
-          match piece with
-          | .trailers _ => streamRange pooled executor lp handle range stream cancel received
-          | .data bytes =>
-              if bytes.isEmpty then
-                streamRange pooled executor lp handle range stream cancel received
-              else if received + bytes.size > range.length then
-                pure (.error (.object (.build "range body exceeded the requested length")))
-              else
-                match ← runFile lp executor
-                    (writeAllAt handle (range.offset + received).toUInt64 bytes) with
-                | .error error => pure (.error (failureOfFs error))
-                | .ok () =>
-                    streamRange pooled executor lp handle range stream cancel
-                      (received + bytes.size)
+/-- One range exchange that is open and still being read: its plan position and range, its live
+response stream, and how many body bytes have been written so far. -/
+private structure ActiveRange where
+  index : Nat
+  range : Blob.Transfer.Plan.Range
+  stream : Blob.Stream Blob.Transport.Leanin.PooledM
+  received : Nat
 
-/-- Issue one signed range `GET`, validate its head, stream its body into the temporary handle,
-and close the stream best-effort when the range does not complete. -/
-private def fetchRange {cap : Nat}
-    (pooled : Blob.Transport.Leanin.Pooled)
-    (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (request : DownloadRequest) (handle : LeanIn.FS.File)
-    (plan : Blob.Transfer.Plan.RangePlan) (range : Blob.Transfer.Plan.Range) :
-    IO (Except Blob.Transfer.Failure Unit) := do
+/-- Close every active range stream best-effort; closing never replaces the pending failure. -/
+private def closeActiveStreams (pooled : Blob.Transport.Leanin.Pooled)
+    (active : Array ActiveRange) : IO Unit := do
+  for entry in active do
+    closeStreamBestEffort pooled entry.stream
+
+/-- Issue one signed range `GET`, validate its head, and return the open stream without reading
+its body. A failed open or head validation closes that stream best-effort and returns its typed
+failure; cancellation stays whole-transfer. -/
+private def openRange (pooled : Blob.Transport.Leanin.Pooled) (request : DownloadRequest)
+    (plan : Blob.Transfer.Plan.RangePlan) (index : Nat)
+    (range : Blob.Transfer.Plan.Range) :
+    IO (Except DownloadFailure ActiveRange) := do
   match ← Blob.Transport.Leanin.runPooled pooled
       (Blob.S3.Object.getObject request.client request.object
         { range := some (range.offset, range.offset + range.length - 1) }) with
-  | .error cause => pure (.error (mapObjectFailure cause))
+  | .error cause =>
+      match mapObjectFailure cause with
+      | .cancelled => pure (.error (.failure .cancelled))
+      | failure => pure (.error (.range { index := index, range := range, failure := failure }))
   | .ok result =>
       match validateRangeHead plan.inputLength plan range result.stream.response with
       | .error failure =>
           closeStreamBestEffort pooled result.stream
-          pure (.error failure)
+          pure (.error (.range { index := index, range := range, failure := failure }))
       | .ok () =>
-          match ← streamRange pooled executor lp handle range result.stream request.cancel 0 with
-          | .ok received =>
-              if received == range.length then
-                pure (.ok ())
-              else
-                closeStreamBestEffort pooled result.stream
-                pure (.error (.object (.build
-                  "range body length did not match the requested range")))
-          | .error failure =>
-              closeStreamBestEffort pooled result.stream
-              pure (.error failure)
+          pure (.ok { index := index, range := range, stream := result.stream, received := 0 })
 
-/-- Fetch the planned ranges in ascending order. Slice 1 is sequential; each range's pieces are
-written before the next range is opened. -/
+/-- Fill the active set up to `min options.concurrency remaining` by opening the next planned
+ranges in order. A cancellation or failed open returns the failure with the streams that were
+opened in this call so the caller can close them. -/
+private partial def fillActive
+    (pooled : Blob.Transport.Leanin.Pooled)
+    (request : DownloadRequest) (plan : Blob.Transfer.Plan.RangePlan)
+    (active : Array ActiveRange) (nextIndex : Nat) :
+    IO (Except (DownloadFailure × Array ActiveRange) (Array ActiveRange × Nat)) := do
+  if active.size < request.options.concurrency && nextIndex < plan.ranges.size then
+    match plan.ranges[nextIndex]? with
+    | none => pure (.ok (active, nextIndex))
+    | some range =>
+        if ← isCancelled request.cancel then
+          pure (.error (.failure .cancelled, active))
+        else
+          match ← openRange pooled request plan nextIndex range with
+          | .error failure => pure (.error (failure, active))
+          | .ok entry => fillActive pooled request plan (active.push entry) (nextIndex + 1)
+  else
+    pure (.ok (active, nextIndex))
+
+/-- Drive the active range streams: fill slots up to the concurrency bound, then pull one piece
+from the next active stream in round-robin order and write a `.data` piece immediately at
+`range.offset + received`. Trailers are ignored; a piece that would exceed `range.length` and a
+body that ends before `range.length` are refused. A range is removed only after it reaches `none`
+with the exact length, and its slot is refilled on the next pass while ranges remain. Any failure
+or cancellation closes every active stream best-effort before returning. -/
 private partial def downloadRanges {cap : Nat}
     (pooled : Blob.Transport.Leanin.Pooled)
     (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop)
     (request : DownloadRequest) (handle : LeanIn.FS.File)
-    (plan : Blob.Transfer.Plan.RangePlan) (index : Nat) :
+    (plan : Blob.Transfer.Plan.RangePlan)
+    (active : Array ActiveRange) (nextIndex rr : Nat) :
     IO (Except DownloadFailure Unit) := do
-  match plan.ranges[index]? with
-  | none => pure (.ok ())
-  | some range =>
-      if ← isCancelled request.cancel then
-        pure (.error (.failure .cancelled))
+  match ← fillActive pooled request plan active nextIndex with
+  | .error (failure, openActive) =>
+      closeActiveStreams pooled openActive
+      pure (.error failure)
+  | .ok (active', nextIndex') =>
+      if active'.isEmpty then
+        pure (.ok ())
       else
-        match ← fetchRange pooled executor lp request handle plan range with
-        | .ok () => downloadRanges pooled executor lp request handle plan (index + 1)
-        | .error failure =>
-            match failure with
-            | .cancelled => pure (.error (.failure .cancelled))
-            | _ => pure (.error (.range { index := index, range := range, failure := failure }))
+        let k := rr % active'.size
+        match active'[k]? with
+        | none => pure (.ok ())
+        | some entry =>
+            if ← isCancelled request.cancel then
+              closeActiveStreams pooled active'
+              pure (.error (.failure .cancelled))
+            else
+              match ← Blob.Transport.Leanin.runPooled pooled entry.stream.next with
+              | .error cause =>
+                  closeActiveStreams pooled active'
+                  if isCancelledTransport cause then
+                    pure (.error (.failure .cancelled))
+                  else
+                    pure (.error (.range { index := entry.index, range := entry.range, failure := .transport cause }))
+              | .ok none =>
+                  if entry.received != entry.range.length then
+                    closeActiveStreams pooled active'
+                    pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body ended before the requested length") }))
+                  else
+                    let remaining := active'.eraseIdx! k
+                    let nextRr := if remaining.isEmpty then 0 else k % remaining.size
+                    downloadRanges pooled executor lp request handle plan remaining nextIndex'
+                      nextRr
+              | .ok (some piece) =>
+                  if ← isCancelled request.cancel then
+                    closeActiveStreams pooled active'
+                    pure (.error (.failure .cancelled))
+                  else
+                    match piece with
+                    | .trailers _ =>
+                        let nextRr := (k + 1) % active'.size
+                        downloadRanges pooled executor lp request handle plan active'
+                          nextIndex' nextRr
+                    | .data bytes =>
+                        if bytes.isEmpty then
+                          let nextRr := (k + 1) % active'.size
+                          downloadRanges pooled executor lp request handle plan active'
+                            nextIndex' nextRr
+                        else if entry.received + bytes.size > entry.range.length then
+                          closeActiveStreams pooled active'
+                          pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body exceeded the requested length") }))
+                        else
+                          match ← runFile lp executor
+                              (writeAllAt handle
+                                (entry.range.offset + entry.received).toUInt64 bytes) with
+                          | .error error =>
+                              closeActiveStreams pooled active'
+                              match failureOfFs error with
+                              | .cancelled => pure (.error (.failure .cancelled))
+                              | failure =>
+                                  pure (.error (.range { index := entry.index, range := entry.range, failure := failure }))
+                          | .ok () =>
+                              let updated := { entry with received := entry.received + bytes.size }
+                              let active'' := active'.set! k updated
+                              let nextRr := (k + 1) % active''.size
+                              downloadRanges pooled executor lp request handle plan active''
+                                nextIndex' nextRr
 
 /-- Download one object to `request.destination` through the pooled LeanIn HTTP/1.1 transport.
 
@@ -288,7 +330,7 @@ def download {cap : Nat}
     match ← runFile lp executor (openDownloadTemp env tempPath) with
     | .error error => return .error (.failure (failureOfFs error))
     | .ok handle => pure handle
-  match ← downloadRanges pooled executor lp request handle plan 0 with
+  match ← downloadRanges pooled executor lp request handle plan #[] 0 0 with
   | .error failure =>
       cleanupFailure lp executor handle tempPath
       match failure with
