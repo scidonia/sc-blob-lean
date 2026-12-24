@@ -25,6 +25,9 @@
  *   dl3-7             range 0 correct 206; range 1 206 chunked body "efghij" (long).
  *   dl4-conc          object "abcdefghijklmnop"; cap 2; gated bodies released by RELEASE.
  *   dl4-seq           object "abcdefgh"; cap 1; gated bodies released by RELEASE.
+ *   dl5-head-404      HEAD 404 with Content-Length 0 and no body.
+ *   dl5-head-gate     HEAD response head held until RELEASE <acceptId>, then 200 CL 8 ETag.
+ *   dl5-gate          object "abcdefgh"; GET 206 head immediate, body held until RELEASE.
  */
 
 #include <arpa/inet.h>
@@ -59,6 +62,12 @@ static int is_dl4_mode(void) {
 
 static int dl4_cap(void) {
   return strcmp(mode, "dl4-conc") == 0 ? 2 : 1;
+}
+
+static int is_dl5_mode(void) {
+  return strcmp(mode, "dl5-head-404") == 0 ||
+         strcmp(mode, "dl5-head-gate") == 0 ||
+         strcmp(mode, "dl5-gate") == 0;
 }
 
 static const char *dl4_object(int *total) {
@@ -104,6 +113,7 @@ typedef struct {
   unsigned char head[HEAD_CAP];
   size_t head_length;
   int gated;
+  int dl5_gate;
   int pending_start;
   int pending_length;
   const char *pending_object;
@@ -133,6 +143,7 @@ static void close_conn(int index, int report) {
   conn->ordinal = 0;
   conn->head_length = 0;
   conn->gated = 0;
+  conn->dl5_gate = 0;
   conn->pending_start = 0;
   conn->pending_length = 0;
   conn->pending_object = NULL;
@@ -400,6 +411,78 @@ static void dl4_emit_census(void) {
   emit("CENSUS %d %d %d %d\n", dl4_open, dl4_max_open, dl4_requested, dl4_over);
 }
 
+static int handle_dl5_request(int index, const Head *head) {
+  Conn *conn = &conns[index];
+  if (strcmp(head->method, "HEAD") == 0) {
+    if (strcmp(mode, "dl5-head-404") == 0) {
+      return send_buffered(conn->fd, 404, "Not Found", NULL, "0", NULL, NULL, 0);
+    }
+    if (strcmp(mode, "dl5-head-gate") == 0) {
+      conn->dl5_gate = 1;
+      conn->gated = 0;
+      return 0;
+    }
+    return send_head_good(conn->fd, "8", "\"etag-dl5\"");
+  }
+  if (strcmp(head->method, "GET") != 0) {
+    return send_buffered(conn->fd, 405, "Method Not Allowed", NULL, "0", NULL, NULL, 0);
+  }
+  if (strcmp(mode, "dl5-gate") == 0) {
+    int start = 0;
+    int end = 0;
+    if (!parse_range_value(head->range, &start, &end)) {
+      return send_buffered(conn->fd, 400, "Bad Request", NULL, "0", NULL, NULL, 0);
+    }
+    int total = 8;
+    if (start < 0) {
+      start = 0;
+    }
+    if (end >= total) {
+      end = total - 1;
+    }
+    if (end < start) {
+      return send_buffered(conn->fd, 416, "Range Not Satisfiable", NULL, "0", NULL, NULL, 0);
+    }
+    int length = end - start + 1;
+    if (send_gated_head(conn->fd, start, end, total) != 0) {
+      return -1;
+    }
+    conn->gated = 1;
+    conn->dl5_gate = 2;
+    conn->pending_start = start;
+    conn->pending_length = length;
+    conn->pending_object = object_abcdefgh;
+    return 0;
+  }
+  return send_buffered(conn->fd, 500, "Internal Server Error", NULL, "0", NULL, NULL, 0);
+}
+
+static void dl5_release(int accept_id) {
+  for (int i = 0; i < MAX_CONNS; i++) {
+    Conn *conn = &conns[i];
+    if (conn->fd < 0 || conn->accept_id != accept_id) {
+      continue;
+    }
+    if (conn->dl5_gate == 1) {
+      conn->dl5_gate = 0;
+      if (send_buffered(conn->fd, 200, "OK", NULL, "8", "\"etag-dl5\"", NULL, 0) != 0) {
+        close_conn(i, 1);
+      }
+      return;
+    }
+    if (conn->dl5_gate == 2 && conn->gated) {
+      conn->gated = 0;
+      conn->dl5_gate = 0;
+      if (send_all(conn->fd, conn->pending_object + conn->pending_start,
+                   (size_t)conn->pending_length) != 0) {
+        close_conn(i, 1);
+      }
+      return;
+    }
+    return;
+  }
+}
+
 static int handle_request(int fd, const Head *head) {
   if (strcmp(head->method, "HEAD") == 0) {
     if (strcmp(mode, "head-no-length11") == 0) {
@@ -530,6 +613,11 @@ static void handle_conn(int index) {
         close_conn(index, 1);
         return;
       }
+    } else if (is_dl5_mode()) {
+      if (handle_dl5_request(index, &parsed) != 0) {
+        close_conn(index, 1);
+        return;
+      }
     } else if (handle_request(conn->fd, &parsed) != 0) {
       close_conn(index, 1);
       return;
@@ -583,6 +671,7 @@ int main(int argc, char **argv) {
     conns[i].ordinal = 0;
     conns[i].head_length = 0;
     conns[i].gated = 0;
+    conns[i].dl5_gate = 0;
     conns[i].pending_start = 0;
     conns[i].pending_length = 0;
     conns[i].pending_object = NULL;
@@ -663,6 +752,7 @@ int main(int argc, char **argv) {
                 conns[slot].ordinal = 0;
                 conns[slot].head_length = 0;
                 conns[slot].gated = 0;
+                conns[slot].dl5_gate = 0;
                 conns[slot].pending_start = 0;
                 conns[slot].pending_length = 0;
                 conns[slot].pending_object = NULL;
@@ -679,6 +769,7 @@ int main(int argc, char **argv) {
               conns[slot].ordinal = 0;
               conns[slot].head_length = 0;
               conns[slot].gated = 0;
+              conns[slot].dl5_gate = 0;
             }
           }
         }
@@ -726,6 +817,18 @@ int main(int argc, char **argv) {
                   }
                   if (accept_id > 0) {
                     dl4_release(accept_id);
+                  }
+                } else if (is_dl5_mode()) {
+                  int accept_id = 0;
+                  for (size_t j = start + 8; j < start + size; j++) {
+                    char c = stdin_buffer[j];
+                    if (c < '0' || c > '9') {
+                      break;
+                    }
+                    accept_id = accept_id * 10 + (c - '0');
+                  }
+                  if (accept_id > 0) {
+                    dl5_release(accept_id);
                   }
                 }
               }

@@ -319,6 +319,8 @@ def download {cap : Nat}
     match ← discoverLength pooled request with
     | .error failure => return .error failure
     | .ok found => pure found
+  if ← isCancelled request.cancel then
+    return .error (.failure .cancelled)
   if inputLength > maxFileExtent then
     return .error (.failure (.io "input length exceeds 2^63 - 1"))
   let plan ←
@@ -328,7 +330,9 @@ def download {cap : Nat}
   let tempPath := request.destination ++ request.options.temporarySuffix
   let handle ←
     match ← runFile lp executor (openDownloadTemp env tempPath) with
-    | .error error => return .error (.failure (failureOfFs error))
+    | .error error =>
+        removeFileBestEffort tempPath
+        return .error (.failure (failureOfFs error))
     | .ok handle => pure handle
   match ← downloadRanges pooled executor lp request handle plan #[] 0 0 with
   | .error failure =>

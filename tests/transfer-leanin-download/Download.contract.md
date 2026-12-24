@@ -254,3 +254,82 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
   assertions; no model, clock, sleep/polling, or public network.
 - **Paths:** same suite files.
 - **Focused command:** same as DL1.
+
+### DL5 — whole-transfer refusals, cancellation, and commit failure leave no destination
+
+- **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and
+  `BlobTransportLeanin` and running `Blob.Transfer.Leanin.download` on the carrier-loop owner
+  thread inside `LeanIn.Runtime.withCarrierLoop` with `Pooled.create` on the same executor and
+  loop, a caller-owned `FileEnv`, and a fixed-clock `Blob.Client PooledM`; for gated cases a
+  separate controller task drives the peer's standard input and output.
+- **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback TCP peer on `127.0.0.1`;
+  destination and temporary paths in a fresh temporary directory per case.
+- **Given / When / Then:** eight independent fresh setups (each its own peer, temporary directory,
+  and carrier loop; no cross-case coupling), one `download` call per setup, destination
+  `<tmp>/object.bin`, temporary suffix `".part"`:
+  1. **Option refusal before effects.** `declaredLength := none`, `chunkSize := 4`,
+     `concurrency := 0`; peer mode `good11`. The result matches `.error (.failure (.options _))`
+     (constructor only); the peer recorded zero `REQUEST` records (no `HEAD`, no `GET`); the
+     destination and temporary paths are absent.
+  2. **Plan refusal before effects.** `declaredLength := none`, `chunkSize := 0`,
+     `concurrency := 1`; peer mode `good11`. The result matches `.error (.failure (.plan
+     .chunkSizeZero))`; zero peer `REQUEST` records; destination and temporary path absent.
+  3. **HEAD provider refusal classification before effects.** `declaredLength := none`,
+     `chunkSize := 4`, `concurrency := 1`; peer mode `dl5-head-404` answers `HEAD /bucket/key`
+     with `404` and `Content-Length: 0`, with no body bytes. A HEAD response carries no wire body,
+     so the provider refusal surfaces as `.error (.failure (.object (.decode _)))`; the peer
+     recorded exactly one `HEAD` and zero `GET`s; destination and temporary path absent.
+  4. **Pre-set request cancellation token.** Request `cancel := some token` where the token is set
+     (`LeanIn.Task.Cancel.new`, then `.set`) before the call, `declaredLength := some 11`,
+     `chunkSize := 4`, `concurrency := 1`; peer mode `good11`. The result is exactly `.error
+     (.failure .cancelled)`; zero peer `REQUEST` records; destination and temporary path absent.
+  5. **Request cancellation during HEAD discovery.** `declaredLength := none`, `chunkSize := 4`,
+     `concurrency := 1`, `cancel := some token` initially unset; peer mode `dl5-head-gate` holds
+     the `HEAD` response head until `RELEASE <acceptId>`. The controller task reads the peer's
+     `HEAD` `REQUEST` event, sets the request cancel token, then sends `RELEASE <acceptId>`; the
+     peer sends `200` with `Content-Length: 8` and `ETag: "etag-dl5"` and no body. The result is
+     `.error (.failure .cancelled)`; the peer recorded exactly one `HEAD` and zero `GET`s;
+     destination and temporary path absent.
+  6. **Cooperative request cancellation during a gated range.** `declaredLength := some 8`,
+     `chunkSize := 4`, `concurrency := 1`, `cancel := some token` initially unset; peer mode
+     `dl5-gate` serves object `abcdefgh`, answers the range `GET` head immediately (`206` with
+     `Content-Range: bytes 0-3/8`, `Content-Length: 4`), and holds the 4-byte body until
+     `RELEASE <acceptId>`. The controller task reads the first `REQUEST` (range `bytes=0-3`), sets
+     the request cancel token, then sends `RELEASE <acceptId>`. The result is `.error (.failure
+     .cancelled)`; the peer recorded exactly one `GET` for range `bytes=0-3` (no second range, no
+     `HEAD`); destination and temporary path absent.
+  7. **Caller `Controls.stop` transport cancellation during a gated range.** `declaredLength :=
+     some 8`, `chunkSize := 4`, `concurrency := 1`, `cancel := none`; peer mode `dl5-gate` holds
+     the range body as in case 6. One shared stop handle `stopTask = { cell := stopCell, token :=
+     stopToken }` is created with `LeanIn.Task.Join.new` and `LeanIn.Task.Cancel.new`, and the
+     controls factory passed to `Pooled.create` returns `{ hooks, clock :=
+     LeanIn.Runtime.Clock.live hooks, stop := stopTask }` for every exchange. The controller task
+     reads the first `REQUEST` (range `bytes=0-3`), then signals the stop by both
+     `LeanIn.Task.Cancel.set stopToken` and `LeanIn.Task.Join.resolveFirst stopCell
+     (LeanIn.Runtime.sharedPush executor) ()`; the peer body is never released. The result is
+     `.error (.failure .cancelled)`; the peer recorded exactly one `GET` for range `bytes=0-3` (no
+     second range, no `HEAD`); destination and temporary path absent.
+  8. **Commit rename failure.** `declaredLength := some 11`, `chunkSize := 4`, `concurrency :=
+     1`, peer mode `good11`; before the call the test creates a directory at the destination path
+     `<tmp>/object.bin` containing a marker file `keep` with bytes `keep`, so rename cannot
+     replace it. After the download: the result matches `.error (.failure (.io _))`; the
+     destination is still that directory and its marker file still reads `keep`; the temporary
+     path `<tmp>/object.bin.part` is absent; the peer recorded three `GET` range requests
+     covering `{(0,3), (4,7), (8,10)}` and no `HEAD`.
+- **Why:** failures and cancellation must be typed at the right scope, must occur before any file
+  or request effect where possible, and must never leave a destination file or temporary path
+  behind.
+- **Reachability:** `new surface` — the module and `download` do not exist at base revision
+  `de2436a7f1e803a368e043440a45bb6e92445234`; the base observation above applies unchanged (no
+  reconstructed cut).
+- **Mock shape:** existing loopback `peer.c` extended additively with `dl5-head-404`,
+  `dl5-head-gate`, and `dl5-gate` modes; `RELEASE <acceptId>` releases a held HEAD head or held
+  range body, and `QUIT` exits. The contract appends a shared-stop controls helper and DL5 case
+  checks; no model, clock, sleep/polling, or public network.
+- **Paths:** `tests/transfer-leanin-download/Download.contract.md`,
+  `tests/transfer-leanin-download/DownloadContract.lean`,
+  `tests/transfer-leanin-download/peer.c`.
+- **Focused command:**
+```bash
+flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
+```

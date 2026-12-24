@@ -778,6 +778,340 @@ private def checkDl4Seq (reporter : Reporter) (executable : String)
             reporter.checkEq "DL4.2 final census overCount" 0
               observation.finalCensus.overCount
 
+/-! ## DL5 -/
+
+private def runDl5Download (peer : Peer) (dir : System.FilePath) (env : FileEnv)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (chunkSize concurrency : Nat) (declaredLength : Option Nat)
+    (cancel : Option LeanIn.Task.Cancel)
+    (controls : IO TransportLeanin.Controls := liveControls) :
+    IO (Except DownloadFailure DownloadResult) := do
+  let pooled ← Pooled.create poolConfig leaninConfig executor lp controls
+  let request : DownloadRequest :=
+    { client := clientFor peer.port
+      object := { bucket := "bucket", key := "key" }
+      destination := (dir / "object.bin").toString
+      options := { chunkSize := chunkSize, concurrency := concurrency,
+                   temporarySuffix := ".part" }
+      declaredLength := declaredLength
+      cancel := cancel }
+  download pooled env executor lp request
+
+private def checkDl5IsOptions (reporter : Reporter) (label : String)
+    (outcome : Except DownloadFailure DownloadResult) : IO Unit :=
+  match outcome with
+  | .error (.failure (.options _)) =>
+      reporter.pass (label ++ " result is .error (.failure (.options _))")
+  | other =>
+      reporter.fail (label ++ " result is .error (.failure (.options _))") (reprStr other)
+
+private def checkDl5IsPlanZero (reporter : Reporter) (label : String)
+    (outcome : Except DownloadFailure DownloadResult) : IO Unit :=
+  match outcome with
+  | .error (.failure (.plan .chunkSizeZero)) =>
+      reporter.pass (label ++ " result is .error (.failure (.plan .chunkSizeZero))")
+  | other =>
+      reporter.fail (label ++ " result is .error (.failure (.plan .chunkSizeZero))")
+        (reprStr other)
+
+private def checkDl5IsDecode (reporter : Reporter) (label : String)
+    (outcome : Except DownloadFailure DownloadResult) : IO Unit :=
+  match outcome with
+  | .error (.failure (.object (.decode _))) =>
+      reporter.pass (label ++ " result is .error (.failure (.object (.decode _)))")
+  | other =>
+      reporter.fail (label ++ " result is .error (.failure (.object (.decode _)))")
+        (reprStr other)
+
+private def checkDl5IsCancelled (reporter : Reporter) (label : String)
+    (outcome : Except DownloadFailure DownloadResult) : IO Unit :=
+  match outcome with
+  | .error (.failure .cancelled) =>
+      reporter.pass (label ++ " result is .error (.failure .cancelled)")
+  | other =>
+      reporter.fail (label ++ " result is .error (.failure .cancelled)") (reprStr other)
+
+private def checkDl5IsIo (reporter : Reporter) (label : String)
+    (outcome : Except DownloadFailure DownloadResult) : IO Unit :=
+  match outcome with
+  | .error (.failure (.io _)) =>
+      reporter.pass (label ++ " result is .error (.failure (.io _))")
+  | other =>
+      reporter.fail (label ++ " result is .error (.failure (.io _))") (reprStr other)
+
+private def checkDl5ZeroRequest (reporter : Reporter) (label executable mode : String)
+    (chunkSize concurrency : Nat) (declaredLength : Option Nat)
+    (cancel : Option LeanIn.Task.Cancel)
+    (checkOutcome : Except DownloadFailure DownloadResult → IO Unit)
+    (executor : Executor) : IO Unit :=
+  withScenario reporter label executable mode fun peer dir env lp => do
+    let outcome ← runDl5Download peer dir env lp executor chunkSize concurrency
+      declaredLength cancel liveControls
+    let lines ← stopPeerAndCollect peer
+    match parseEvents lines with
+    | .error detail => reporter.fail (label ++ " peer records") detail
+    | .ok events => do
+        let requests := requestEvents events
+        checkOutcome outcome
+        checkAbsent reporter (label ++ " destination path") (dir / "object.bin")
+        checkAbsent reporter (label ++ " temporary path") (dir / "object.bin.part")
+        reporter.checkEq (label ++ " request count is 0") 0 requests.size
+
+private def checkDl5OptionRefusal (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  checkDl5ZeroRequest reporter "DL5.1" executable "good11" 4 0 none none
+    (checkDl5IsOptions reporter "DL5.1") executor
+
+private def checkDl5PlanRefusal (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  checkDl5ZeroRequest reporter "DL5.2" executable "good11" 0 1 none none
+    (checkDl5IsPlanZero reporter "DL5.2") executor
+
+private def checkDl5PreSetCancel (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit := do
+  let token ← LeanIn.Task.Cancel.new
+  token.set
+  checkDl5ZeroRequest reporter "DL5.4" executable "good11" 4 1 (some 11) (some token)
+    (checkDl5IsCancelled reporter "DL5.4") executor
+
+private def checkDl5HeadRefusal (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withScenario reporter "DL5.3" executable "dl5-head-404" fun peer dir env lp => do
+    let outcome ← runDl5Download peer dir env lp executor 4 1 none none liveControls
+    let lines ← stopPeerAndCollect peer
+    match parseEvents lines with
+    | .error detail => reporter.fail "DL5.3 peer records" detail
+    | .ok events => do
+        let requests := requestEvents events
+        let heads := requests.filter fun request => request.method == "HEAD"
+        let gets := requests.filter fun request => request.method == "GET"
+        checkDl5IsDecode reporter "DL5.3" outcome
+        checkAbsent reporter "DL5.3 destination path" (dir / "object.bin")
+        checkAbsent reporter "DL5.3 temporary path" (dir / "object.bin.part")
+        reporter.checkEq "DL5.3 request count is 1" 1 requests.size
+        reporter.checkEq "DL5.3 HEAD count is 1" 1 heads.size
+        reporter.checkEq "DL5.3 GET count is 0" 0 gets.size
+        checkRequestsAll reporter "DL5.3 HEAD" heads "HEAD" "/bucket/key"
+
+private abbrev Dl5ControllerTask := Task (Except IO.Error (Array String))
+
+private def dl5WriteLine (peer : Peer) (line : String) : IO Unit := do
+  peer.child.stdin.putStr (line ++ "\n")
+  peer.child.stdin.flush
+
+private def dl5ReadLine (peer : Peer) (lines : IO.Ref (Array String)) : IO String := do
+  match ← readLineFrom peer.child.stdout 4096 10000 with
+  | none => throw (IO.userError "timed out waiting for the peer")
+  | some line =>
+      if line.isEmpty then
+        throw (IO.userError "the peer closed its output")
+      else do
+        lines.modify (·.push line)
+        pure line
+
+private def dl5WaitForRequest (peer : Peer) (lines : IO.Ref (Array String)) :
+    IO PeerEvent := do
+  let mut found : Option PeerEvent := none
+  while found.isNone do
+    let line ← dl5ReadLine peer lines
+    match parseEventLine line with
+    | .error detail => throw (IO.userError detail)
+    | .ok event =>
+        if event.kind == "REQUEST" then
+          found := some event
+  match found with
+  | some event => pure event
+  | none => throw (IO.userError "the peer produced no REQUEST record")
+
+private def dl5CancelController (peer : Peer) (token : LeanIn.Task.Cancel)
+    (release : Bool) : IO (Array String) := do
+  let linesRef ← IO.mkRef (#[] : Array String)
+  let event ← dl5WaitForRequest peer linesRef
+  token.set
+  if release then
+    dl5WriteLine peer s!"RELEASE {event.acceptId}"
+  linesRef.get
+
+private def dl5StopController (peer : Peer) (stopToken : LeanIn.Task.Cancel)
+    (stopCell : LeanIn.Task.Join Unit) (executor : Executor) : IO (Array String) := do
+  let linesRef ← IO.mkRef (#[] : Array String)
+  let _ ← dl5WaitForRequest peer linesRef
+  stopToken.set
+  LeanIn.Task.Join.resolveFirst stopCell (LeanIn.Runtime.sharedPush executor) ()
+  linesRef.get
+
+private def withDl5Scenario (reporter : Reporter) (label executable mode : String)
+    (body : Peer → System.FilePath → FileEnv → LeanIn.Runtime.Io.CarrierLoop →
+      IO.Ref (Option Dl5ControllerTask) → IO Unit) : IO Unit := do
+  let dir ← IO.FS.createTempDir
+  let peerRef ← IO.mkRef (none : Option Peer)
+  let poolRef ← IO.mkRef (none : Option LeanIn.Runtime.BlockingPool)
+  let controllerRef ← IO.mkRef (none : Option Dl5ControllerTask)
+  let stopPeerRef : IO Unit := do
+    match ← peerRef.get with
+    | some peer =>
+        peerRef.set none
+        stopPeerBestEffort peer
+    | none => pure ()
+  let finishController : IO Unit := do
+    match ← controllerRef.get with
+    | some task =>
+        controllerRef.set none
+        match ← IO.wait task with
+        | .error error => reporter.fail (label ++ " controller") (toString error)
+        | .ok _ => pure ()
+    | none => pure ()
+  try
+    let peer ← startPeer executable mode
+    peerRef.set (some peer)
+    let pool ← LeanIn.Runtime.BlockingPool.new 1
+    poolRef.set (some pool)
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let env : FileEnv := { pool := pool, hooks := hooks }
+    let outcome ←
+      try
+        LeanIn.Runtime.withCarrierLoop fun lp => body peer dir env lp controllerRef
+        pure (none : Option IO.Error)
+      catch error => pure (some error)
+    match outcome with
+    | some error => do
+        stopPeerRef
+        finishController
+        reporter.fail (label ++ " setup") (toString error)
+    | none => finishController
+  catch error => do
+    stopPeerRef
+    finishController
+    reporter.fail (label ++ " setup") (toString error)
+  finally
+    stopPeerRef
+    finishController
+    match ← poolRef.get with
+    | some pool => (try LeanIn.Runtime.BlockingPool.shutdownAndWait pool catch _ => pure ())
+    | none => pure ()
+    try IO.FS.removeDirAll dir catch _ => pure ()
+
+private def checkDl5HeadGate (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withDl5Scenario reporter "DL5.5" executable "dl5-head-gate"
+      fun peer dir env lp controllerRef => do
+    let token ← LeanIn.Task.Cancel.new
+    let controller ← IO.asTask (dl5CancelController peer token true)
+      _root_.Task.Priority.dedicated
+    controllerRef.set (some controller)
+    let outcome ← runDl5Download peer dir env lp executor 4 1 none (some token) liveControls
+    let controllerOutcome ← IO.wait controller
+    controllerRef.set none
+    match controllerOutcome with
+    | .error error => reporter.fail "DL5.5 controller" (toString error)
+    | .ok controllerLines => do
+        let tail ← stopPeerAndCollect peer
+        match parseEvents (controllerLines ++ tail) with
+        | .error detail => reporter.fail "DL5.5 peer records" detail
+        | .ok events => do
+            let requests := requestEvents events
+            let heads := requests.filter fun request => request.method == "HEAD"
+            let gets := requests.filter fun request => request.method == "GET"
+            checkDl5IsCancelled reporter "DL5.5" outcome
+            checkAbsent reporter "DL5.5 destination path" (dir / "object.bin")
+            checkAbsent reporter "DL5.5 temporary path" (dir / "object.bin.part")
+            reporter.checkEq "DL5.5 request count is 1" 1 requests.size
+            reporter.checkEq "DL5.5 HEAD count is 1" 1 heads.size
+            reporter.checkEq "DL5.5 GET count is 0" 0 gets.size
+            checkRequestsAll reporter "DL5.5 HEAD" heads "HEAD" "/bucket/key"
+
+private def checkDl5RequestCancelRange (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withDl5Scenario reporter "DL5.6" executable "dl5-gate"
+      fun peer dir env lp controllerRef => do
+    let token ← LeanIn.Task.Cancel.new
+    let controller ← IO.asTask (dl5CancelController peer token true)
+      _root_.Task.Priority.dedicated
+    controllerRef.set (some controller)
+    let outcome ← runDl5Download peer dir env lp executor 4 1 (some 8) (some token) liveControls
+    let controllerOutcome ← IO.wait controller
+    controllerRef.set none
+    match controllerOutcome with
+    | .error error => reporter.fail "DL5.6 controller" (toString error)
+    | .ok controllerLines => do
+        let tail ← stopPeerAndCollect peer
+        match parseEvents (controllerLines ++ tail) with
+        | .error detail => reporter.fail "DL5.6 peer records" detail
+        | .ok events => do
+            let requests := requestEvents events
+            checkDl5IsCancelled reporter "DL5.6" outcome
+            checkAbsent reporter "DL5.6 destination path" (dir / "object.bin")
+            checkAbsent reporter "DL5.6 temporary path" (dir / "object.bin.part")
+            reporter.checkEq "DL5.6 request count is 1" 1 requests.size
+            checkNoHead reporter "DL5.6" requests
+            checkRequestsAll reporter "DL5.6" requests "GET" "/bucket/key"
+            checkRangeSet reporter "DL5.6" requests [(0, 3)]
+
+private def checkDl5StopCancelRange (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withDl5Scenario reporter "DL5.7" executable "dl5-gate"
+      fun peer dir env lp controllerRef => do
+    let stopCell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    let stopToken ← LeanIn.Task.Cancel.new
+    let stopTask : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
+    let controlsFactory : IO TransportLeanin.Controls := do
+      let hooks ← LeanIn.Runtime.Hooks.new
+      pure { hooks := hooks
+             clock := LeanIn.Runtime.Clock.live hooks
+             stop := stopTask }
+    let controller ← IO.asTask (dl5StopController peer stopToken stopCell executor)
+      _root_.Task.Priority.dedicated
+    controllerRef.set (some controller)
+    let outcome ← runDl5Download peer dir env lp executor 4 1 (some 8) none controlsFactory
+    let controllerOutcome ← IO.wait controller
+    controllerRef.set none
+    match controllerOutcome with
+    | .error error => reporter.fail "DL5.7 controller" (toString error)
+    | .ok controllerLines => do
+        let tail ← stopPeerAndCollect peer
+        match parseEvents (controllerLines ++ tail) with
+        | .error detail => reporter.fail "DL5.7 peer records" detail
+        | .ok events => do
+            let requests := requestEvents events
+            checkDl5IsCancelled reporter "DL5.7" outcome
+            checkAbsent reporter "DL5.7 destination path" (dir / "object.bin")
+            checkAbsent reporter "DL5.7 temporary path" (dir / "object.bin.part")
+            reporter.checkEq "DL5.7 request count is 1" 1 requests.size
+            checkNoHead reporter "DL5.7" requests
+            checkRequestsAll reporter "DL5.7" requests "GET" "/bucket/key"
+            checkRangeSet reporter "DL5.7" requests [(0, 3)]
+
+private def checkDl5CommitFailure (reporter : Reporter) (executable : String)
+    (executor : Executor) : IO Unit :=
+  withScenario reporter "DL5.8" executable "good11" fun peer dir env lp => do
+    let dest := dir / "object.bin"
+    IO.FS.createDirAll dest
+    IO.FS.writeBinFile (dest / "keep") "keep".toUTF8
+    let outcome ← runDl5Download peer dir env lp executor 4 1 (some 11) none liveControls
+    let lines ← stopPeerAndCollect peer
+    match parseEvents lines with
+    | .error detail => reporter.fail "DL5.8 peer records" detail
+    | .ok events => do
+        let requests := requestEvents events
+        checkDl5IsIo reporter "DL5.8" outcome
+        let destPresent ← System.FilePath.pathExists dest
+        reporter.check "DL5.8 destination path exists" destPresent
+        let marker := dest / "keep"
+        let markerPresent ← System.FilePath.pathExists marker
+        reporter.check "DL5.8 destination marker exists" markerPresent
+        if markerPresent then do
+          let markerBytes ← IO.FS.readBinFile marker
+          if markerBytes == "keep".toUTF8 then
+            reporter.pass "DL5.8 destination marker bytes"
+          else
+            reporter.fail "DL5.8 destination marker bytes"
+              s!"got {markerBytes.size} octets"
+        checkAbsent reporter "DL5.8 temporary path" (dir / "object.bin.part")
+        checkNoHead reporter "DL5.8" requests
+        reporter.checkEq "DL5.8 request count is 3" 3 requests.size
+        checkRequestsAll reporter "DL5.8" requests "GET" "/bucket/key"
+        checkRangeSet reporter "DL5.8" requests [(0, 3), (4, 7), (8, 10)]
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -801,6 +1135,14 @@ def run (args : List String) : IO UInt32 := do
   checkDl3Refused reporter executable executor "DL3.7" "dl3-7"
   checkDl4Conc reporter executable executor
   checkDl4Seq reporter executable executor
+  checkDl5OptionRefusal reporter executable executor
+  checkDl5PlanRefusal reporter executable executor
+  checkDl5HeadRefusal reporter executable executor
+  checkDl5PreSetCancel reporter executable executor
+  checkDl5HeadGate reporter executable executor
+  checkDl5RequestCancelRange reporter executable executor
+  checkDl5StopCancelRange reporter executable executor
+  checkDl5CommitFailure reporter executable executor
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then
