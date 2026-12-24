@@ -3,8 +3,11 @@
 The shared file-transfer foundation over LeanIn's asynchronous filesystem surface
 (`LeanIn.FS.File` and `LeanIn.FS.Namespace`). The Common helpers reuse the root package's
 `Blob.Transfer` failure and options model and add no transport, pool, clock, or orchestration of
-their own; the `Download` submodule adds parallel ranged download over the pooled LeanIn HTTP/1.1
-transport and the `Upload` submodule adds the file-backed upload route over the same transport.
+their own; the `Download` submodule adds parallel ranged download over the pooled LeanIn transport
+(whose default protocol preference is HTTP/1.1) and the `Upload` submodule adds the file-backed
+upload route over the same transport. `Pooled.Config` configures the protocol preference and body
+retention; download range streaming uses `Pooled.Config.retainBody` (default `false`), while
+uploads are buffered and unaffected by `retainBody`.
 
 ## Import
 
@@ -23,9 +26,10 @@ submodule directly because this root does not re-export them.
 `download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)` in namespace
 `Blob.Transfer.Leanin`. `download` validates `DownloadOptions`, discovers the object length from
 `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range
-with a signed inclusive `Range` `GET` over the pooled HTTP/1.1 transport, writes each piece at its
-offset through `Common.writeAllAt` on a private file executor, and commits the temporary file
-through `Common.commitRename`. Transport calls run through `runPooled` on pooled worker lanes; it
+with a signed inclusive `Range` `GET` over the pooled LeanIn transport (default
+`Pooled.Config.protocol` `.http1`), writes each piece at its offset through `Common.writeAllAt` on
+a private file executor, and commits the temporary file through `Common.commitRename`. Transport
+calls run through `runPooled` on pooled worker lanes; it
 caps active ranges at `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`,
 reports whole and per-range failures, and cancels through `options.cancel` and the caller's
 `Controls.stop` within the documented stop limits. See `docs/transfer-leanin-download.md` for the

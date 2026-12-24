@@ -1,5 +1,6 @@
 /-
-  Object download over the pooled LeanIn HTTP/1.1 transport.
+  Object download over the pooled LeanIn transport (whose default `Pooled.Config.protocol`
+  preference is `.http1`; range streaming uses `Pooled.Config.retainBody`, default `false`).
 
   A download is one operation over one `Blob.Client Blob.Transport.Leanin.PooledM` and the
   caller's file handles: it validates the options, discovers the object length (from a supplied
@@ -320,7 +321,10 @@ private partial def downloadRanges
                               downloadRanges pooled executor request handle plan active''
                                 nextIndex' nextRr
 
-/-- Download one object to `request.destination` through the pooled LeanIn HTTP/1.1 transport.
+/-- Download one object to `request.destination` through the pooled LeanIn transport (whose default
+`Pooled.Config.protocol` preference is `.http1`; range streaming uses `Pooled.Config.retainBody`,
+default `false` non-retaining, and `retainBody := true` permits retaining HTTP/2 streaming while
+non-retaining HTTP/2 streaming remains refused pending upstream sc-http-lean issue #240).
 
 Run this from an unpinned task with a `Pooled` whose executor carriers the caller keeps running;
 every transport operation runs on a pooled worker lane selected by the adapter, and no caller

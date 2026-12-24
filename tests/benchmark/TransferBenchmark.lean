@@ -57,6 +57,8 @@ structure BenchmarkConfig where
   secretKey : String
   mode : String
   direction : String
+  protocol : String
+  retain : Bool
   bytes : Nat
   iterations : Nat
   chunkSize : Nat
@@ -110,6 +112,8 @@ private def loadConfig : IO BenchmarkConfig := do
   let secretKey ← requiredEnv "BENCHMARK_SECRET_KEY"
   let mode ← requiredEnv "BENCHMARK_MODE"
   let direction ← requiredEnv "BENCHMARK_DIRECTION"
+  let protocol ← optionalEnv "BENCHMARK_PROTOCOL" "http1"
+  let retainRaw ← optionalEnv "BENCHMARK_RETAIN" "0"
   let bytes ← natEnv "BENCHMARK_BYTES" 16777216
   let iterations ← natEnv "BENCHMARK_ITERATIONS" 3
   let chunkSize ← natEnv "BENCHMARK_CHUNK_SIZE" 8388608
@@ -122,6 +126,12 @@ private def loadConfig : IO BenchmarkConfig := do
     throw (IO.userError s!"BENCHMARK_MODE must be std or leanin, got {reprStr mode}")
   if direction != "download" && direction != "upload" then
     throw (IO.userError s!"BENCHMARK_DIRECTION must be download or upload, got {reprStr direction}")
+  if protocol != "http1" && protocol != "http2" && protocol != "negotiate" then
+    throw (IO.userError
+      s!"BENCHMARK_PROTOCOL must be http1, http2, or negotiate, got {reprStr protocol}")
+  if retainRaw != "0" && retainRaw != "1" then
+    throw (IO.userError s!"BENCHMARK_RETAIN must be 0 or 1, got {reprStr retainRaw}")
+  let retain := retainRaw == "1"
   if bytes == 0 then
     throw (IO.userError "BENCHMARK_BYTES must be positive")
   if iterations == 0 then
@@ -135,9 +145,9 @@ private def loadConfig : IO BenchmarkConfig := do
   if maxAttempts == 0 then
     throw (IO.userError "BENCHMARK_MAX_ATTEMPTS must be positive")
   pure
-    { scheme, host, port, region, bucket, accessKey, secretKey, mode, direction, bytes,
-      iterations, chunkSize, concurrency, partSize, maxAttempts, multipartThreshold,
-      workDir := System.FilePath.mk workDir }
+    { scheme, host, port, region, bucket, accessKey, secretKey, mode, direction, protocol,
+      retain, bytes, iterations, chunkSize, concurrency, partSize, maxAttempts,
+      multipartThreshold, workDir := System.FilePath.mk workDir }
 
 private def BenchmarkConfig.endpoint (config : BenchmarkConfig) : Blob.S3.Endpoint :=
   { scheme := config.scheme
@@ -161,11 +171,63 @@ private def uploadOptions (config : BenchmarkConfig) : Blob.Transfer.UploadOptio
 
 /-! ## Reporting helpers -/
 
+/-- Bounded typed class text for one wire refusal. Payload strings such as a request target,
+field value, or framing detail are never copied; only the constructor class and numeric limits. -/
+private def wireErrorText : Http.Wire.WireError → String
+  | .invalidHeader _ => "wire.invalidHeader"
+  | .invalidRequestTarget _ => "wire.invalidRequestTarget"
+  | .emptyHost => "wire.emptyHost"
+  | .duplicateHost => "wire.duplicateHost"
+  | .conflictingHost _ _ => "wire.conflictingHost"
+  | .requestTransferEncoding => "wire.requestTransferEncoding"
+  | .missingUpgrade => "wire.missingUpgrade"
+  | .headIncomplete => "wire.headIncomplete"
+  | .headTooLarge limit => s!"wire.headTooLarge limit={limit}"
+  | .lineTooLarge limit => s!"wire.lineTooLarge limit={limit}"
+  | .bareLf => "wire.bareLf"
+  | .malformedHead _ => "wire.malformedHead"
+  | .malformedStatusLine _ => "wire.malformedStatusLine"
+  | .invalidVersion _ => "wire.invalidVersion"
+  | .invalidStatusCode _ => "wire.invalidStatusCode"
+  | .statusOutOfRange code => s!"wire.statusOutOfRange code={code}"
+  | .malformedFieldLine _ => "wire.malformedFieldLine"
+  | .obsFold => "wire.obsFold"
+  | .tooManyHeaderFields limit => s!"wire.tooManyHeaderFields limit={limit}"
+  | .duplicateContentLength => "wire.duplicateContentLength"
+  | .invalidContentLength _ => "wire.invalidContentLength"
+  | .mismatchedContentLength declared actual =>
+      s!"wire.mismatchedContentLength declared={declared} actual={actual}"
+  | .conflictingFraming => "wire.conflictingFraming"
+  | .unsupportedTransferCoding _ => "wire.unsupportedTransferCoding"
+  | .invalidChunkSize _ => "wire.invalidChunkSize"
+  | .chunkDataNotCrlf => "wire.chunkDataNotCrlf"
+  | .bodyTooShort remaining => s!"wire.bodyTooShort remaining={remaining}"
+  | .bodyTooLarge limit => s!"wire.bodyTooLarge limit={limit}"
+  | .chunkIncomplete => "wire.chunkIncomplete"
+  | .trailingBytes count => s!"wire.trailingBytes count={count}"
+  | .malformedFraming _ => "wire.malformedFraming"
+  | .unsupportedProtocolSwitch => "wire.unsupportedProtocolSwitch"
+
+private def engineFailureText : Http.Engine.Failure → String
+  | .wire error => wireErrorText error
+  | .invalidRequestBody _ => "engine.invalidRequestBody"
+  | .deadlineExpired => "engine.deadlineExpired"
+  | .cancelled => "engine.cancelled"
+
+/-- Bounded typed text for one transport failure. The detail strings already produced by the
+transport adapters are static class messages; a protocol failure reports only its bounded class
+and numeric limits, never a URL, header value, request path, or credential. -/
+private def transportErrorText : TransportError → String
+  | .unsupported detail => s!"unsupported: {detail}"
+  | .failed detail => s!"failed: {detail}"
+  | .protocol failure => s!"protocol: {engineFailureText failure}"
+
 private def transferFailureText : Blob.Transfer.Failure → String
   | .plan _ => "plan failure"
   | .options detail => s!"options failure: {detail}"
   | .io detail => s!"io failure: {detail}"
-  | .transport _ => "transport failure"
+  | .transport cause => s!"transport failure: {transportErrorText cause}"
+  | .object (.transport cause) => s!"object transport failure: {transportErrorText cause}"
   | .object _ => "object failure"
   | .cancelled => "cancelled"
 
@@ -175,7 +237,7 @@ private def downloadFailureText : Blob.Transfer.Leanin.DownloadFailure → Strin
 
 private def objectFailureText : Blob.S3.Object.Failure → String
   | .unsupported _ => "object unsupported"
-  | .transport _ => "object transport failure"
+  | .transport cause => s!"object transport failure: {transportErrorText cause}"
   | .build detail => s!"object request failure: {detail}"
   | .sign detail => s!"object sign failure: {detail}"
   | .decode _ => "object response decode failure"
@@ -328,12 +390,20 @@ private def leaninClient (config : BenchmarkConfig) :
         secretAccessKey := config.secretKey }
     clock := fun _ => nowTimestamp }
 
-/-- The pooled LeanIn transport configuration for the benchmark: HTTP/1.1 with the benchmark's
-configured concurrency as the per-worker HTTP/1.1 connection limit, so download range capacity and
-multipart part concurrency keep their configured breadth under the per-worker connection cap. -/
+private def protocolPreference (protocol : String) : Http.Protocol.Preference :=
+  match protocol with
+  | "http2" => .http2
+  | "negotiate" => .negotiate
+  | _ => .http1
+
+/-- The pooled LeanIn transport configuration for the benchmark: the selected protocol
+preference, the configured body-retention setting, and the benchmark's configured concurrency as
+the per-worker HTTP/1.1 connection limit, so download range capacity and multipart part
+concurrency keep their configured breadth under the per-worker connection cap. -/
 private def leaninPoolConfig (config : BenchmarkConfig) :
     Blob.Transport.Leanin.Pooled.Config :=
-  { protocol := .http1
+  { protocol := protocolPreference config.protocol
+    retainBody := config.retain
     connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000
     maxConnections := config.concurrency }
 
@@ -609,8 +679,13 @@ private def buildRow (config : BenchmarkConfig) (times : Array Nat) : IO String 
   let bytesTotal := config.bytes * config.iterations
   let throughput :=
     fixed3 ((bytesTotal * 1_000_000_000 * 1000) / (1048576 * wallNs))
+  let rowProtocol := if config.mode == "std" then "std" else config.protocol
+  let rowRetain :=
+    if config.mode == "std" then "std"
+    else if config.retain then "true"
+    else "false"
   pure
-    s!"BENCHMARK route={routeName config} mode={config.mode} direction={config.direction} bytes={config.bytes} iterations={config.iterations} bytes_total={bytesTotal} wall_ns={wallNs} wall_ms={msOfNs wallNs} throughput_mib_s={throughput} latency_min_ms={msOfNs minNs} latency_median_ms={msOfNs medianNs} latency_max_ms={msOfNs maxNs} cpu_user_ms=@CPU_USER_MS@ cpu_sys_ms=@CPU_SYS_MS@ peak_rss_kib=@PEAK_RSS_KIB@ verified=PASS status=PASS"
+    s!"BENCHMARK route={routeName config} mode={config.mode} direction={config.direction} bytes={config.bytes} iterations={config.iterations} bytes_total={bytesTotal} wall_ns={wallNs} wall_ms={msOfNs wallNs} throughput_mib_s={throughput} latency_min_ms={msOfNs minNs} latency_median_ms={msOfNs medianNs} latency_max_ms={msOfNs maxNs} cpu_user_ms=@CPU_USER_MS@ cpu_sys_ms=@CPU_SYS_MS@ peak_rss_kib=@PEAK_RSS_KIB@ verified=PASS status=PASS protocol={rowProtocol} retain={rowRetain}"
 
 private def runBenchmark (config : BenchmarkConfig) : IO (Array Nat) := do
   IO.FS.createDirAll config.workDir

@@ -66,9 +66,11 @@ runtime.
   Retention is a feature fact, not an operation this client issues.
 - The blob transport routes default to HTTP/1.1. The pooled LeanIn route passes an explicit
   `Pooled.Config.protocol` to `TransportLeanin.Client`: `.http2` serves buffered responses and
-  refuses non-retaining streaming typed before any request byte. H2 large-body non-retaining
-  streaming remains pending upstream follow-up #240, so HTTP/1.1 is the large-body default. TLS
-  post-handshake authentication is not used yet.
+  retaining streaming, and refuses non-retaining streaming typed before any request byte.
+  `Pooled.Config.retainBody` defaults to `false`; `true` retains the response body, permits the
+  explicit HTTP/2 retaining streaming path, and bounds the retained body by the stream bound. H2
+  large-body non-retaining streaming remains pending upstream follow-up #240, so HTTP/1.1 is the
+  large-body default. TLS post-handshake authentication is not used yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
   provider credentials.
 
@@ -127,13 +129,16 @@ failures, and completes or aborts with typed failures. See `docs/transfer-leanin
 `docs/transfer-leanin-download.md`, `docs/transfer-leanin-upload.md`, and
 `packages/transfer-leanin/README.md`.
 
-Both transfer routes run over the pooled LeanIn HTTP/1.1 transport below. Each transfer call runs
-from an unpinned task over a `Pooled` built with `Pooled.create` on a caller-owned executor whose
-carriers the caller starts and keeps running; the pooled transport selects a worker lane per
-operation, so neither route needs an owner-thread driver or a particular worker. Download takes
-`(pooled, env, request)` and bounds active ranges to `min options.concurrency (max 1
-(workerCount * maxConnections))`; multipart upload spawns `IO.asTask` part workers that each call
-`runPooled`. The transfer checks are part of the repository gate and can also be run directly:
+Both transfer routes run over the pooled LeanIn transport below, whose `Pooled.Config.protocol`
+defaults to `.http1`. Each transfer call runs from an unpinned task over a `Pooled` built with
+`Pooled.create` on a caller-owned executor whose carriers the caller starts and keeps running;
+the pooled transport selects a worker lane per operation, so neither route needs an owner-thread
+driver or a particular worker. Download takes `(pooled, env, request)` and bounds active ranges to
+`min options.concurrency (max 1 (workerCount * maxConnections))`; multipart upload spawns
+`IO.asTask` part workers that each call `runPooled`. Download range streaming uses
+`Pooled.Config.retainBody` (default `false`); uploads are buffered, so `retainBody` does not
+affect upload bodies. The transfer checks are part of the repository gate and can also be run
+directly:
 
 ```bash
 nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
@@ -145,13 +150,14 @@ exports a pooled route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`
 `Pooled.Config`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`, `Pooled.maxConnections`)
 backed by the multi-worker `TransportLeanin.Client`. The caller owns the executor and starts its
 carriers; operations choose a worker lane round-robin, buffered responses use `Client.run`,
-streaming uses `Client.openStream` with HTTP/1.1 non-retaining `.streaming`
-(`StreamOptions.retainBody := false`), and `Pooled.close` drains and closes the client from an
-unpinned caller with no idle-eviction sweep. `Pooled.Config.protocol` defaults to `.http1`;
-explicit `.http2` is buffered-only and refuses non-retaining streaming typed. H2 large-body
-non-retaining streaming remains pending upstream follow-up #240. See
-`packages/transport-leanin/README.md` for the pooled API, configuration, error mapping, stop
-limits, and checks.
+streaming uses `Client.openStream` with `.streaming` and `StreamOptions.retainBody :=
+Pooled.Config.retainBody` (default `false`, non-retaining; `true` retains the response body,
+permits explicit HTTP/2 retaining streaming, and is bounded by the stream bound), and
+`Pooled.close` drains and closes the client from an unpinned caller with no idle-eviction sweep.
+`Pooled.Config.protocol` defaults to `.http1`; explicit `.http2` serves buffered responses and
+retaining streaming and refuses non-retaining streaming typed. H2 large-body non-retaining
+streaming remains pending upstream follow-up #240. See `packages/transport-leanin/README.md` for
+the pooled API, configuration, error mapping, stop limits, and checks.
 
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
 the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,
@@ -215,15 +221,21 @@ nix develop path:$PWD -c tests/benchmark/run.sh
 ```
 
 The default run is loopback-only and uses no cloud endpoint or ambient credential. `BENCHMARK_*`
-variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes, and
-directions. The GCS lane is a manual, explicitly gated comparison exercise: set
-`BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`, `BENCHMARK_GCS_ACCESS_KEY`, and
+variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes,
+directions, and the LeanIn protocol/body-retention settings (`BENCHMARK_PROTOCOL` default `http1`
+accepting `http1`, `http2`, or `negotiate`; `BENCHMARK_RETAIN` default `0` accepting `0` or `1`).
+LeanIn rows bind `protocol=` and `retain=` to the invocation, while std rows carry
+`protocol=std retain=std`. `docs/benchmark.md` records the observed paired HTTP/1.1 non-retaining
+and retained loopback rows and the cleartext HTTP/2 loopback observations and limitations; those
+rows are report-only, not thresholds. The GCS lane is a manual, explicitly gated comparison
+exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`, `BENCHMARK_GCS_ACCESS_KEY`, and
 `BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`, default
-`https://storage.googleapis.com`). The default run and the repository gate never contact GCS, and
-no provider result is claimed unless an operator runs the lane and records the observed rows.
+`https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` forwarded in
+the clean client environment. The default run and the repository gate never contact GCS, and no
+provider result is claimed unless an operator runs the lane and records the observed rows.
 The repository gate runs a small loopback benchmark smoke. See `docs/benchmark.md` for the row
-schema, measurement method, configuration defaults, GCS gating, limitations, and the optional
-comparison matrix for rclone, s5cmd, the AWS CLI, and gcloud storage.
+schema, measurement method, configuration defaults, recorded results, GCS gating, limitations,
+and the optional comparison matrix for rclone, s5cmd, the AWS CLI, and gcloud storage.
 
 ## Use
 

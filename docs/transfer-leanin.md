@@ -5,8 +5,10 @@ helpers over LeanIn's asynchronous filesystem surface (`LeanIn.FS.File` and
 `LeanIn.FS.Namespace`), plus the file-backed download and upload routes. The Common helpers reuse
 the root package's `Blob.Transfer` failure and options model and add no transport, pool, clock,
 thread, or orchestration of their own; the `Download` submodule adds parallel ranged download over
-the pooled LeanIn HTTP/1.1 transport, and the `Upload` submodule adds the file-backed upload route
-over the same transport.
+the pooled LeanIn transport (whose default `Pooled.Config.protocol` preference is `.http1` and
+whose `Pooled.Config.retainBody` defaults to `false`), and the `Upload` submodule adds the
+file-backed upload route over the same transport. Uploads are buffered, so `retainBody` affects
+download range streaming only.
 
 ## Import and namespace
 
@@ -128,8 +130,9 @@ failure mapping, limitations, and checks.
 - `download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)` validates
   `Blob.Transfer.DownloadOptions`, discovers the object length from `declaredLength` or one signed
   `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range with a signed inclusive
-  `Range` `GET` over the pooled HTTP/1.1 transport, writes each piece at its offset through
-  `Common.writeAllAt`, and commits the temporary file through `Common.commitRename`.
+  `Range` `GET` over the pooled LeanIn transport (default protocol preference `.http1`; range
+  streaming uses `Pooled.Config.retainBody`, default `false`), writes each piece at its offset
+  through `Common.writeAllAt`, and commits the temporary file through `Common.commitRename`.
 - Transport operations run through `runPooled` on pooled worker lanes; file actions run on a
   private file executor with the caller's `FileEnv` pool and hooks. Active ranges are capped at
   `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`. It reports

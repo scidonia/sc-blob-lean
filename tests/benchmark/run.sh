@@ -26,6 +26,8 @@
 #   BENCHMARK_MULTIPART_THRESHOLD=4194304  upload single-PUT threshold
 #   BENCHMARK_MODES=std,leanin          comma-separated modes
 #   BENCHMARK_DIRECTIONS=download,upload  comma-separated directions
+#   BENCHMARK_PROTOCOL=http1|http2|negotiate  LeanIn protocol preference (default http1)
+#   BENCHMARK_RETAIN=0|1                 body retention (default 0; row retain=true|false)
 # GCS lane only (the default lane ignores these):
 #   BENCHMARK_GCS=1                     select the GCS lane
 #   BENCHMARK_GCS_BUCKET=<bucket>       required with BENCHMARK_GCS=1
@@ -125,6 +127,9 @@ max_attempts=${BENCHMARK_MAX_ATTEMPTS:-3}
 multipart_threshold=${BENCHMARK_MULTIPART_THRESHOLD:-4194304}
 modes=${BENCHMARK_MODES:-std,leanin}
 directions=${BENCHMARK_DIRECTIONS:-download,upload}
+protocol=${BENCHMARK_PROTOCOL:-http1}
+retain=${BENCHMARK_RETAIN:-0}
+retain_bool=false
 
 # The GCS lane is reachable only through the explicit BENCHMARK_GCS=1 opt-in. Required inputs
 # are checked here, before any build, RustFS resolution, server start, or network contact.
@@ -165,6 +170,18 @@ require_uint BENCHMARK_CONCURRENCY "$concurrency" positive
 require_uint BENCHMARK_PART_SIZE "$part_size" positive
 require_uint BENCHMARK_MAX_ATTEMPTS "$max_attempts" positive
 require_uint BENCHMARK_MULTIPART_THRESHOLD "$multipart_threshold" nonnegative
+
+case "$protocol" in
+  http1 | http2 | negotiate) ;;
+  *) fail "config.BENCHMARK_PROTOCOL reason=BENCHMARK_PROTOCOL must be http1, http2, or negotiate, got '$protocol'" ;;
+esac
+case "$retain" in
+  0 | 1) ;;
+  *) fail "config.BENCHMARK_RETAIN reason=BENCHMARK_RETAIN must be 0 or 1, got '$retain'" ;;
+esac
+if [ "$retain" = "1" ]; then
+  retain_bool=true
+fi
 
 IFS=',' read -r -a mode_list <<< "$modes"
 IFS=',' read -r -a direction_list <<< "$directions"
@@ -350,7 +367,7 @@ assert_row() {
   local required
   for required in route mode direction bytes iterations bytes_total wall_ns wall_ms \
       throughput_mib_s latency_min_ms latency_median_ms latency_max_ms cpu_user_ms \
-      cpu_sys_ms peak_rss_kib verified status; do
+      cpu_sys_ms peak_rss_kib verified status protocol retain; do
     if [ -z "${fields[$required]+x}" ] || [ -z "${fields[$required]}" ]; then
       fail "row.$expected_mode.$expected_direction reason=missing field '$required'"
     fi
@@ -375,6 +392,19 @@ assert_row() {
     fail "row.$expected_mode.$expected_direction reason=status '${fields[status]}' is not PASS"
   [ "${fields[verified]}" = "PASS" ] ||
     fail "row.$expected_mode.$expected_direction reason=verified '${fields[verified]}' is not PASS"
+
+  local expected_protocol expected_retain
+  if [ "$expected_mode" = "std" ]; then
+    expected_protocol="std"
+    expected_retain="std"
+  else
+    expected_protocol=$protocol
+    expected_retain=$retain_bool
+  fi
+  [ "${fields[protocol]}" = "$expected_protocol" ] ||
+    fail "row.$expected_mode.$expected_direction reason=protocol '${fields[protocol]}' does not match '$expected_protocol'"
+  [ "${fields[retain]}" = "$expected_retain" ] ||
+    fail "row.$expected_mode.$expected_direction reason=retain '${fields[retain]}' does not match '$expected_retain'"
 
   local expected_bytes_total=$(( bytes * iterations ))
   [ "${fields[bytes]}" = "$bytes" ] ||
@@ -444,6 +474,8 @@ for mode in "${mode_list[@]}"; do
       "BENCHMARK_PART_SIZE=$part_size"
       "BENCHMARK_MAX_ATTEMPTS=$max_attempts"
       "BENCHMARK_MULTIPART_THRESHOLD=$multipart_threshold"
+      "BENCHMARK_PROTOCOL=$protocol"
+      "BENCHMARK_RETAIN=$retain"
       "BENCHMARK_WORK_DIR=$work_dir")
     if [ -n "${PATH:-}" ]; then
       client_env+=("PATH=$PATH")

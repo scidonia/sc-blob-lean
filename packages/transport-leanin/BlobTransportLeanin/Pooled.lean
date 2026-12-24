@@ -17,11 +17,14 @@
   never on a lane of the pooled executor, which is refused typed rather than blocked. `buffered`
   dispatches through `Client.run`, so the configured `Pooled.Config.maxBodyBytes` bounds the
   assembled response and the client sends one request with no automatic retry or redirect
-  following. `streaming` dispatches through `Client.openStream` with a non-retaining `.streaming`
-  request: the response head arrives before any body piece, `next` yields non-empty data pieces
-  and trailer sections in wire order and `none` at completion, and `close` cancels the handle on
-  the opening worker lane, which closes an abandoned carrier and lets a normally drained stream
-  return its carrier to its pool for reuse.
+  following. `streaming` dispatches through `Client.openStream` with a `.streaming` request and
+  `StreamOptions.retainBody := Pooled.Config.retainBody`. With the default `retainBody := false`
+  the stream is non-retaining: the response head arrives before any body piece, `next` yields
+  non-empty data pieces and trailer sections in wire order and `none` at completion, and `close`
+  cancels the handle on the opening worker lane, which closes an abandoned carrier and lets a
+  normally drained stream return its carrier to its pool for reuse. With `retainBody := true` the
+  engine retains the response body, which permits the explicit HTTP/2 retaining streaming path and
+  bounds the retained body by the configured stream bound.
 
   The pooled transport honors the caller's `Controls.stop` task returned by the controls factory.
   An already-signalled stop (token set or join cell resolved) is refused typed as `.protocol
@@ -32,13 +35,14 @@
   per-call cancel handle to preempt it mid-exchange.
 
   Upstream's non-retaining policy counts delivered body octets against the stream's
-  `maxBodyBytes` even when it retains none, so streaming uses a documented practical counting cap
-  (`streamingBodyBound`, `2^63 - 1`) rather than `Pooled.Config.maxBodyBytes`; a streamed body
-  larger than that cap is refused typed as `.protocol (.wire (.bodyTooLarge limit))`. The
-  buffered configuration still bounds `Client.run` responses. HTTP/1.1 is the default protocol
-  preference; explicit HTTP/2 serves buffered responses but refuses non-retaining streaming typed
-  before any request byte. Header, URL, path, and credential material is never interpolated into a
-  mapped failure detail.
+  `maxBodyBytes` even when it retains none, and a retaining stream bounds its retained body by the
+  same option, so streaming uses a documented practical counting cap (`streamingBodyBound`,
+  `2^63 - 1`) rather than `Pooled.Config.maxBodyBytes`; a streamed body larger than that cap is
+  refused typed as `.protocol (.wire (.bodyTooLarge limit))`. The buffered configuration still
+  bounds `Client.run` responses. HTTP/1.1 is the default protocol preference; explicit HTTP/2
+  serves buffered responses and retaining streaming, while non-retaining streaming over HTTP/2 is
+  refused typed before any request byte. Header, URL, path, and credential material is never
+  interpolated into a mapped failure detail.
 
   There is no idle-eviction sweep: `TransportLeanin.Client` and its HTTP/1.1 pool expose no
   whole-pool idle-expiry pass, so no `sweep` operation exists and none is faked.
@@ -174,9 +178,12 @@ namespace Pooled
 /-- Connection, bounds, and client configuration for a pooled multi-worker LeanIn transport. The
 protocol preference defaults to HTTP/1.1. `maxBodyBytes` bounds buffered `Client.run` responses;
 streaming uses a separate practical counting cap because the non-retaining policy counts delivered
-octets. `maxConnections` is the per-worker HTTP/1.1 connection limit, `pendingLimit` bounds each
-worker and destination's pending queue, and `drainDeadlineMs` bounds `Pooled.close`'s drain.
-`pool` is an optional caller-owned shared `OriginPool`; its executor and lifetime must match. -/
+octets. `retainBody` defaults to `false`, so streaming is non-retaining; `true` makes the engine
+retain the response body, permitting the explicit HTTP/2 retaining streaming path and bounding the
+retained body by the configured stream bound. `maxConnections` is the per-worker HTTP/1.1
+connection limit, `pendingLimit` bounds each worker and destination's pending queue, and
+`drainDeadlineMs` bounds `Pooled.close`'s drain. `pool` is an optional caller-owned shared
+`OriginPool`; its executor and lifetime must match. -/
 structure Config where
   /-- Protocol preference consulted by the client. Defaults to HTTP/1.1. -/
   protocol : Http.Protocol.Preference := .http1
@@ -193,6 +200,10 @@ structure Config where
   resolver : LeanIn.Net.Resolver := LeanIn.Net.Resolver.default
   /-- Whole-response body bound for buffered `Client.run` responses. -/
   maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes
+  /-- Whether the engine retains a streamed response body. `false` (the default) streams without
+  retaining; `true` retains the body, permitting the explicit HTTP/2 retaining streaming path and
+  bounding the retained body by the configured stream bound. -/
+  retainBody : Bool := false
   /-- The most HTTP/1.1 connections one worker opens per destination. -/
   maxConnections : Nat := 1
   /-- The bounded pending queue length per worker and destination. -/
@@ -377,10 +388,11 @@ private def runLaneIO {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap) 
       | some outcome => pure outcome
       | none => pure (.error (IO.userError "the pinned owner lane did not settle"))
 
-/-- The practical counting cap for non-retaining streaming. Upstream's non-retaining policy counts
-every delivered octet against `maxBodyBytes` even without retaining it, and `StreamOptions` has no
-unbounded choice; `2^63 - 1` keeps the buffered `Pooled.Config.maxBodyBytes` bound from rejecting a
-large streamed body. A body larger than this finite cap is refused typed. -/
+/-- The practical counting cap for streaming. Upstream's non-retaining policy counts every
+delivered octet against `maxBodyBytes` even without retaining it, and a retaining stream bounds its
+retained body by the same option; `StreamOptions` has no unbounded choice, so `2^63 - 1` keeps the
+buffered `Pooled.Config.maxBodyBytes` bound from rejecting a large streamed body. A body larger
+than this finite cap is refused typed. -/
 private def streamingBodyBound : Nat := 9223372036854775807
 
 /-- Whether the caller-supplied stop task has fired, reading its token flag and its completion cell
@@ -475,14 +487,14 @@ private def firstEventFailure : Http.Session.StreamEvent → String
   | .message _ => "the response stream delivered a message payload before its response head"
   | .end => "the response stream ended without a response head"
 
-/-- Open one non-retaining `.streaming` response and consume its first event, requiring the
-response head. An already-signalled caller stop refuses before any request byte, and a stop that
-fires after the handle exists cancels it on its owner lane and reports `.protocol .cancelled`. A
-stop that wins the head pull is handled by `nextWithStop`; on any failure or non-head event the
-handle is cancelled best-effort. -/
+/-- Open one `.streaming` response according to `retainBody` and consume its first event,
+requiring the response head. An already-signalled caller stop refuses before any request byte, and
+a stop that fires after the handle exists cancels it on its owner lane and reports
+`.protocol .cancelled`. A stop that wins the head pull is handled by `nextWithStop`; on any failure
+or non-head event the handle is cancelled best-effort. -/
 private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
     (client : TransportLeanin.Client.Client) (request : Http.Request)
-    (stop : LeanIn.Task.Task Unit) :
+    (stop : LeanIn.Task.Task Unit) (retainBody : Bool) :
     LeanIn.Task.Async
       (Except TransportError
         (TransportLeanin.Client.StreamHandle × Http.StreamResponse)) := do
@@ -492,7 +504,7 @@ private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker 
     let options : Http.Session.StreamOptions :=
       { followRedirects := false
         maxBodyBytes := some streamingBodyBound
-        retainBody := false }
+        retainBody := retainBody }
     match ← TransportLeanin.Client.Client.openStream client request .streaming options with
     | .error failure => pure (.error (streamPolicyErrorOf failure))
     | .ok handle =>
@@ -599,8 +611,8 @@ private def streamClose (impl : PooledImpl) (worker : Nat)
           let _ ← runLaneIO e worker action
           pure ()
 
-/-- Open one non-retaining streaming response on a round-robin worker lane and bind its handle to
-that opening worker for every later operation. -/
+/-- Open one streaming response on a round-robin worker lane using the pooled configuration's
+retention setting and bind its handle to that opening worker for every later operation. -/
 private def streamingPooled (pooled : Pooled) (request : Http.Request) :
     IO (Except TransportError (Blob.Stream PooledM)) := do
   let impl := pooled.impl
@@ -618,7 +630,8 @@ private def streamingPooled (pooled : Pooled) (request : Http.Request) :
             else do
               let worker ← chooseWorker impl
               match ← runLaneIO e worker
-                  (openStreaming e worker impl.client request controls.stop) with
+                  (openStreaming e worker impl.client request controls.stop
+                    impl.config.retainBody) with
               | .error _ =>
                   pure (.error
                     (.failed "the pooled transport worker lane refused or failed the stream open"))
@@ -630,7 +643,8 @@ private def streamingPooled (pooled : Pooled) (request : Http.Request) :
                       close := fun _ => streamClose impl worker handle })
 
 /-- The pooled capability. `buffered` runs one request through `Client.run` under the configured
-body bound; `streaming` opens one non-retaining stream and maps its head, pieces, and completion. -/
+body bound; `streaming` opens one stream with the configured retention setting and maps its head,
+pieces, and completion. -/
 instance : Blob.Transport PooledM where
   buffered request := fun pooled => bufferedPooled pooled request
   streaming request := fun pooled => streamingPooled pooled request

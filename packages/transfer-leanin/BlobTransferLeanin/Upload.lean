@@ -3,8 +3,10 @@
 
   `planUpload` chooses a single streaming `PUT` at or below `UploadOptions.multipartThreshold`
   (including a zero-length file) and a multipart plan above it (or for every positive length when
-  the threshold is zero). `uploadFile` runs the chosen route through the pooled LeanIn HTTP/1.1
-  transport: it opens the source once through `openUploadSource`, reads its size positionally, and
+  the threshold is zero). `uploadFile` runs the chosen route through the pooled LeanIn transport
+  (whose default `Pooled.Config.protocol` preference is `.http1`; uploads are buffered, so
+  `Pooled.Config.retainBody` does not affect them): it opens the source once through
+  `openUploadSource`, reads its size positionally, and
   streams either the whole file or each part from that one opaque `LeanIn.FS.File` handle through
   an `Http.BodySource` whose declared length is exact. Each source cursor reads at most 1 MiB at a
   time from the part's offset, so a part is never materialized whole; a fresh cursor starts at the
@@ -397,7 +399,9 @@ private def closeAndFinish {α : Type} (file : LeanIn.FS.File)
       | .ok _ => pure (.error (failureOfFs error))
       | .error failure => pure (.error failure)
 
-/-- Upload the local file at `source` to `object` through the pooled LeanIn HTTP/1.1 transport.
+/-- Upload the local file at `source` to `object` through the pooled LeanIn transport (whose default
+`Pooled.Config.protocol` preference is `.http1`; uploads are buffered and unaffected by
+`Pooled.Config.retainBody`).
 Runs in `PooledM` with the caller's signed client and `FileEnv` (caller-owned `BlockingPool` and
 `Hooks`). Every transport operation runs through `runPooled` on a pooled worker lane selected per
 operation, so no caller computes or drives a worker lane; run it from an unpinned task. The

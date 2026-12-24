@@ -1,9 +1,10 @@
 # LeanIn parallel range download
 
 `BlobTransferLeanin.Download` is the LeanIn download module: it fetches one S3-compatible object
-through the pooled HTTP/1.1 transport and writes it to a local file by concurrent ranged `GET`s.
-It builds on the range plan and shared transfer types in `Blob.Transfer`, the positional file
-helpers in `BlobTransferLeanin.Common`, and the pooled transport in `BlobTransportLeanin`.
+through the pooled LeanIn transport (whose default `Pooled.Config.protocol` preference is `.http1`)
+and writes it to a local file by concurrent ranged `GET`s. It builds on the range plan and shared
+transfer types in `Blob.Transfer`, the positional file helpers in `BlobTransferLeanin.Common`, and
+the pooled transport in `BlobTransportLeanin`.
 
 Import the submodule directly; the `BlobTransferLeanin` root module exports only
 `BlobTransferLeanin.Common` and does not re-export `Download`:
@@ -191,11 +192,13 @@ activeRangeLimit remainingRanges` slots by opening each next range in plan order
 its offset, and removes a range only when its stream ends with the exact planned length; a freed
 slot is refilled from the remaining plan immediately.
 
-Memory is bounded by the bound on one carrier read: each active range retains only the single
-piece most recently pulled plus the piece being written, not a whole range or the whole object. The
-plan itself holds range records only. The checks observe at most the active-range cap open range
-exchanges and observe a completed earlier range's bytes in the temporary file while a later range's
-body is still gated.
+With the default non-retaining streaming, memory is bounded by the bound on one carrier read: each
+active range retains only the single piece most recently pulled plus the piece being written, not
+a whole range or the whole object. With `Pooled.Config.retainBody := true`, the engine retains each
+open range's response body, bounded by the stream bound (`streamingBodyBound`), so memory can grow
+with the active range bodies. The plan itself holds range records only. The checks observe at most
+the active-range cap open range exchanges and observe a completed earlier range's bytes in the
+temporary file while a later range's body is still gated.
 
 ## Cancellation
 
@@ -244,12 +247,15 @@ Current limits:
 - **No cross-range consistency check.** No `ETag` or `If-Match` consistency across ranges is
   promised; the result `ETag` comes only from the `HEAD` discovery and is `none` when a length is
   declared.
-- **HTTP/1.1 streaming.** Range bodies use the pooled LeanIn route's non-retaining HTTP/1.1
-  streaming (`StreamOptions.retainBody := false`) across the executor's worker lanes, capped by
-  `Pooled.workerCount * Pooled.maxConnections`; the default `Pooled.Config.protocol` is `.http1`.
-  Explicit `.http2` serves buffered responses only and refuses a non-retaining stream typed before
-  request bytes. H2 large-body non-retaining streaming remains pending upstream follow-up #240;
-  HTTP/1.1 is the large-body default.
+- **HTTP/1.1 default and configurable retention.** Range bodies use the pooled LeanIn route's
+  `.streaming` with `StreamOptions.retainBody := Pooled.Config.retainBody`, which defaults to
+  `false`, across the executor's worker lanes, capped by `Pooled.workerCount *
+  Pooled.maxConnections`; the default `Pooled.Config.protocol` is `.http1`, so the default is
+  non-retaining HTTP/1.1 streaming. Setting `Pooled.Config.retainBody := true` retains each range
+  response body, which permits explicit HTTP/2 retaining streaming; explicit `.http2` with the
+  default non-retaining setting refuses a stream typed before request bytes. H2 large-body
+  non-retaining streaming remains pending upstream follow-up #240; HTTP/1.1 is the large-body
+  default.
 - **Stop preemption limits.** Caller `Controls.stop` is honored before dispatch and for streaming
   head and `next` pulls, but an in-flight buffered `Client.run` exchange and the interval after
   `Client.openStream` is entered before a `StreamHandle` exists are not preempted by caller stop.

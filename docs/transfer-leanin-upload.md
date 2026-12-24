@@ -2,9 +2,11 @@
 
 `BlobTransferLeanin.Upload` is the file-backed upload route of the `blob-transfer-leanin`
 package, in namespace `Blob.Transfer.Leanin`. It uploads a local file at a string path over the
-pooled LeanIn HTTP/1.1 transport (`Blob.Transport.Leanin.PooledM`), choosing between a single
-streaming `PUT` and a multipart upload from a declared plan, and streams each part's bytes
-positionally from one `LeanIn.FS.File` handle through a bounded-chunk `Http.BodySource`.
+pooled LeanIn transport (`Blob.Transport.Leanin.PooledM`), whose default `Pooled.Config.protocol`
+preference is `.http1`, choosing between a single streaming `PUT` and a multipart upload from a
+declared plan, and streams each part's bytes positionally from one `LeanIn.FS.File` handle through
+a bounded-chunk `Http.BodySource`. Uploads are buffered, so `Pooled.Config.retainBody` does not
+affect upload bodies.
 
 ## Import and namespace
 
@@ -26,7 +28,7 @@ The module exposes:
 | --- | --- | --- |
 | `UploadPlan` | `inductive`: `single (length : Nat)` or `multipart (plan : Blob.S3.Multipart.Plan)` | The upload mode chosen from a declared byte length and the shared upload options. |
 | `planUpload` | `Nat → Blob.Transfer.UploadOptions → Except Blob.Transfer.Failure UploadPlan` | Pure planning: validate the options, then select single or multipart. |
-| `uploadFile` | `Blob.Client Blob.Transport.Leanin.PooledM → FileEnv → Blob.S3.ObjectRef → String → (options : Blob.Transfer.UploadOptions := {}) → PooledM (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)` | Upload the local file at the source path to the object through the pooled HTTP/1.1 transport. |
+| `uploadFile` | `Blob.Client Blob.Transport.Leanin.PooledM → FileEnv → Blob.S3.ObjectRef → String → (options : Blob.Transfer.UploadOptions := {}) → PooledM (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)` | Upload the local file at the source path to the object through the pooled LeanIn transport (default protocol preference `.http1`). |
 
 `UploadPlan` derives `Repr`, `BEq`, and `DecidableEq`.
 
