@@ -98,6 +98,15 @@ runtime.
 - **Typed failures**: transport, build, signing, decode, service, and unsupported-operation
   failures stay distinguishable; a capability check refuses before a request is sent.
 
+## Transfer planning
+
+`Blob.Transfer` is the runtime-free module that plans a declared byte length into contiguous,
+non-overlapping ranges with a shorter final range, and defines the shared download and upload
+options, results, and typed failures used by the transfer modes. A zero chunk size is refused as
+a typed `PlanError.chunkSizeZero`, a zero input length plans an empty range list, and the plan
+invariants are kernel-checked. See `docs/transfer-plan.md` for the API, algorithm, and proven
+theorem, and `tests/transfer-plan/run.sh` for the checks.
+
 ## Build
 
 Every command runs through the flake; no activated shell is needed.
