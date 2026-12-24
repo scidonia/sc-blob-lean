@@ -115,8 +115,22 @@ theorem, and `tests/transfer-plan/run.sh` for the checks.
 import root `BlobTransferLeanin` (namespace `Blob.Transfer.Leanin`). It provides `FileEnv` and
 `FileM` with shared helpers over `LeanIn.FS.File` — `failureOfFs`, `openDownloadTemp`,
 `openUploadSource`, `writeAllAt`, `readExactAt`, and `commitRename` — reusing the `Blob.Transfer`
-failure model. Download and Upload are not implemented yet; they arrive as later submodules. See
-`docs/transfer-leanin.md` and `packages/transfer-leanin/README.md`.
+failure model. Upload is implemented in `BlobTransferLeanin.Upload`: consumers import that
+submodule directly (the root module does not re-export it). It plans a single streaming `PUT` or
+a multipart upload from `UploadOptions`, streams file bytes positionally through a bounded-chunk
+`Http.BodySource`, uploads parts concurrently with bounded memory, retries retryable part
+failures, and completes or aborts with typed failures. Download remains a later submodule. See
+`docs/transfer-leanin.md`, `docs/transfer-leanin-upload.md`, and
+`packages/transfer-leanin/README.md`.
+
+The upload route runs over the pooled LeanIn HTTP/1.1 transport below. A single `PUT` may use an
+owner-local `Pooled.create` pool; every multipart upload requires `Pooled.createShared` with the
+owner thread driving worker 0 and the carrier loop. Upload checks are separate from the
+repository gate:
+
+```bash
+nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
+```
 
 The LeanIn transport adapter (`packages/transport-leanin`, import `BlobTransportLeanin`) also
 exports a pooled HTTP/1.1 route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`,
@@ -125,8 +139,9 @@ steps run on worker 0's pinned lane of the caller-supplied executor; at the pinn
 `v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is tracked by `sc-http-lean` issue #237.
 See `packages/transport-leanin/README.md` for the pooled API, preconditions, and checks.
 
-The transfer package check and the pooled loopback suite are not yet part of the repository gate;
-run them with `nix develop path:$PWD -c packages/transfer-leanin/check/run.sh` and
+The transfer package check, the upload suite, and the pooled loopback suite are not yet part of
+the repository gate; run them with `nix develop path:$PWD -c packages/transfer-leanin/check/run.sh`,
+`nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh`, and
 `nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh`.
 
 ## Standalone Std file transfers

@@ -1,0 +1,431 @@
+/-
+  File-backed uploads in the `Blob.Transfer.Leanin` namespace.
+
+  `planUpload` chooses a single streaming `PUT` at or below `UploadOptions.multipartThreshold`
+  (including a zero-length file) and a multipart plan above it (or for every positive length when
+  the threshold is zero). `uploadFile` runs the chosen route through the pooled LeanIn HTTP/1.1
+  transport: it opens the source once through `openUploadSource`, reads its size positionally, and
+  streams either the whole file or each part from that one opaque `LeanIn.FS.File` handle through
+  an `Http.BodySource` whose declared length is exact. Each source cursor reads at most 1 MiB at a
+  time from the part's offset, so a part is never materialized whole; a fresh cursor starts at the
+  same offset for every retry.
+
+  Parts are uploaded concurrently with at most `options.concurrency` part attempts in flight, read
+  from the plan in ascending part-number order. A part attempt that fails with a retryable transport
+  failure (not cancellation) or a retryable/throttled service response is retried up to
+  `options.maxAttempts` total attempts; option refusals, local file errors, cancellation, and
+  non-retryable failures are returned at once. A failure stops new parts from being scheduled, waits
+  for in-flight attempts to settle, aborts the multipart upload once, and returns the original typed
+  failure; abort is cleanup, so a failed abort does not replace that cause. Completion is sent only
+  after every part succeeded, in plan order with the received ETags, and a completion failure is
+  returned without an abort because completion may already have taken effect.
+
+  ## Runtime and concurrency precondition
+
+  `uploadFile` runs in `Blob.Transport.Leanin.PooledM` and creates no clock, client, transport, or
+  blocking pool; the caller supplies the signed `Blob.Client PooledM`, the `FileEnv`, and the
+  `Pooled` value. The single streaming `PUT` and multipart create/complete/abort run inline on the
+  calling thread, so a single-route upload may use an owner-local `Pooled.create` pool when the
+  caller runs the action on that pool's owner thread. The multipart route always spawns its
+  `options.concurrency`-bounded part workers as `IO.asTask` tasks, even when
+  `options.concurrency == 1`; those workers own no carrier loop, so every multipart upload requires
+  a pool built with `Pooled.createShared`, with the application's owner thread driving worker 0 and
+  the carrier loop while the workers dispatch to worker 0's pinned lane. With an owner-local
+  `Pooled.create` pool, multipart part attempts are refused by the shared transport's owner-thread
+  check and surface as a typed transport/object failure. `uploadFile` never drives the carrier loop
+  itself.
+
+  File work (`openUploadSource`, `File.size`, `readExactAt` inside a body cursor's `next`, and
+  `File.close`) runs as `FileM` actions on a private executor owned by that action or cursor, never
+  on the caller's transport executor or carrier loop. The file handle is channeled into the
+  caller-supplied `FileEnv`'s `BlockingPool` and `Hooks`; it is closed on every path.
+
+  ## Failures
+
+  Every refusal is a typed `Blob.Transfer.Failure`: option and multipart-plan refusals are
+  `.options`; file open/size/read/close failures map through `failureOfFs` to `.io` or `.cancelled`;
+  object and multipart failures keep `.transport` (or `.cancelled` for transport cancellation) and
+  `.object`, with undecodable multipart response documents reported as bounded `.object (.build ...)`
+  details. No error text interpolates a source path, credential, URL, upload identifier, header
+  value, or signature. Multipart plan errors that have no `Blob.Transfer.Plan.PlanError` case are
+  reported as `.options` naming the plan condition and its bounded numeric argument.
+-/
+import Blob.Transfer
+import Blob.S3.Multipart
+import Blob.S3.Object
+import Blob.Transport
+import BlobTransportLeanin
+import BlobTransferLeanin.Common
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+import LeanIn.Task.Error
+
+namespace Blob.Transfer.Leanin
+
+open Blob.Transport.Leanin
+
+/-- The upload mode chosen from a declared byte length and the shared upload options. -/
+inductive UploadPlan where
+  | single (length : Nat)
+  | multipart (plan : Blob.S3.Multipart.Plan)
+deriving Repr, BEq, DecidableEq
+
+/-- Bound a plan-error description to its constructor name and numeric argument; the
+`Blob.Transfer.Plan.PlanError` type has no constructor for the multipart plan limits. -/
+private def multipartPlanErrorDetail : Blob.S3.Multipart.PlanError → String
+  | .emptyInput => "multipart plan refused: emptyInput"
+  | .partSizeZero => "multipart plan refused: partSizeZero"
+  | .partSizeTooSmall partSize =>
+      s!"multipart plan refused: partSizeTooSmall {partSize}"
+  | .partTooLarge largestPartSize =>
+      s!"multipart plan refused: partTooLarge {largestPartSize}"
+  | .inputTooLarge inputLength =>
+      s!"multipart plan refused: inputTooLarge {inputLength}"
+  | .tooManyParts count =>
+      s!"multipart plan refused: tooManyParts {count}"
+
+/-- Pure planning: validate options, then select a single streaming `PUT` when
+`length ≤ options.multipartThreshold` (including a zero-length file), otherwise plan parts with
+`Blob.S3.Multipart.plan length options.partSize`. -/
+def planUpload (length : Nat) (options : Blob.Transfer.UploadOptions) :
+    Except Blob.Transfer.Failure UploadPlan := do
+  options.validate
+  if length <= options.multipartThreshold then
+    pure (.single length)
+  else
+    match Blob.S3.Multipart.plan length options.partSize with
+    | .ok plan => pure (.multipart plan)
+    | .error error => throw (.options (multipartPlanErrorDetail error))
+
+/-! ## Failure mapping -/
+
+private def mapTransport (cause : Blob.TransportError) : Blob.Transfer.Failure :=
+  match cause with
+  | .protocol .cancelled => .cancelled
+  | _ => .transport cause
+
+private def mapObjectFailure : Blob.S3.Object.Failure → Blob.Transfer.Failure
+  | .transport cause => mapTransport cause
+  | .unsupported reason => .object (.unsupported reason)
+  | .build detail => .object (.build detail)
+  | .sign detail => .object (.sign detail)
+  | .decode cause => .object (.decode cause)
+  | .service response => .object (.service response)
+
+private def mapMultipartFailure : Blob.S3.Multipart.Failure → Blob.Transfer.Failure
+  | .transport cause => mapTransport cause
+  | .unsupported reason => .object (.unsupported reason)
+  | .build detail => .object (.build detail)
+  | .sign detail => .object (.sign detail)
+  | .service response => .object (.service response)
+  | .decode cause => .object (.decode cause)
+  | .document _ =>
+      .object (.build "multipart response document could not be decoded")
+  | .response detail => .object (.build detail)
+
+private def retryableMultipart : Blob.S3.Multipart.Failure → Bool
+  | .transport cause =>
+      match cause with
+      | .protocol .cancelled => false
+      | _ => true
+  | .service response =>
+      match response.«class» with
+      | .retryable => true
+      | .throttled => true
+      | _ => false
+  | _ => false
+
+private def fsErrorClassText : LeanIn.FS.FsError → String
+  | .cancelled => "file read failed: cancelled"
+  | .closed => "file read failed: handle closed"
+  | .os errno _ => s!"file read failed: os error {errno}"
+  | .runtime _ => "file read failed: runtime"
+
+/-! ## Private file runner and streaming body source -/
+
+private abbrev FileExecutor := LeanIn.Runtime.Executor 256
+
+private def freshFileExecutor : IO FileExecutor :=
+  LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+
+private def runFileWith {α : Type} (executor : FileExecutor) (action : FileM α) :
+    IO (Except LeanIn.FS.FsError α) :=
+  LeanIn.Runtime.runWith executor IO.monoNanosNow (do pure false) action
+
+private def runFile {α : Type} (action : FileM α) :
+    IO (Except LeanIn.FS.FsError α) := do
+  let executor ← freshFileExecutor
+  runFileWith executor action
+
+/-- Largest chunk one source cursor reads at a time, matching the shared helper's per-call
+bound. -/
+private def chunkBytes : Nat := 1048576
+
+/-- A streaming `Http.BodySource` over `length` bytes of `file` starting at `offset`. The declared
+length is exact. Each `openReader` starts a fresh cursor at `offset` with its own private file
+executor, and each `next` reads at most `chunkBytes` positionally. A file read failure is recorded
+in `failureSlot` and reported to the transport as `.error` with a bounded class-only detail. -/
+private def partBodySource (file : LeanIn.FS.File) (offset length : Nat)
+    (failureSlot : Std.Mutex (Option LeanIn.FS.FsError)) : IO Http.BodySource := do
+  pure
+    { length := some length
+      openReader := do
+        let offsetRef ← IO.mkRef offset
+        let remainingRef ← IO.mkRef length
+        let executor ← freshFileExecutor
+        pure
+          { next := do
+              let remaining ← remainingRef.get
+              if remaining == 0 then
+                pure .end
+              else do
+                let current ← offsetRef.get
+                let want := min chunkBytes remaining
+                let outcome ←
+                  runFileWith executor (readExactAt file current.toUInt64 want)
+                match outcome with
+                | .ok bytes =>
+                    let got := bytes.size
+                    if got == 0 || got > remaining then
+                      let error :=
+                        LeanIn.FS.FsError.ioFailure
+                          "upload source read returned an invalid byte count"
+                      failureSlot.atomically do set (some error)
+                      pure (.error "file read failed: invalid byte count")
+                    else
+                      offsetRef.set (current + got)
+                      remainingRef.set (remaining - got)
+                      pure (.piece bytes)
+                | .error error =>
+                    failureSlot.atomically do set (some error)
+                    pure (.error (fsErrorClassText error)) } }
+
+/-! ## Single PUT route -/
+
+private def singleUpload (pooled : Pooled) (client : Blob.Client PooledM)
+    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (length : Nat) :
+    IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
+  let failureSlot ← Std.Mutex.new (none : Option LeanIn.FS.FsError)
+  let source ← partBodySource file 0 length failureSlot
+  let result ←
+    runPooled pooled (Blob.S3.Object.putObject client object (.source source) {})
+  match ← failureSlot.atomically do return (← get) with
+  | some error => pure (.error (failureOfFs error))
+  | none =>
+      match result with
+      | .ok () =>
+          pure (.ok
+            { bytesRead := length
+              partCount := 1
+              etag := none })
+      | .error failure => pure (.error (mapObjectFailure failure))
+
+/-! ## Multipart part route -/
+
+private def uploadPartWithRetry (pooled : Pooled) (client : Blob.Client PooledM)
+    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (uploadId : String)
+    (part : Blob.S3.Multipart.PlannedPart) (options : Blob.Transfer.UploadOptions) :
+    IO (Except Blob.Transfer.Failure String) := do
+  let mut outcome : Option (Except Blob.Transfer.Failure String) := none
+  let mut attempt := 1
+  while attempt <= options.maxAttempts && outcome.isNone do
+    let failureSlot ← Std.Mutex.new (none : Option LeanIn.FS.FsError)
+    let source ← partBodySource file part.offset part.length failureSlot
+    let result ←
+      runPooled pooled
+        (Blob.S3.Multipart.uploadPart client object uploadId part.partNumber
+          (.source source))
+    match ← failureSlot.atomically do return (← get) with
+    | some error =>
+        outcome := some (.error (failureOfFs error))
+    | none =>
+        match result with
+        | .ok etag => outcome := some (.ok etag)
+        | .error failure =>
+            let retryable := retryableMultipart failure
+            if retryable && attempt < options.maxAttempts then
+              pure ()
+            else
+              outcome := some (.error (mapMultipartFailure failure))
+    attempt := attempt + 1
+  pure (outcome.getD (.error (.options "maxAttempts must be positive")))
+
+private structure PartUploadState where
+  nextIndex : Nat
+  results : Array (Option (Nat × String))
+  firstFailure : Option Blob.Transfer.Failure := none
+
+private def uploadParts (pooled : Pooled) (client : Blob.Client PooledM)
+    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (uploadId : String)
+    (plan : Blob.S3.Multipart.Plan) (options : Blob.Transfer.UploadOptions) :
+    IO (Except Blob.Transfer.Failure (Array (Nat × String))) := do
+  let parts := plan.parts
+  let count := parts.size
+  let state ←
+    Std.Mutex.new
+      ({ nextIndex := 0
+         results := Array.replicate count (none : Option (Nat × String)) } :
+        PartUploadState)
+  let worker : IO (Option Blob.Transfer.Failure) := do
+    let mut outcome : Option Blob.Transfer.Failure := none
+    let mut running := true
+    while running do
+      let claim ← state.atomically do
+        let current ← get
+        match current.firstFailure with
+        | some _ => return none
+        | none =>
+            if current.nextIndex < count then
+              let index := current.nextIndex
+              set { current with nextIndex := index + 1 }
+              return some index
+            else
+              return none
+      match claim with
+      | none => running := false
+      | some index =>
+          match parts[index]? with
+          | none =>
+              let missing : Blob.Transfer.Failure :=
+                .io "upload part index out of range"
+              state.atomically do
+                let current ← get
+                match current.firstFailure with
+                | some _ => pure ()
+                | none => set { current with firstFailure := some missing }
+              outcome := some missing
+              running := false
+          | some part =>
+              match ← uploadPartWithRetry pooled client file object uploadId part options with
+              | .ok etag =>
+                  state.atomically do
+                    let current ← get
+                    set
+                      { current with
+                        results :=
+                          current.results.set! index (some (part.partNumber, etag)) }
+              | .error failure =>
+                  state.atomically do
+                    let current ← get
+                    match current.firstFailure with
+                    | some _ => pure ()
+                    | none => set { current with firstFailure := some failure }
+                  outcome := some failure
+                  running := false
+    pure outcome
+  let workerCount := min options.concurrency count
+  let tasks ←
+    (List.range workerCount).mapM fun _ =>
+      IO.asTask worker _root_.Task.Priority.dedicated
+  let outcomes ← tasks.mapM fun task => IO.wait task
+  let mut failure : Option Blob.Transfer.Failure := none
+  for outcome in outcomes do
+    match outcome with
+    | .error _ =>
+        if failure.isNone then
+          failure := some (.io "upload worker failed")
+    | .ok (some failed) =>
+        if failure.isNone then failure := some failed
+    | .ok none => pure ()
+  match failure with
+  | some failed => pure (.error failed)
+  | none =>
+      let final ← state.atomically do return (← get)
+      match final.firstFailure with
+      | some failed => pure (.error failed)
+      | none =>
+          let mut completed : Array (Nat × String) := #[]
+          let mut missing := false
+          for index in List.range count do
+            match final.results[index]? with
+            | some (some entry) => completed := completed.push entry
+            | _ => missing := true
+          if missing then
+            pure (.error (.io "upload part result missing"))
+          else
+            pure (.ok completed)
+
+private def multipartUpload (pooled : Pooled) (client : Blob.Client PooledM)
+    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (length : Nat)
+    (plan : Blob.S3.Multipart.Plan) (options : Blob.Transfer.UploadOptions) :
+    IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
+  match ← runPooled pooled (Blob.S3.Multipart.createMultipartUpload client object) with
+  | .error failure => pure (.error (mapMultipartFailure failure))
+  | .ok uploadId =>
+      match ← uploadParts pooled client file object uploadId plan options with
+      | .error failure =>
+          -- Abort is cleanup: its outcome is discarded so the original typed cause is returned.
+          let _ ←
+            runPooled pooled
+              (Blob.S3.Multipart.abortMultipartUpload client object uploadId)
+          pure (.error failure)
+      | .ok parts =>
+          match ←
+            runPooled pooled
+              (Blob.S3.Multipart.completeMultipartUpload client object uploadId parts) with
+          | .error failure => pure (.error (mapMultipartFailure failure))
+          | .ok () =>
+              pure (.ok
+                { bytesRead := length
+                  partCount := plan.parts.size
+                  etag := none })
+
+/-! ## Entry point -/
+
+private def uploadWithHandle (pooled : Pooled) (client : Blob.Client PooledM)
+    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef)
+    (options : Blob.Transfer.UploadOptions) :
+    IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
+  match ← runFile (LeanIn.FS.File.size file) with
+  | .error error => pure (.error (failureOfFs error))
+  | .ok size =>
+      let length := size.toNat
+      match planUpload length options with
+      | .error failure => pure (.error failure)
+      | .ok selection =>
+          match selection with
+          | .single selectedLength =>
+              singleUpload pooled client file object selectedLength
+          | .multipart plan =>
+              multipartUpload pooled client file object length plan options
+
+private def closeAndFinish {α : Type} (file : LeanIn.FS.File)
+    (result : Except Blob.Transfer.Failure α) :
+    IO (Except Blob.Transfer.Failure α) := do
+  match ← runFile (LeanIn.FS.File.close file) with
+  | .ok () => pure result
+  | .error error =>
+      match result with
+      | .ok _ => pure (.error (failureOfFs error))
+      | .error failure => pure (.error failure)
+
+/-- Upload the local file at `source` to `object` through the pooled LeanIn HTTP/1.1 transport.
+Runs in `PooledM` with the caller's signed client and `FileEnv` (caller-owned `BlockingPool` and
+`Hooks`). The single streaming `PUT` and multipart create/complete/abort run inline on the
+calling thread. Multipart part attempts always run on `IO.asTask` workers even when
+`options.concurrency == 1`, so every multipart upload requires a pool built with
+`Pooled.createShared` and the application's owner thread driving worker 0 and the carrier loop;
+an owner-local `Pooled.create` pool is refused for multipart part attempts. `uploadFile` itself
+never drives the carrier loop. -/
+def uploadFile
+    (client : Blob.Client Blob.Transport.Leanin.PooledM)
+    (env : FileEnv)
+    (object : Blob.S3.ObjectRef)
+    (source : String)
+    (options : Blob.Transfer.UploadOptions := {}) :
+    Blob.Transport.Leanin.PooledM
+      (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := fun pooled => do
+  match options.validate with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match ← runFile (openUploadSource env source) with
+      | .error error => pure (.error (failureOfFs error))
+      | .ok file => do
+          let result ←
+            try
+              uploadWithHandle pooled client file object options
+            catch _ =>
+              pure (.error (.io "upload failed"))
+          closeAndFinish file result
+
+end Blob.Transfer.Leanin
