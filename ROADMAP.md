@@ -18,7 +18,7 @@ precondition pair is refused rather than silently ignored.
 
 ## Current surface
 
-As of the completed H1 streaming/file-transfer milestone (`v0.3.0`):
+As of the completed sc-http-lean v0.28.0 client-adoption milestone (`v0.4.0`):
 
 - Bucket listing, object listing with prefix and continuation, object get/head/put/delete.
 - Multipart uploads with a contiguous part plan.
@@ -81,8 +81,8 @@ non-retaining and retained rows are measured on loopback, explicit HTTP/2 retain
 recorded where the server carries it, and HTTP/2 non-retaining large-body streaming remains an
 upstream follow-up (#240) recorded rather than assumed. The JSON item outcomes below are the
 original plan of record; E3's additive `Pooled.Config.retainBody` supersedes the E2
-"buffered-only" wording for explicit HTTP/2 retaining streaming. The version bump follows the
-accepted DAG work.
+"buffered-only" wording for explicit HTTP/2 retaining streaming. The v0.4.0 version bump records
+the accepted DAG work.
 
 Kickoff parameters: collector `dag/v028-client` from
 `67c02ec433ad941032fe2f8c21cd1fd4dc5d98f8` (v0.3.0); merge method `merge`; default delivery
