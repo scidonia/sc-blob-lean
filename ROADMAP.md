@@ -71,58 +71,37 @@ manual loopback exercise. Live provider rows are recorded only where the require
 and resources exist; unavailable providers are reported as gated rather than as passing
 evidence.
 
-## Work DAG: sc-http-lean v0.28.0 client adoption and benchmark lanes
+## Work DAG: sc-http-lean v0.29.0 H2 streaming and adaptive negotiation
 
-This milestone upgrades the pin to `sc-http-lean` `v0.28.0` and replaces the worker-0-pinned
-`Http.Session.Pool` LeanIn transport with the multi-worker `TransportLeanin.Client` facade using
-`.streaming` with defaulted `StreamOptions.retainBody := false`. The benchmark harness accepts
-explicit protocol and retain settings (`BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`): H1
-non-retaining and retained rows are measured on loopback, explicit HTTP/2 retaining streaming is
-recorded where the server carries it, and HTTP/2 non-retaining large-body streaming remains an
-upstream follow-up (#240) recorded rather than assumed. The JSON item outcomes below are the
-original plan of record; E3's additive `Pooled.Config.retainBody` supersedes the E2
-"buffered-only" wording for explicit HTTP/2 retaining streaming. The v0.4.0 version bump records
-the accepted DAG work.
+This milestone upgrades the pin to `sc-http-lean` `v0.29.0` (annotated tag object
+`8d976b36ebe74de3d1b070fb1168aefa09baea40`, peeled commit
+`b3e08795ea06af0ec02ef3d3d0487270b57b829f`; LeanIn `v0.34.0` unchanged and `sc_tls` `v0.9.0`),
+bringing #240 H2 non-retaining streaming, #241 adaptive HTTPS `.negotiate`, and #238 server TLS.
+The follow-up benchmark work exercises the H2 `retainBody := false` multi-range and
+backpressure/credit lane and adaptive `.negotiate` against the H1 baseline, records the
+1024-frame retaining-response budget uncovered during the #240 scratch test, and keeps TLS
+`negotiate` observations honest where no TLS/HTTPS peer or credentials are available.
 
-Kickoff parameters: collector `dag/v028-client` from
-`67c02ec433ad941032fe2f8c21cd1fd4dc5d98f8` (v0.3.0); merge method `merge`; default delivery
+Kickoff parameters: collector `dag/v029-h2` from
+`253f60b263b577b33ca3b541f73bec3eed98014f` (v0.4.0); merge method `merge`; default delivery
 `branch`; CI policy `advisory`; default profile `Standard`, workflow `build-first`; repository
-gate `nix develop path:$PWD -c tests/gate/run.sh`. The collector worktree is the current
-checkout on `dag/v028-client`; no separate worktree move is made, and the final pull request to
-`main` is not authorized up front.
-
-Upstream track: required `sc-http-lean` and LeanIn changes remain in their own repositories and
-are coordinated with their owners. `sc-http-lean` v0.28.0 carries #237 (non-retaining H1
-`Client` streaming) and #236 (verified TLS H2 on pooled/multiplexed `TransportLeanin` routes).
-Large-body non-retaining H2 streaming is a separate upstream follow-up; this DAG keeps the blob
-large-body path on H1 and records the H2 limitation where the benchmark is documented.
+gate `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up
+front; the version bump and release follow accepted DAG work.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/v028-client",
-  "base": "67c02ec433ad941032fe2f8c21cd1fd4dc5d98f8",
+  "collector": "dag/v029-h2",
+  "base": "253f60b263b577b33ca3b541f73bec3eed98014f",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop path:$PWD -c tests/gate/run.sh",
-  "interfaces": [
-    {
-      "id": "LEANIN-POOL",
-      "name": "multi-worker LeanIn Blob.Transport streaming instance",
-      "owner": "E2",
-      "surface": [
-        "packages/transport-leanin/BlobTransportLeanin.lean",
-        "packages/transport-leanin/BlobTransportLeanin/Pooled.lean"
-      ]
-    }
-  ],
-  "settlements": [],
   "items": [
     {
-      "id": "E1",
-      "title": "Upgrade the transport stack to sc-http-lean v0.28.0",
-      "outcome": "The root package, both transport adapters, transfer packages, examples, and every test package build and pass their existing checks against sc-http-lean v0.28.0 (LeanIn v0.34.0, sc_tls v0.8.0), with every manifest and lockfile resolved to those revisions; the new pin is recorded in the pin contract and reader-facing pin statements.",
+      "id": "F1",
+      "title": "Upgrade the transport stack to sc-http-lean v0.29.0",
+      "outcome": "The root package, both transport adapters, transfer packages, examples, and every test package build and pass their existing checks against sc-http-lean v0.29.0 (LeanIn v0.34.0, sc_tls v0.9.0), with every manifest and lockfile resolved to those revisions; the new pin and sc_tls v0.9.0 are recorded in the pin contract and reader-facing pin statements.",
       "dependsOn": [],
       "ownedPaths": [
         "lakefile.lean",
@@ -155,72 +134,40 @@ large-body path on H1 and records the H2 limitation where the benchmark is docum
         "tests/s3-smoke/lake-manifest.json"
       ],
       "overlap": "advisory",
-      "overlapNote": "README.md, AGENTS.md, and package manifests are shared with E2/E3; they depend on E1 and edit separate sections after it lands.",
+      "overlapNote": "tests/benchmark/ and README.md are shared with F2; F2 depends on F1 and edits after it lands.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/e1-pin-v028",
+      "branch": "wi/f1-pin-v029",
       "evidence": [
         "nix develop path:$PWD -c tests/transport/manifest-pins.sh",
-        "lake-manifest.json and every package/test manifest resolve sc-http-lean v0.28.0 (bf55551a), LeanIn v0.34.0, sc_tls v0.8.0",
+        "lake-manifest.json and every package/test manifest resolve sc-http-lean v0.29.0 (b3e08795), LeanIn v0.34.0, sc_tls v0.9.0",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "deps: upgrade sc-http-lean to v0.28.0"
+      "commit": "deps: upgrade sc-http-lean to v0.29.0"
     },
     {
-      "id": "E2",
-      "title": "Adopt multi-worker non-retaining LeanIn Client transport",
-      "outcome": "The LeanIn Blob.Transport is backed by the multi-worker TransportLeanin.Client facade with optional shared OriginPool, HTTP/1.1 streaming opened with StreamOptions.retainBody := false, typed error mapping, lifecycle close/sweep, and configurable protocol preference (HTTP/1.1 default; explicit TLS H2 allowed only where the response is buffered); parallel range download and multipart upload run on worker lanes without worker-0 pinning, and loopback checks cover multi-worker reuse, non-retaining delivery, close-on-abandon, and the transfer suites.",
-      "dependsOn": ["E1"],
-      "consumes": ["LEANIN-POOL"],
-      "ownedPaths": [
-        "packages/transport-leanin/",
-        "packages/transfer-leanin/",
-        "tests/transport-leanin-pooled/",
-        "tests/transfer-leanin-download/",
-        "tests/transfer-leanin-upload/",
-        "tests/benchmark/",
-        "docs/transfer-leanin.md",
-        "docs/transfer-leanin-download.md",
-        "docs/transfer-leanin-upload.md",
-        "README.md"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "README.md and docs/benchmark.md share benchmark and LeanIn sections with E3; E3 depends on E2 and edits after it lands.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/e2-client-streaming",
-      "evidence": [
-        "loopback multi-worker Client/OriginPool streaming contract with retainBody := false, head/data/trailers/end, close-on-abandon and reuse",
-        "tests/transport-leanin-pooled, tests/transfer-leanin-download, tests/transfer-leanin-upload suites",
-        "nix develop path:$PWD -c tests/gate/run.sh"
-      ],
-      "commit": "transport-leanin: use multi-worker non-retaining client"
-    },
-    {
-      "id": "E3",
-      "title": "Add protocol benchmark lanes and record H1/H2 results",
-      "outcome": "The transfer benchmark harness accepts an explicit LeanIn protocol/retain setting, runs loopback rows for H1 non-retaining, H1 retained baseline, and the verified TLS H2 client route where its buffering restriction permits, records observed throughput/CPU/RSS results and limitations in docs/benchmark.md, and keeps the GCS lane opt-in and reproducible.",
-      "dependsOn": ["E2"],
-      "consumes": ["LEANIN-POOL"],
+      "id": "F2",
+      "title": "Add H2 non-retaining and adaptive negotiation benchmark lanes",
+      "outcome": "The transfer benchmark harness runs the H2 retain=false multi-range and backpressure/credit lane and adaptive `.negotiate` comparison against the H1 baseline where the loopback/TLS peer supports it, pins the observed H2 non-retaining behavior and retaining-budget limitation in contracts, records observed throughput/CPU/RSS and the 1024-frame retaining-response budget in docs/benchmark.md, and keeps the existing default/GCS lanes and gate green.",
+      "dependsOn": ["F1"],
       "ownedPaths": [
         "tests/benchmark/",
         "docs/benchmark.md",
         "README.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "README.md benchmark paragraph is shared with E1/E2; E3 edits after they land and the conductor merges textual glue.",
+      "overlapNote": "tests/benchmark/ and README.md are shared with F1, which lands first; F2 edits the benchmark and docs after F1.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/e3-benchmark-protocol",
+      "branch": "wi/f2-h2-negotiate-lanes",
       "evidence": [
-        "tests/benchmark/contract.sh and tests/benchmark/gcs-contract.sh",
-        "loopback benchmark rows for H1 non-retaining vs retained and TLS H2 buffered limitation recorded in docs/benchmark.md",
+        "tests/benchmark/contract.sh, tests/benchmark/gcs-contract.sh, tests/benchmark/protocol-contract.sh",
+        "H2 retain=false multi-range loopback rows and adaptive negotiate/limitation observations in docs/benchmark.md",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "tests: add protocol lanes to transfer benchmark"
+      "commit": "tests: benchmark H2 non-retaining and adaptive negotiation"
     }
   ]
 }
