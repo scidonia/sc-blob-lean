@@ -35,6 +35,8 @@ precondition pair is refused rather than silently ignored.
   foundation over `LeanIn.FS.File` in `packages/transport-leanin` and
   `packages/transfer-leanin`; multi-worker non-retaining HTTP/1.1 streaming tracks
   `sc-http-lean` issue #237.
+- LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
+  multipart upload from file (`BlobTransferLeanin.Upload`), each with loopback contract suites.
 
 The client does not retry a lost conditional race; the caller owns retries. Multi-key atomic
 batches and conditional delete are out of scope.
