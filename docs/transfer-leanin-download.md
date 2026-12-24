@@ -56,8 +56,12 @@ deriving Repr
   (`.object` for an object-route or response-shape refusal, `.transport` for a stream transport
   error, or `.io` mapped through `failureOfFs` for a local write error).
 
-Failure details are bounded: they name a failure class, range numbers, a status code, or a short
-fixed refusal message, never a file path, credential, header value, or signed URL.
+Failure details produced by `download` itself are bounded: they name a failure class, range
+numbers, a status code, or a short fixed refusal message, never a file path, credential, header
+value, or signed URL. A `.failure (.object cause)` or a `.range` failure carries the object
+route's typed `Blob.S3.Object.Failure` unchanged (for example `.service` with the provider's
+decoded code and message), and an `.io` failure mapped through `failureOfFs` names only its
+`FsError` class and bounded message.
 
 ### `download`
 
@@ -135,8 +139,10 @@ the implementation never waits for a whole range and commits only after every ra
 - **Success:** after every range completes with exactly its planned length, the handle is closed
   through `LeanIn.FS.File.close` and the temporary path is renamed to `destination` with
   `Common.commitRename` (`LeanIn.FS.rename`). A close or rename failure is a whole-transfer
-  `.failure (.io detail)`; the temporary path is removed best-effort and the destination is left
-  unchanged (for example, a directory already at the destination path stays intact).
+  `.failure` from `failureOfFs` (`.io detail` for a non-cancellation `FsError`, `.cancelled` when
+  the file action reports cancellation); the temporary path is removed best-effort and the
+  destination is left unchanged (for example, a directory already at the destination path stays
+  intact).
 - **Failure or cancellation:** without renaming, every active range stream is closed best-effort,
   the temporary handle is closed best-effort, and the temporary path is removed best-effort with
   `IO.FS.removeFile`; removal errors are ignored and the original typed failure is returned. The
@@ -167,7 +173,8 @@ A `Content-Range` or status/header refusal on an open range closes that stream b
 returns `.range { index, range, failure := .object (.build detail) }`. A non-cancellation
 object-route failure on the range `GET` returns `.range` wrapping the object failure; a transport
 failure while pulling a piece returns `.range` wrapping `.transport cause`; a local write failure
-returns `.range` wrapping the failure mapped through `failureOfFs`.
+returns `.range` wrapping the failure mapped through `failureOfFs`, except an `FsError.cancelled`,
+which returns whole-transfer `.failure .cancelled`.
 
 ## Bounded concurrency and memory
 
@@ -185,8 +192,9 @@ body is still gated.
 
 ## Cancellation
 
-There are two cancellation paths, both returning the whole-transfer result exactly
-`.error (.failure .cancelled)` (never a `.range` failure):
+There are two caller-driven cancellation paths, both returning the whole-transfer result exactly
+`.error (.failure .cancelled)` (never a `.range` failure); a file action that reports
+`FsError.cancelled` also maps through `failureOfFs` to that same whole-transfer `.failure .cancelled`:
 
 - **Request token.** `request.cancel` is checked before validation, after length discovery, before
   opening each range, before each pull, and after a piece is pulled before it is written. The
