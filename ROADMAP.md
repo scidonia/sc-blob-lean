@@ -32,10 +32,11 @@ As of the completed H1 streaming/file-transfer milestone (`v0.3.0`):
   `Blob.Transfer` and `Blob.Transfer.Plan`.
 - Standalone sequential file download and upload over `Std.Async` in
   `Blob.Transfer.Std` / `packages/transfer-std`.
-- Pooled LeanIn HTTP/1.1 streaming transport and the `BlobTransferLeanin` file-transfer
-  foundation over `LeanIn.FS.File` in `packages/transport-leanin` and
-  `packages/transfer-leanin`; the current route is worker-0 pinned on the sc-http-lean v0.28.0
-  `Http.Session.Pool.sendStream` interface.
+- Multi-worker LeanIn HTTP/1.1 streaming transport over `TransportLeanin.Client` with
+  `StreamOptions.retainBody := false` and optional shared `OriginPool`, and the
+  `BlobTransferLeanin` file-transfer foundation over `LeanIn.FS.File` in
+  `packages/transport-leanin` and `packages/transfer-leanin`; H2 is buffered-only until
+  upstream `sc-http-lean` issue #240 adds non-retaining H2 streaming.
 - LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
   multipart upload from file (`BlobTransferLeanin.Upload`), each with loopback contract suites.
 - Reproducible transfer benchmark harness (loopback S3 default, opt-in GCS lane) under
