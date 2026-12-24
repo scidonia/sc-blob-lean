@@ -119,7 +119,7 @@ failure model. Download and Upload are not implemented yet; they arrive as later
 `docs/transfer-leanin.md` and `packages/transfer-leanin/README.md`.
 
 The LeanIn transport adapter (`packages/transport-leanin`, import `BlobTransportLeanin`) also
-exports a pooled HTTP/1.1 route in `Blob.Transport.Leanin.Pooled` (`Pooled`, `PooledM`,
+exports a pooled HTTP/1.1 route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`,
 `runPooled`, `Pooled.create`, `Pooled.createShared`, `Pooled.sweep`). Pool operations and resumed
 steps run on worker 0's pinned lane of the caller-supplied executor; at the pinned `sc-http-lean`
 `v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is tracked by `sc-http-lean` issue #237.
