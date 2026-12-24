@@ -1,10 +1,10 @@
 # blob-transfer-leanin
 
 The shared file-transfer foundation over LeanIn's asynchronous filesystem surface
-(`LeanIn.FS.File` and `LeanIn.FS.Namespace`). It reuses the root package's `Blob.Transfer` failure
-and options model. `Common` adds no transport, pool, clock, thread, or orchestration of its own;
-the `Upload` submodule adds the file-backed upload route over the pooled LeanIn HTTP/1.1
-transport.
+(`LeanIn.FS.File` and `LeanIn.FS.Namespace`). The Common helpers reuse the root package's
+`Blob.Transfer` failure and options model and add no transport, pool, clock, or orchestration of
+their own; the `Download` submodule adds parallel ranged download over the pooled LeanIn HTTP/1.1
+transport and the `Upload` submodule adds the file-backed upload route over the same transport.
 
 ## Import
 
@@ -13,9 +13,20 @@ import BlobTransferLeanin
 open Blob.Transfer.Leanin
 ```
 
-The root module exports `BlobTransferLeanin/Common.lean`. Upload is implemented in
-`BlobTransferLeanin.Upload`; consumers import that submodule directly, and this root does not
-re-export it. Download arrives in a later submodule (`BlobTransferLeanin.Download`).
+The root module exports `BlobTransferLeanin/Common.lean`. Download is implemented in
+`BlobTransferLeanin.Download` and Upload in `BlobTransferLeanin.Upload`; consumers import each
+submodule directly because this root does not re-export them.
+
+## Download
+
+`BlobTransferLeanin.Download` exposes `DownloadRequest`, `DownloadFailure`, and `download` in
+namespace `Blob.Transfer.Leanin`. `download` validates `DownloadOptions`, discovers the object
+length from `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches
+each range with a signed inclusive `Range` `GET` over the pooled HTTP/1.1 transport, writes each
+piece at its offset through `Common.writeAllAt`, and commits the temporary file through
+`Common.commitRename`. It bounds ranges in flight with `options.concurrency`, reports whole and
+per-range failures, and cancels through `options.cancel` and the caller's `Controls.stop`. See
+`docs/transfer-leanin-download.md` for the API, preconditions, and checks.
 
 ## Upload
 
@@ -67,6 +78,7 @@ From the repository root, inside the flake:
 ```bash
 nix develop path:$PWD -c bash -c 'cd packages/transfer-leanin && lake build'
 nix develop path:$PWD -c packages/transfer-leanin/check/run.sh
+nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
@@ -74,10 +86,15 @@ The package-local check runs against a fresh temporary directory and prints one 
 per case, exiting nonzero on a mismatch. The upload suite runs as a separate consumer package and
 is not part of the repository gate.
 
-## What arrives later
+## Download and Upload
 
-- Download (`BlobTransferLeanin.Download`) remains a later submodule; it will own range planning,
-  per-range pooled streaming GETs, concurrency, temporary-file download and `commitRename`,
-  cancellation, and typed `RangeFailure`s.
+- Download (`BlobTransferLeanin.Download`) is implemented: it owns range planning, per-range pooled
+  streaming GETs, bounded concurrency, temporary-file download and `commitRename`, cancellation,
+  and typed `RangeFailure`s. See `docs/transfer-leanin-download.md` for the API, preconditions, and
+  checks.
+- Upload (`BlobTransferLeanin.Upload`) is implemented: it owns single-PUT vs multipart, the
+  streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, retry, and complete/abort typed errors.
+  See `docs/transfer-leanin-upload.md` for the API, semantics, failure mapping, limitations, and
+  checks.
 
 `Common` supplies only the shared positional-file primitives the transfer modules build on.

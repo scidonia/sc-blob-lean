@@ -2,10 +2,11 @@
 
 `packages/transfer-leanin` is the `blob-transfer-leanin` package: shared file-transfer types and
 helpers over LeanIn's asynchronous filesystem surface (`LeanIn.FS.File` and
-`LeanIn.FS.Namespace`), plus the file-backed upload route. It reuses the root package's
-`Blob.Transfer` failure and options model. `Common` adds no transport, pool, clock, thread, or
-orchestration of its own; `Upload` adds the upload route over the pooled LeanIn HTTP/1.1
-transport.
+`LeanIn.FS.Namespace`), plus the file-backed download and upload routes. The Common helpers reuse
+the root package's `Blob.Transfer` failure and options model and add no transport, pool, clock,
+thread, or orchestration of their own; the `Download` submodule adds parallel ranged download over
+the pooled LeanIn HTTP/1.1 transport, and the `Upload` submodule adds the file-backed upload route
+over the same transport.
 
 ## Import and namespace
 
@@ -18,9 +19,11 @@ The module import root is `BlobTransferLeanin`, not `Blob.Transfer.Leanin`: the 
 package's `submodules Blob` glob claims every `Blob.*` name in a dependent Lake workspace. The
 namespace stays `Blob.Transfer.Leanin`. The root module exports `BlobTransferLeanin.Common`.
 
-Upload is implemented in `BlobTransferLeanin.Upload`; consumers import that submodule directly,
-and this root does not re-export it. Download arrives in a later submodule
-(`BlobTransferLeanin.Download`).
+Download is implemented in `BlobTransferLeanin.Download` and Upload in `BlobTransferLeanin.Upload`;
+consumers import the submodules directly because this root does not re-export them. See
+`docs/transfer-leanin-download.md` for the Download API, preconditions, and checks, and
+`docs/transfer-leanin-upload.md` for the Upload API, semantics, failure mapping, limitations, and
+checks.
 
 ## Runtime handles and effect
 
@@ -57,9 +60,11 @@ URL.
 
 The Common helpers are positional-file building blocks. They own no upload or download
 orchestration: range planning, concurrency, retry, request shaping, and the transfer modes that
-consume them belong to the `Upload` and `Download` submodules. `Upload` implements single-PUT
-vs multipart selection, the streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, retry, and
-complete/abort typed errors; see `docs/transfer-leanin-upload.md`.
+consume them belong to the Download and Upload submodules. Download implements range planning,
+per-range pooled streaming GETs, bounded concurrency, temporary-file download and `commitRename`,
+cancellation, and typed failures; see `docs/transfer-leanin-download.md`. Upload implements
+single-PUT vs multipart selection, the streaming `Http.BodySource` over `LeanIn.FS.File.readAt`,
+retry, and complete/abort typed errors; see `docs/transfer-leanin-upload.md`.
 
 ## Pins and manifest
 
@@ -71,10 +76,9 @@ revisions are not hand-edited. It directly requires:
 - `sc-http-lean` at tag `v0.27.0`, manifest revision `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`
 - `LeanIn` at tag `v0.34.0`, manifest revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
 
-It also records the inherited packages: `transport-leanin` (from `sc-http-lean` at tag
-`v0.27.0`), `sc_tls` at tag `v0.8.0` (manifest revision
-`766d720d0cc55416b634772b192f807265c2e6c2`), `leanin-core` from the LeanIn checkout, and
-`lexpat` and `sc-crypto-ffi` through the root `blob` package.
+It also records the inherited packages: `leanin-core` from the LeanIn checkout, `transport-leanin`
+and `sc_tls` (tag `v0.8.0`, manifest revision `766d720d0cc55416b634772b192f807265c2e6c2`)
+through `blob-transport-leanin`, and `lexpat` and `sc-crypto-ffi` through the root `blob` package.
 
 ## Build and check
 
@@ -83,6 +87,7 @@ Run through the flake from the repository root:
 ```bash
 nix develop path:$PWD -c bash -c 'cd packages/transfer-leanin && lake build'
 nix develop path:$PWD -c packages/transfer-leanin/check/run.sh
+nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
@@ -112,13 +117,25 @@ The upload suite runs through `nix develop path:$PWD -c tests/transfer-leanin-up
 is separate from the repository gate. See `docs/transfer-leanin-upload.md` for the API, semantics,
 failure mapping, limitations, and checks.
 
-## Later modules
+## Download module
 
-- Download (`BlobTransferLeanin.Download`) remains a later submodule; it will own range planning
-  via `Blob.Transfer.Plan`, per-range pooled streaming GETs, concurrency, temporary-file download
-  and `commitRename`, cancellation, and typed `RangeFailure`s.
+`BlobTransferLeanin.Download` is implemented in `packages/transfer-leanin/BlobTransferLeanin/Download.lean`:
+
+- `DownloadRequest`, `DownloadFailure`, and `download` in namespace `Blob.Transfer.Leanin`.
+- `download` validates `Blob.Transfer.DownloadOptions`, discovers the object length from
+  `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each
+  range with a signed inclusive `Range` `GET` over the pooled HTTP/1.1 transport, writes each
+  piece at its offset through `Common.writeAllAt`, and commits the temporary file through
+  `Common.commitRename`.
+- It bounds ranges in flight with `options.concurrency`, reports whole-transfer and per-range
+  failures, and cancels through `options.cancel` and the caller's `Controls.stop`.
+
+The download suite runs through `nix develop path:$PWD -c tests/transfer-leanin-download/run.sh`
+and is separate from the repository gate. See `docs/transfer-leanin-download.md` for the API,
+preconditions, and checks.
 
 Common supplies only the shared positional-file primitives the transfer modules build on.
 
-See `packages/transfer-leanin/README.md` for the package overview and `docs/transfer-plan.md` for
-the runtime-free planning and shared type surface.
+See `packages/transfer-leanin/README.md` for the package overview, `docs/transfer-plan.md` for the
+runtime-free planning and shared type surface, and `docs/transfer-leanin-download.md` and
+`docs/transfer-leanin-upload.md` for the LeanIn transfer routes.
