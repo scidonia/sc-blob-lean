@@ -42,8 +42,14 @@
   wire's typed `WireError.bodyTooLarge limit` before it is retained, so an over-limit exchange
   returns no partial response. A streaming exchange passes each `StreamPiece` through unchanged and
   applies no assembled-body bound.
+
+  This root also exports the pooled route in `BlobTransportLeanin.Pooled`: `Pooled`,
+  `Pooled.create`/`createShared`/`sweep`, `PooledM`, `runPooled`, and its `Blob.Transport PooledM`
+  instance over the public sc-http-lean v0.27.0 `Http.Session.Pool`; `errorOf` lives there so both
+  LeanIn transports share one failure classification.
 -/
 import Blob.Transport
+import BlobTransportLeanin.Pooled
 import Http.Wire.BodyAccumulator
 import TransportLeanin
 import LeanIn.Runtime.Clock
@@ -68,24 +74,6 @@ dispatched on the caller's carrier loop through `LeanIn.Runtime.runOn`; a stream
 def runLeanin (config : TransportLeanin.Config) (controls : TransportLeanin.Controls)
     (action : LeaninM α) : EA α :=
   action (config, controls)
-
-/-- Map one adapter failure onto the runtime-free transport seam. The cancellation and deadline
-failures keep the engine's own values, so they stay distinguishable from each other and from a
-wire refusal. No detail is built from a request, a header value, or a credential. -/
-def errorOf : TransportLeanin.Error → TransportError
-  | .unsupportedScheme scheme =>
-      .unsupported s!"unsupported scheme: {scheme} (this adapter carries http and https)"
-  | .invalidUrl detail => .unsupported s!"invalid URL: {detail}"
-  | .unsupportedAlpn protocol => .unsupported s!"unsupported ALPN selection: {protocol}"
-  | .invalidRecvChunkSize =>
-      .unsupported "invalid TLS configuration: recvChunkSize must be greater than zero"
-  | .resolveFailed detail => .failed s!"name resolution failed: {detail}"
-  | .connectFailed detail => .failed s!"connection failed: {detail}"
-  | .sendFailed detail => .failed s!"carrier write failed: {detail}"
-  | .receiveFailed detail => .failed s!"carrier read failed: {detail}"
-  | .tlsFailed error => .failed s!"TLS failure: {reprStr error}"
-  | .cleanupFailed detail => .failed s!"cleanup failed: {detail}"
-  | .protocolFailed failure => .protocol failure
 
 /-- Move an adapter failure into the returned `Except`, which is the shape the class asks for.
 The effect channel still belongs to the adapter. -/

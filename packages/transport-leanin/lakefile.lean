@@ -41,7 +41,7 @@ require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 is spelled without the `Blob` prefix. -/
 @[default_target]
 lean_lib BlobTransportLeanin where
-  globs := #[.one `BlobTransportLeanin]
+  globs := #[.one `BlobTransportLeanin, .submodules `BlobTransportLeanin]
   precompileModules := true
 
 /-- The package-local loopback check. It is built by name and run with the shared
