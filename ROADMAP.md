@@ -29,6 +29,12 @@ precondition pair is refused rather than silently ignored.
   pinned to `sc-http-lean` `v0.27.0`.
 - Pure range transfer planning and shared transfer option, result, and failure types in
   `Blob.Transfer` and `Blob.Transfer.Plan`.
+- Standalone sequential file download and upload over `Std.Async` in
+  `Blob.Transfer.Std` / `packages/transfer-std`.
+- Pooled LeanIn HTTP/1.1 streaming transport and the `BlobTransferLeanin` file-transfer
+  foundation over `LeanIn.FS.File` in `packages/transport-leanin` and
+  `packages/transfer-leanin`; multi-worker non-retaining HTTP/1.1 streaming tracks
+  `sc-http-lean` issue #237.
 
 The client does not retry a lost conditional race; the caller owns retries. Multi-key atomic
 batches and conditional delete are out of scope.
