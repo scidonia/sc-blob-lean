@@ -73,7 +73,9 @@ revisions are not hand-edited. It directly requires:
 
 - the root `blob` package at `../..`
 - the `blob-transport-leanin` package at `../transport-leanin`
-- `sc-http-lean` at tag `v0.27.0`, manifest revision `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`
+- `sc-http-lean` at tag `v0.28.0`, manifest revision
+  `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, annotated tag object
+  `d686161ad1564aa7f8488767d2a46011c7b78417`
 - `LeanIn` at tag `v0.34.0`, manifest revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
 
 It also records the inherited packages: `leanin-core` from the LeanIn checkout, `transport-leanin`
@@ -109,12 +111,13 @@ committed file read-only through `openUploadSource`, and mapping cancellation di
 - `uploadFile` streams file bytes positionally from one `LeanIn.FS.File` handle through a bounded
   chunk `Http.BodySource` (at most 1 MiB per read), uploads parts concurrently with bounded
   memory, retries retryable part failures up to `maxAttempts`, and completes or aborts with typed
-  `Blob.Transfer.Failure` results. A single `PUT` and create/complete/abort run inline; multipart
-  part attempts always run on `IO.asTask` workers and require `Pooled.createShared` with the owner
-  thread driving worker 0 and the carrier loop.
+  `Blob.Transfer.Failure` results. A single `PUT` and create/complete/abort run on the calling
+  unpinned task; multipart part attempts always run on `IO.asTask` workers, and every transport
+  operation runs through `runPooled` on a worker lane selected by the `Pooled` adapter. No caller
+  loop or dedicated worker is required.
 
 The upload suite runs through `nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh` and
-is separate from the repository gate. See `docs/transfer-leanin-upload.md` for the API, semantics,
+is part of the repository gate. See `docs/transfer-leanin-upload.md` for the API, semantics,
 failure mapping, limitations, and checks.
 
 ## Download module
@@ -122,16 +125,20 @@ failure mapping, limitations, and checks.
 `BlobTransferLeanin.Download` is implemented in `packages/transfer-leanin/BlobTransferLeanin/Download.lean`:
 
 - `DownloadRequest`, `DownloadFailure`, and `download` in namespace `Blob.Transfer.Leanin`.
-- `download` validates `Blob.Transfer.DownloadOptions`, discovers the object length from
-  `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each
-  range with a signed inclusive `Range` `GET` over the pooled HTTP/1.1 transport, writes each
-  piece at its offset through `Common.writeAllAt`, and commits the temporary file through
-  `Common.commitRename`.
-- It bounds ranges in flight with `options.concurrency`, reports whole-transfer and per-range
-  failures, and cancels through `options.cancel` and the caller's `Controls.stop`.
+- `download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)` validates
+  `Blob.Transfer.DownloadOptions`, discovers the object length from `declaredLength` or one signed
+  `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range with a signed inclusive
+  `Range` `GET` over the pooled HTTP/1.1 transport, writes each piece at its offset through
+  `Common.writeAllAt`, and commits the temporary file through `Common.commitRename`.
+- Transport operations run through `runPooled` on pooled worker lanes; file actions run on a
+  private file executor with the caller's `FileEnv` pool and hooks. Active ranges are capped at
+  `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`. It reports
+  whole-transfer and per-range failures, and cancels through `options.cancel` and the caller
+  `Controls.stop` within the pooled cancellation limits documented in
+  `docs/transfer-leanin-download.md`.
 
 The download suite runs through `nix develop path:$PWD -c tests/transfer-leanin-download/run.sh`
-and is separate from the repository gate. See `docs/transfer-leanin-download.md` for the API,
+and is part of the repository gate. See `docs/transfer-leanin-download.md` for the API,
 preconditions, and checks.
 
 Common supplies only the shared positional-file primitives the transfer modules build on.

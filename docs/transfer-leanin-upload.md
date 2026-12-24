@@ -44,7 +44,10 @@ def uploadFile
 `uploadFile` runs in `PooledM` (`ReaderT Pooled IO`) and creates no clock, client, transport, or
 blocking pool. The caller supplies the signed `Blob.Client PooledM`, the `FileEnv` (caller-owned
 `LeanIn.Runtime.BlockingPool` and `LeanIn.Runtime.Hooks`), and the `Pooled` value through
-`runPooled`. It does not create or drive the carrier loop.
+`runPooled`. Build the `Pooled` with `Pooled.create` over an executor whose carriers the caller
+starts and keeps running, and close it with `Pooled.close` after the upload. Every transport
+operation runs through `runPooled`, so the pooled transport selects a worker lane per operation;
+run `uploadFile` from an unpinned task.
 
 ## Planning and option validation
 
@@ -96,7 +99,7 @@ handle:
 
 File work (`openUploadSource`, `File.size`, chunk reads, `File.close`) runs as `FileM` actions on
 a private executor owned by that action or cursor, on the caller's `FileEnv` pool and hooks,
-never on the caller's transport executor or carrier loop.
+never on the caller's pooled transport executor.
 
 ## Single PUT and multipart routes
 
@@ -145,17 +148,20 @@ A part failure returns the mapped failure without a part number. Abort is cleanu
 is discarded, so an abort failure never replaces the original part failure. A completion failure
 does not trigger an abort.
 
-## Carrier-loop and pool precondition
+## Worker-lane pool precondition
 
-The single streaming `PUT` and multipart create/complete/abort run inline on the calling thread,
-so a single-route upload may use an owner-local `Pooled.create` pool when the caller runs the
-action on that pool's owner thread. The multipart route always spawns its part workers as
-`IO.asTask` tasks, even when `options.concurrency == 1`; those workers own no carrier loop, so
-every multipart upload requires a pool built with `Pooled.createShared`, with the application's
-owner thread driving worker 0 and the carrier loop while the workers dispatch to worker 0's
-pinned lane. With an owner-local `Pooled.create` pool, multipart part attempts are refused by
-the shared transport's owner-thread check and surface as a typed transport or object failure.
-`uploadFile` never drives the carrier loop itself.
+`uploadFile` runs from an unpinned task with a `Pooled` built by
+`Blob.Transport.Leanin.Pooled.create executor config controls` over a caller-owned executor whose
+carriers the caller starts (for every worker) and keeps running until after `Pooled.close`. Every
+transport operation runs through `runPooled`, so the pooled adapter selects a worker lane
+round-robin per operation and no caller drives a carrier loop or a particular worker. The single
+streaming `PUT` and multipart create/complete/abort run on the calling task; the multipart route
+always spawns its `min(options.concurrency, plan.parts.size)` part workers as `IO.asTask` tasks,
+even when `options.concurrency == 1`, and those unpinned tasks may call `runPooled` directly. A
+`PooledM` operation issued from one of the pooled executor's own worker lanes is refused with a
+typed failure rather than blocking. A caller `Controls.stop` is refused before dispatch of a
+buffered request; an in-flight buffered `Client.run` request (including an upload `PUT` or part
+request) is not preempted mid-exchange by caller stop.
 
 ## Failure mapping
 
@@ -207,10 +213,12 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 The script compiles a loopback HTTP/1.1 peer bound only to `127.0.0.1`, builds the contract
 executable, and runs it; it prints one `PASS` or `FAIL` line per assertion and exits nonzero on
 a mismatch. A silently skipped case is a defect. The suite drives the public `planUpload` and
-`uploadFile` boundary over a `Pooled.createShared` pool and covers a single streaming `PUT`
-including a zero-length file, concurrent multipart upload with a retried part and completion,
-abort on part failure with the typed service error, and option/plan refusals before any request
-(plus an affirmative control).
+`uploadFile` boundary from unpinned callers over started-carrier pools built with `Pooled.create`
+(each scenario closes its pool with `Pooled.close` before stopping the carriers) and covers a single
+streaming `PUT` including a zero-length file, concurrent multipart upload with a retried part and
+completion, abort on part failure with the typed service error, and option/plan refusals before
+any request (plus an affirmative control), plus a two-worker unpinned multipart upload with
+concurrency two over `Pooled.Config{ maxConnections := 1 }`.
 
 The package builds with:
 
@@ -218,8 +226,8 @@ The package builds with:
 nix develop path:$PWD -c bash -c 'cd packages/transfer-leanin && lake build'
 ```
 
-The repository gate (`tests/gate/run.sh`) does not run the upload suite; run the focused suite
-above separately and the gate as the repository regression check.
+The repository gate (`tests/gate/run.sh`) runs the upload suite; the focused command above runs
+it on its own.
 
 See `docs/transfer-leanin.md` for the `Common` file helpers and the shared transfer types, and
 `docs/transfer-plan.md` for `Blob.Transfer` options, results, and failures.

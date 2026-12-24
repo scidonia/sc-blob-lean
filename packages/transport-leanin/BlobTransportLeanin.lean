@@ -44,9 +44,18 @@
   applies no assembled-body bound.
 
   This root also exports the pooled route in `BlobTransportLeanin.Pooled`: `Pooled`,
-  `Pooled.create`/`createShared`/`sweep`, `PooledM`, `runPooled`, and its `Blob.Transport PooledM`
-  instance over the public sc-http-lean v0.28.0 `Http.Session.Pool`; `errorOf` lives there so both
-  LeanIn transports share one failure classification.
+  `Pooled.Config`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`,
+  `Pooled.maxConnections`, `PooledM`, `runPooled`, and its `Blob.Transport PooledM` instance over
+  the multi-worker `TransportLeanin.Client`. The caller owns and runs the executor's carriers; the
+  pooled transport selects a worker lane round-robin per operation and refuses a call made from a
+  lane of its own executor rather than blocking on it. Buffered responses use `Client.run` under
+  `Pooled.Config.maxBodyBytes` with no automatic retry or redirect following; streaming uses
+  `Client.openStream` with non-retaining HTTP/1.1 `.streaming` (the protocol preference defaults to
+  HTTP/1.1, and explicit HTTP/2 refuses non-retaining streaming typed). `Pooled.close` drains and
+  closes the client from an unpinned caller and returns its typed close failure; there is no
+  idle-eviction sweep. `errorOf`, `clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf`
+  map adapter and client failures onto `Blob.TransportError`; `errorOf` lives there so both LeanIn
+  transports share one failure classification.
 -/
 import Blob.Transport
 import BlobTransportLeanin.Pooled

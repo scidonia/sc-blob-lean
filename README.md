@@ -64,8 +64,11 @@ runtime.
 - Google Cloud Storage bucket retention is an `unverified` provider-feature status: the policy
   is visible, but the S3 XML delete is not refused. Azure retention was observed working.
   Retention is a feature fact, not an operation this client issues.
-- The adapters carry HTTP/1.1. `sc-http-lean` also provides one-shot HTTP/2 and TLS
-  post-handshake authentication, which this library does not use yet.
+- The blob transport routes default to HTTP/1.1. The pooled LeanIn route passes an explicit
+  `Pooled.Config.protocol` to `TransportLeanin.Client`: `.http2` serves buffered responses and
+  refuses non-retaining streaming typed before any request byte. H2 large-body non-retaining
+  streaming remains pending upstream follow-up #240, so HTTP/1.1 is the large-body default. TLS
+  post-handshake authentication is not used yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
   provider credentials.
 
@@ -124,10 +127,13 @@ failures, and completes or aborts with typed failures. See `docs/transfer-leanin
 `docs/transfer-leanin-download.md`, `docs/transfer-leanin-upload.md`, and
 `packages/transfer-leanin/README.md`.
 
-Both transfer routes run over the pooled LeanIn HTTP/1.1 transport below. A single upload `PUT`
-may use an owner-local `Pooled.create` pool; every multipart upload requires
-`Pooled.createShared` with the owner thread driving worker 0 and the carrier loop. The transfer
-checks are part of the repository gate and can also be run directly:
+Both transfer routes run over the pooled LeanIn HTTP/1.1 transport below. Each transfer call runs
+from an unpinned task over a `Pooled` built with `Pooled.create` on a caller-owned executor whose
+carriers the caller starts and keeps running; the pooled transport selects a worker lane per
+operation, so neither route needs an owner-thread driver or a particular worker. Download takes
+`(pooled, env, request)` and bounds active ranges to `min options.concurrency (max 1
+(workerCount * maxConnections))`; multipart upload spawns `IO.asTask` part workers that each call
+`runPooled`. The transfer checks are part of the repository gate and can also be run directly:
 
 ```bash
 nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
@@ -135,12 +141,17 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
 The LeanIn transport adapter (`packages/transport-leanin`, import `BlobTransportLeanin`) also
-exports a pooled HTTP/1.1 route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`,
-`runPooled`, `Pooled.create`, `Pooled.createShared`, `Pooled.sweep`). Pool operations and resumed
-steps run on worker 0's pinned lane of the caller-supplied executor. `sc-http-lean` `v0.28.0`
-adds a separate multi-worker non-retaining HTTP/1.1 client route (tracked by issue #237); this
-package does not adopt that route yet and its pooled routes remain the worker-0 pinned baseline.
-See `packages/transport-leanin/README.md` for the pooled API, preconditions, and checks.
+exports a pooled route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`, `runPooled`,
+`Pooled.Config`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`, `Pooled.maxConnections`)
+backed by the multi-worker `TransportLeanin.Client`. The caller owns the executor and starts its
+carriers; operations choose a worker lane round-robin, buffered responses use `Client.run`,
+streaming uses `Client.openStream` with HTTP/1.1 non-retaining `.streaming`
+(`StreamOptions.retainBody := false`), and `Pooled.close` drains and closes the client from an
+unpinned caller with no idle-eviction sweep. `Pooled.Config.protocol` defaults to `.http1`;
+explicit `.http2` is buffered-only and refuses non-retaining streaming typed. H2 large-body
+non-retaining streaming remains pending upstream follow-up #240. See
+`packages/transport-leanin/README.md` for the pooled API, configuration, error mapping, stop
+limits, and checks.
 
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
 the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,

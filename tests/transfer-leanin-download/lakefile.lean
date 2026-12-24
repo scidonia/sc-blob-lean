@@ -4,12 +4,12 @@ open Lake DSL
 /-!
 The LeanIn download contract suite.
 
-A downstream consumer imports `BlobTransferLeanin.Download` and `BlobTransportLeanin` and drives
-`Blob.Transfer.Leanin.download` on the carrier loop's owner thread inside
-`LeanIn.Runtime.withCarrierLoop` over a pool created by `Pooled.create`. The executable lives in
-this consumer package rather than in the transfer package, so the download route is exercised
-through the public module and namespace a dependent consumer uses. Its scripted loopback peer is
-`peer.c` in this directory.
+A downstream consumer imports `BlobTransferLeanin.Download` and `BlobTransportLeanin`, builds a
+`Pooled` with `Pooled.create` over a caller-owned executor whose carriers the caller starts, and
+invokes `Blob.Transfer.Leanin.download pooled env request` from an unpinned task; the pool is
+closed with `Pooled.close` before the carriers stop. The executable lives in this consumer package
+rather than in the transfer package, so the download route is exercised through the public module
+and namespace a dependent consumer uses. Its scripted loopback peer is `peer.c` in this directory.
 -/
 
 package «blob-transfer-leanin-download» where

@@ -15,6 +15,9 @@
  *   /fixed     200 with Content-Length 5 and body "hello"; keep-alive.
  *   /abandon   chunked 200 with chunk "hello", then reports `CLOSED <acceptId>` when the client
  *              tears the connection down; the peer keeps running to serve a later accept.
+ *   /large     chunked 200 with a deterministic 65536-byte body in 64 chunks of 1024 bytes,
+ *              byte i equal to (i mod 251); keep-alive after a completed read, and a client
+ *              teardown during the write closes only that connection so the peer keeps running.
  *
  * Synchronisation is purely event-driven through poll(2) over the listening socket, the active
  * connection and standard input; no sleep or elapsed-time assumption steers a response.
@@ -66,6 +69,16 @@ static const char not_found_response[] =
     "Connection: keep-alive\r\n"
     "\r\n";
 
+static const char large_head[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: application/octet-stream\r\n"
+    "Transfer-Encoding: chunked\r\n"
+    "Connection: keep-alive\r\n"
+    "\r\n";
+
+#define LARGE_CHUNK_SIZE 1024u
+#define LARGE_CHUNK_COUNT 64u
+
 static void emit(const char *format, ...) {
   va_list args;
   va_start(args, format);
@@ -91,6 +104,27 @@ static int send_all(int fd, const void *data, size_t length) {
     sent += (size_t)result;
   }
   return 0;
+}
+
+static int send_large_body(int fd) {
+  for (size_t chunk_index = 0; chunk_index < LARGE_CHUNK_COUNT; chunk_index++) {
+    char header[32];
+    int header_length = snprintf(header, sizeof header, "%x\r\n", LARGE_CHUNK_SIZE);
+    if (header_length <= 0) {
+      return -1;
+    }
+    unsigned char payload[LARGE_CHUNK_SIZE];
+    for (size_t j = 0; j < LARGE_CHUNK_SIZE; j++) {
+      size_t offset = chunk_index * LARGE_CHUNK_SIZE + j;
+      payload[j] = (unsigned char)(offset % 251u);
+    }
+    if (send_all(fd, header, (size_t)header_length) != 0 ||
+        send_all(fd, payload, sizeof payload) != 0 ||
+        send_all(fd, "\r\n", 2) != 0) {
+      return -1;
+    }
+  }
+  return send_all(fd, "0\r\n\r\n", 5);
 }
 
 typedef enum {
@@ -175,6 +209,14 @@ static void handle_request(Conn *conn, const char *path) {
       return;
     }
     conn->state = CONN_ABANDONED;
+  } else if (strcmp(path, "/large") == 0) {
+    if (send_all(conn->fd, large_head, sizeof large_head - 1) != 0 ||
+        send_large_body(conn->fd) != 0) {
+      close_conn((int)(conn - conns), 1);
+      return;
+    }
+    conn->state = CONN_READING_HEAD;
+    conn->head_length = 0;
   } else {
     if (send_all(conn->fd, not_found_response, sizeof not_found_response - 1) != 0) {
       close_conn((int)(conn - conns), 1);

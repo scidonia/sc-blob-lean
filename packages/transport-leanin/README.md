@@ -83,50 +83,126 @@ body and applies no body bound.
   connect timeout to expire, because the local peer completes the connection first; an expired
   connect bound maps through the same adapter failure class as any other connect refusal.
 
-## Pooled HTTP/1.1 transport
+## Pooled multi-worker transport
 
-The same import root `BlobTransportLeanin` also exports a pooled HTTP/1.1 route. Its names live
-in `Blob.Transport.Leanin`: `Pooled`, `PooledM`, `runPooled`, `Pooled.create`,
-`Pooled.createShared`, `Pooled.sweep`, and `instance : Blob.Transport PooledM`. `errorOf` is
-defined in `BlobTransportLeanin/Pooled.lean` and re-exported by the root module, so both LeanIn
-transports share one failure classification.
+The same import root `BlobTransportLeanin` also exports a pooled route over the multi-worker
+`TransportLeanin.Client`. Its names live in `Blob.Transport.Leanin`: `Pooled`, `Pooled.Config`,
+`PooledM`, `runPooled`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`,
+`Pooled.maxConnections`, and `instance : Blob.Transport PooledM`, plus the error-mapping entries
+`errorOf`, `clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf`. `errorOf` is defined in
+`BlobTransportLeanin/Pooled.lean` and re-exported by the root module, so both LeanIn transports
+share one failure classification.
 
 | Entry point | Purpose |
 | --- | --- |
-| `Pooled` | Opaque pooled transport; carries the upstream pool and the configured buffered-body bound. No public constructor or eliminator exposes the carrier. |
+| `Pooled` | Opaque pooled transport; carries the upstream client, the caller's controls factory, executor, worker count, configured connection limit, round-robin counter, and closed marker. No public constructor or eliminator exposes the client, executor, or configuration. |
+| `Pooled.Config` | Connection, bounds, and client configuration (fields below). |
 | `PooledM : Type → Type` | `ReaderT Pooled IO`, the pooled transport effect. |
 | `runPooled : Pooled → PooledM α → IO α` | Run one class action with the pooled transport. |
-| `Pooled.create` | Builds the owner-local pool over `TransportLeanin.pooledPool`. |
-| `Pooled.createShared` | Builds the additive shared pool over `TransportLeanin.sharedPooledPool`. |
-| `Pooled.sweep : Pooled → IO Unit` | Runs one explicit whole-pool idle-expiry pass, forwarding `Http.Session.Pool.sweep`. |
-| `instance : Blob.Transport PooledM` | `buffered` uses `Http.Session.Pool.sendBounded`; `streaming` uses `Http.Session.Pool.sendStream`. |
+| `Pooled.create {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : Pooled.Config) (controls : IO TransportLeanin.Controls) : IO (Except TransportLeanin.Client.Error Pooled)` | Builds the client over the caller's executor and controls, or returns the client's typed create error. |
+| `Pooled.close : Pooled → IO (Option TransportLeanin.Client.Error)` | Drains and closes the client from an unpinned caller, releasing shared origin-pool references; returns its first typed close failure or `none` idempotently. |
+| `Pooled.workerCount : Pooled → Nat` | Number of worker lanes in the pool's executor. |
+| `Pooled.maxConnections : Pooled → Nat` | Configured per-worker HTTP/1.1 connection limit. |
+| `instance : Blob.Transport PooledM` | `buffered` runs `Client.run`; `streaming` opens a non-retaining HTTP/1.1 stream through `Client.openStream`. |
 
-`buffered` calls `Http.Session.Pool.sendBounded` under the stored
-`TransportLeanin.Config.limits.maxBodyBytes` bound (1 MiB by default), so an over-limit response
-is refused with the wire's typed `bodyTooLarge limit` rather than assembled. `streaming` calls
-`Http.Session.Pool.sendStream` and passes each `Http.StreamPiece` unchanged — the response head,
-body data pieces, trailers, and the terminal `none` — with no body assembly and no assembled-body
-bound on the streaming route. The adapter adds no buffering, no piece retention, and no second
-HTTP model.
+`Pooled.Config` carries the client's connection, bounds, and lifecycle settings:
 
-Closing a stream before `none` abandons the exchange and closes the carrier. Reading to `none`
-applies the pool's reuse decision and returns the carrier to the idle bucket. Request bodies on
-this HTTP/1.1 pool route are write-first: there is no interleaved request/response streaming.
-`Pooled.sweep` is explicit; the pool runs no timer and no background task.
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `protocol : Http.Protocol.Preference` | `.http1` | Protocol preference passed to the client; HTTP/1.1 by default. |
+| `tls : Http.Client.TlsConfig` | `{}` | Connection-level TLS/mTLS/verification settings. |
+| `limits : Http.Wire.Limits` | `{}` | Wire head and trailer limits. |
+| `recvChunkSize : UInt64` | `65536` | Most plaintext bytes one TLS read asks for. |
+| `connectTimeout : Std.Time.Millisecond.Offset` | `10000 ms` | Total connect budget. |
+| `resolver : LeanIn.Net.Resolver` | `LeanIn.Net.Resolver.default` | Host resolver. |
+| `maxBodyBytes : Nat` | `Http.Wire.defaultMaxBodyBytes` | Whole-response body bound for buffered `Client.run` responses. |
+| `maxConnections : Nat` | `1` | Most HTTP/1.1 connections one worker opens per destination. |
+| `pendingLimit : Nat` | `64` | Bounded pending queue length per worker and destination. |
+| `drainDeadlineMs : Nat` | `5000` | Finite drain deadline for `Pooled.close`. |
+| `pool : Option TransportLeanin.Client.OriginPool` | `none` | Optional caller-owned shared origin pool; its executor and lifetime must match. |
 
-### Worker-0 pinning and sc-http-lean issue #237
+`Pooled.create` maps the configuration onto `TransportLeanin.Client.Config` with one request
+attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`), no
+profile or signer, and `now := pure 0`; the blob layer sends one request and the caller applies
+retry or redirect decisions from `Blob.Driver`. `Client.new` validates same-executor and
+closed-pool refusals.
 
-Every pool operation and every resumed step runs on worker 0's pinned lane of the caller-supplied
-executor. The caller owns the carrier loop and the executor, and the loop must outlive the pool.
+### Caller-owned carriers and worker lanes
 
-`Pooled.create` wraps `TransportLeanin.pooledPool` and requires all calls to come from the loop
-owner thread. `Pooled.createShared` wraps `TransportLeanin.sharedPooledPool`: it accepts a
-non-carrier caller that blocks on worker 0 while the application keeps driving worker 0 and the
-loop, refuses a carrier task or a different-loop owner, and runs no timer.
+The caller owns the executor and starts its carriers (for example
+`LeanIn.Runtime.startCarriersFrom executor 0 (LeanIn.Sched.Executor.workerCount executor)`); the
+pooled transport opens no carrier loop, timer, or background task. Keep the carriers running until
+after `Pooled.close`, then stop them. `Pooled.Config.pool` is optional and caller-owned: multiple
+`Pooled` values on the same executor can share one `OriginPool`, `Pooled.close` releases each
+client's references, and the caller closes the shared pool after all `Pooled` values close.
 
-`sc-http-lean` `v0.28.0` adds a separate multi-worker non-retaining HTTP/1.1 client route
-(upstream issue #237). This package does not adopt that route yet: the pooled routes described
-here remain the worker-0 pinned baseline.
+Each `buffered` or `streaming` call chooses a worker lane with a mutex-protected round-robin
+counter (`nextWorker % workerCount`) and runs the client operation on that worker's pinned lane
+through a private blocking bridge; worker 0 is not pinned. `PooledM` operations and `Pooled.close`
+must run on an unpinned task, never on a lane of the pooled executor, which is refused with a
+typed failure rather than blocked.
+
+### Buffered and streaming behavior
+
+`buffered` dispatches through `Client.run`, so `Pooled.Config.maxBodyBytes` bounds the assembled
+response; an over-limit response is refused with the wire's typed `bodyTooLarge limit` rather than
+assembled. `streaming` dispatches through `Client.openStream` with HTTP/1.1 non-retaining
+`.streaming`: `StreamOptions := { followRedirects := false, maxBodyBytes := some
+streamingBodyBound, retainBody := false }`. The response head arrives before any body piece, `next`
+yields non-empty data pieces and trailer sections in wire order and `none` at completion, and
+`close` cancels the open `StreamHandle` on its opening worker lane idempotently. Abandoning a
+partially read stream closes its carrier; a normally drained stream returns its carrier to its
+pool for reuse.
+
+Upstream's non-retaining policy counts delivered body octets against the stream's `maxBodyBytes`
+even when it retains none, and `StreamOptions` has no unbounded choice, so streaming uses a
+practical counting cap `streamingBodyBound := 2^63 - 1` rather than the buffered
+`Pooled.Config.maxBodyBytes`; a streamed body larger than that finite cap is refused typed as
+`.protocol (.wire (.bodyTooLarge limit))`.
+
+### Protocol preference and HTTP/2
+
+`Pooled.Config.protocol` is passed to the client and defaults to `.http1`, so HTTP/1.1 is the
+default on cleartext and TLS. Explicit `.http2` serves buffered responses and refuses
+non-retaining streaming typed as `.unsupported` (detail `non-retaining streaming is not supported
+by the selected protocol`) before any connection or request byte. Explicit `.negotiate` keeps the
+client's upstream selection and may therefore refuse non-retaining streaming; `.http1` is
+required for HTTP/1.1 streaming. H2 large-body non-retaining streaming remains pending upstream
+follow-up #240, with HTTP/1.1 as the large-body default. Positive TLS or cleartext H2 buffered
+responses have no loopback peer in this repository; the adoption boundary is the pinned upstream
+`TransportLeanin.Client` buffered H2 contracts.
+
+### Typed error mapping
+
+`clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf` map the client's failure types onto
+`Blob.TransportError` and keep the seam's classes distinguishable: `transport` delegates to
+`errorOf`; an unsupported scheme, preference, or stream kind maps to `.unsupported`; cancellation
+maps to `.protocol .cancelled`, a deadline to `.protocol .deadlineExpired`, and a body over-bound
+to `.protocol (.wire (.bodyTooLarge limit))`; connection loss, busy/closing/closed, drain deadline,
+wrong destination/worker/executor, unbound context, lane/context refusals, signer refusal, GOAWAY,
+and adapter delivery failure map to bounded `.failed` details. No mapped detail interpolates a
+URL, query, header value, request path, body, or credential.
+
+### Lifecycle and caller stop limits
+
+`Pooled.close` calls `Client.close` on the calling thread, which must be unpinned: it marks the
+client closing, drains and closes every per-worker backend up to `Pooled.Config.drainDeadlineMs`,
+releases shared `OriginPool` references, and returns its first typed close failure or `none`
+idempotently. A call from one of this executor's worker lanes is refused typed as `.busy` and
+leaves the client open. `Pooled.close` stops no carrier thread; after a close from an unpinned
+caller, later operations fail with the closed refusal. There is no idle-eviction sweep:
+`TransportLeanin.Client` and its HTTP/1.1 pool
+expose no whole-pool idle-expiry pass, so no `sweep` operation exists and none is faked; no timer
+or background task is created.
+
+The pooled transport honors the caller's `Controls.stop` task returned by the controls factory. An
+already-signalled stop (token set or join cell resolved) is refused typed as `.protocol .cancelled`
+before a buffered request or streaming open sends any request byte. A streaming open's head pull
+and every `next` pull race the exchange's stop task; when stop wins, the stream handle is cancelled
+on its opening worker lane and the pull returns `.protocol .cancelled`. Two public-API limits
+remain: an in-flight buffered `Client.run` exchange carries no public per-call cancel handle and is
+not preempted mid-exchange by caller stop, and a stop that fires after `Client.openStream` is
+entered but before a `StreamHandle` exists cannot interrupt the open itself.
 
 ### Pooled checks
 
@@ -143,17 +219,25 @@ The loopback pooled suite exercises the public pooled route through its own runn
 nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
 ```
 
-That suite is separate from the repository gate (`tests/gate/run.sh`), which does not run it.
+That suite runs in the repository gate (`tests/gate/run.sh`). It covers head/data/trailers/end
+delivery with `retainBody := false`, close-on-abandon and carrier reuse, two-worker lane spread,
+shared-`OriginPool` reuse, non-retaining large-body streaming under a small buffered bound,
+explicit HTTP/2 streaming refusal with an HTTP/1.1 control, `Pooled.close` idempotence and
+own-lane `.busy` refusal, and buffered over-bound refusal.
 
 ## Limits
 
-- HTTP/1.1 over `http` and verified `https`; HTTP/2, proxies, and compression negotiation are out
-  of scope.
+- HTTP/1.1 over `http` and verified `https` (the pooled route defaults to `.http1`); explicit
+  HTTP/2 through `Pooled.Config.protocol` serves buffered responses only and refuses non-retaining
+  streaming, and H2 large-body non-retaining streaming is pending upstream follow-up #240. Proxies
+  and compression negotiation are out of scope.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
-- `Blob.Stream.close` closes the early exchange handle and awaits the carrier release; it is
-  idempotent. A second close finds the exchange terminal and reports success; a close failure is
-  raised through the effect's own error channel.
+- On the one-shot `LeaninM` route, `Blob.Stream.close` closes the early exchange handle and awaits
+  the carrier release; it is idempotent. A second close finds the exchange terminal and reports
+  success; a close failure is raised through the effect's own error channel. On the pooled route,
+  `Blob.Stream.close` cancels the `StreamHandle` on its opening worker lane idempotently and has no
+  error channel.
 - A final response that wins against an in-flight source step leaves that step running; its
   result is discarded and never written. An admitted step and a native write already issued
   cannot be preempted, so a peer may observe at most the octets of a write that was already on

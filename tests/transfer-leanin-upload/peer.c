@@ -15,9 +15,10 @@
  *   ABORT <uploadId>
  *   END <request-count>
  *
- * The script is the first argument (`up1`, `up2`, `up3`, `up4`) and the artifact directory is
- * the second. A `REPORT` line on standard input makes the peer emit `END <request-count>` after
- * all records already produced, so a reader can drain the peer's output without timing.
+ * The script is the first argument (`up1`, `up2`, `up3`, `up4`, `up5`) and the artifact
+ * directory is the second. A `REPORT` line on standard input makes the peer emit
+ * `END <request-count>` after all records already produced, so a reader can drain the peer's
+ * output without timing.
  *
  *   up1  single PUT: POST/DELETE and other routes are refused; PUT /bucket/key returns 200.
  *   up2  create returns upload-up2; part 1 returns 200 with ETag "etag-1"; part 2's first
@@ -28,6 +29,10 @@
  *   up3  create returns upload-up3; part 1 returns 200 with ETag "etag-ok"; part 2 returns
  *        500 InternalError on every attempt; abort returns 204; completion returns 200.
  *   up4  PUT /bucket/key returns 200; any other request is refused with 400.
+ *   up5  create returns upload-up5; both UploadPart responses pass through the concurrency
+ *        gate (held until two distinct part numbers arrive, recording MAX_CONCURRENT) and
+ *        return 200 with ETags "etag-1" and "etag-2"; completion returns 200; abort returns
+ *        204; any other request is refused with 400.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -377,6 +382,41 @@ static void handle_script(int fd, int id, const char *method, const char *path,
     }
     return;
   }
+  if (strcmp(g_script, "up5") == 0) {
+    int has_uploads = query_param_value(query, "uploads", value, sizeof value);
+    char part_number_text[32] = "";
+    int has_part = query_param_value(query, "partNumber", part_number_text,
+                                     sizeof part_number_text);
+    char upload_value[256] = "";
+    int has_upload_id = query_param_value(query, "uploadId", upload_value,
+                                          sizeof upload_value);
+    if (strcmp(method, "POST") == 0 && has_uploads && !has_upload_id) {
+      respond_create(fd, id, "upload-up5");
+    } else if (strcmp(method, "PUT") == 0 && is_object && has_part && has_upload_id) {
+      int part_number = atoi(part_number_text);
+      gate_part(id, part_number);
+      if (part_number == 1) {
+        emit("ETAG %d 1 \"etag-1\"\n", id);
+        send_response(fd, 200, "OK", NULL, "\"etag-1\"", "");
+      } else if (part_number == 2) {
+        emit("ETAG %d 2 \"etag-2\"\n", id);
+        send_response(fd, 200, "OK", NULL, "\"etag-2\"", "");
+      } else {
+        respond_error(fd, id, 400, "Bad Request", "InvalidArgument", "unexpected part");
+      }
+      part_done();
+    } else if (strcmp(method, "POST") == 0 && is_object && has_upload_id) {
+      send_response(fd, 200, "OK", "application/xml", NULL,
+        "<CompleteMultipartUploadResult><ETag>\"etag-final\"</ETag>"
+        "</CompleteMultipartUploadResult>");
+    } else if (strcmp(method, "DELETE") == 0 && is_object && has_upload_id) {
+      emit("ABORT %s\n", upload_value);
+      send_no_content(fd);
+    } else {
+      respond_error(fd, id, 400, "Bad Request", "InvalidArgument", "unexpected request");
+    }
+    return;
+  }
   respond_error(fd, id, 400, "Bad Request", "InvalidArgument", "unknown script");
 }
 
@@ -495,7 +535,7 @@ static void *stdin_thread(void *argument) {
 
 int main(int argc, char **argv) {
   if (argc != 3) {
-    fprintf(stderr, "usage: peer <up1|up2|up3|up4> <artifact-dir>\n");
+    fprintf(stderr, "usage: peer <up1|up2|up3|up4|up5> <artifact-dir>\n");
     return 2;
   }
   g_script = argv[1];

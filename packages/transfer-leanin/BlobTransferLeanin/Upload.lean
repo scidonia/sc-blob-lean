@@ -20,20 +20,18 @@
   after every part succeeded, in plan order with the received ETags, and a completion failure is
   returned without an abort because completion may already have taken effect.
 
-  ## Runtime and concurrency precondition
+  ## Runtime and concurrency
 
   `uploadFile` runs in `Blob.Transport.Leanin.PooledM` and creates no clock, client, transport, or
   blocking pool; the caller supplies the signed `Blob.Client PooledM`, the `FileEnv`, and the
-  `Pooled` value. The single streaming `PUT` and multipart create/complete/abort run inline on the
-  calling thread, so a single-route upload may use an owner-local `Pooled.create` pool when the
-  caller runs the action on that pool's owner thread. The multipart route always spawns its
-  `options.concurrency`-bounded part workers as `IO.asTask` tasks, even when
-  `options.concurrency == 1`; those workers own no carrier loop, so every multipart upload requires
-  a pool built with `Pooled.createShared`, with the application's owner thread driving worker 0 and
-  the carrier loop while the workers dispatch to worker 0's pinned lane. With an owner-local
-  `Pooled.create` pool, multipart part attempts are refused by the shared transport's owner-thread
-  check and surface as a typed transport/object failure. `uploadFile` never drives the carrier loop
-  itself.
+  `Pooled` value. Every transport operation runs through `runPooled`, so the pooled transport
+  selects a worker lane per operation and no caller drives a carrier loop or a particular worker.
+  The single streaming `PUT` and multipart create/complete/abort run on the calling task. The
+  multipart route always spawns its `options.concurrency`-bounded part workers as `IO.asTask`
+  tasks, even when `options.concurrency == 1`; those are unpinned tasks, so each part attempt may
+  call `runPooled` and the adapter routes each request to a worker lane. Run `uploadFile` from an
+  unpinned task: the pooled transport refuses a `PooledM` operation issued from one of its own
+  executor's worker lanes with a typed failure rather than blocking.
 
   File work (`openUploadSource`, `File.size`, `readExactAt` inside a body cursor's `next`, and
   `File.close`) runs as `FileM` actions on a private executor owned by that action or cursor, never
@@ -401,12 +399,11 @@ private def closeAndFinish {α : Type} (file : LeanIn.FS.File)
 
 /-- Upload the local file at `source` to `object` through the pooled LeanIn HTTP/1.1 transport.
 Runs in `PooledM` with the caller's signed client and `FileEnv` (caller-owned `BlockingPool` and
-`Hooks`). The single streaming `PUT` and multipart create/complete/abort run inline on the
-calling thread. Multipart part attempts always run on `IO.asTask` workers even when
-`options.concurrency == 1`, so every multipart upload requires a pool built with
-`Pooled.createShared` and the application's owner thread driving worker 0 and the carrier loop;
-an owner-local `Pooled.create` pool is refused for multipart part attempts. `uploadFile` itself
-never drives the carrier loop. -/
+`Hooks`). Every transport operation runs through `runPooled` on a pooled worker lane selected per
+operation, so no caller computes or drives a worker lane; run it from an unpinned task. The
+single streaming `PUT` and multipart create/complete/abort run on the calling task, and multipart
+part attempts always run on `IO.asTask` workers even when `options.concurrency == 1`; those
+workers are unpinned tasks and call `runPooled` directly. -/
 def uploadFile
     (client : Blob.Client Blob.Transport.Leanin.PooledM)
     (env : FileEnv)

@@ -1,11 +1,13 @@
 /-
-  The LeanIn concurrent upload loopback contracts (UP1–UP4).
+  The LeanIn concurrent upload loopback contracts (UP1–UP5).
 
   A downstream consumer imports `BlobTransferLeanin.Upload`, `BlobTransferLeanin`,
   `BlobTransportLeanin`, and `Blob.Transfer`, builds a signed client with a fixed SigV4 clock
-  and fixed credentials, opens a shared pooled HTTP/1.1 transport with `Pooled.createShared` over
-  a caller-owned carrier loop, and drives `planUpload` / `uploadFile` against a scripted
-  loopback S3-like peer (`peer.c`) bound only to `127.0.0.1` on an ephemeral port.
+  and fixed credentials, opens a `Pooled` with `Blob.Transport.Leanin.Pooled.create executor
+  config controls` over a fresh executor whose carriers are started for every worker, and drives
+  `planUpload` / `uploadFile` from the unpinned caller against a scripted loopback S3-like peer
+  (`peer.c`) bound only to `127.0.0.1` on an ephemeral port; no carrier loop or owner-thread
+  driving is used.
 
   * UP1: a single streaming PUT of a 1.5 MiB file (and a zero-byte file) sends
     `UNSIGNED-PAYLOAD`, the exact `Content-Length`, and the exact source bytes, returning
@@ -20,6 +22,10 @@
   * UP4: invalid options and a refused multipart plan return typed `.options` refusals (with
     missing-file validation ordering) before any request, while an affirmative control upload
     in the same run records its one PUT, so the peer detector is shown recording requests.
+  * UP5: a 6 MiB multipart upload from an unpinned caller over a two-worker default `Pooled`
+    (one connection per worker) overlaps both UploadPart requests on distinct worker lanes
+    (`MAX_CONCURRENT >= 2`), sends each part once with the exact body, completes with the
+    peer's ETags in ascending part order, and records no abort.
 
   The peer's structured stdout records are parsed and bound to scenario values: request
   method/path/query/headers, captured body bytes compared to the fixture file and its planned
@@ -419,8 +425,6 @@ private def completionParts (body : ByteArray) :
 
 /-! ## Shared pooled runtime and upload execution -/
 
-private abbrev CheckExecutor := LeanIn.Runtime.Executor 256
-
 private def newStop : IO (LeanIn.Task.Task Unit) := do
   let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
   let token ← LeanIn.Task.Cancel.new
@@ -431,12 +435,6 @@ private def liveControls : IO TransportLeanin.Controls := do
   pure { hooks := hooks
          clock := LeanIn.Runtime.Clock.live hooks
          stop := ← newStop }
-
-private def poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-  { maxIdlePerOrigin := 1, now := pure 0 }
-
-private def leaninConfig : TransportLeanin.Config :=
-  { connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000 }
 
 private def uploadClientAt (port : Nat) : Blob.Client PooledM :=
   { endpoint :=
@@ -453,63 +451,65 @@ private structure SharedEnv where
   pooled : Pooled
   client : Blob.Client PooledM
   env : FileEnv
-  executor : CheckExecutor
-  lp : LeanIn.Runtime.Io.CarrierLoop
 
-/-- Run `body` with a fresh shared pool, carrier loop, executor, and `FileEnv`; the blocking
-pool, executor, carrier loop, and temporary state are cleaned up afterward. -/
-private def withSharedEnv (reporter : Reporter) (label : String) (port : Nat)
+/-- Run `body` with a fresh pool over its own executor whose carriers are started for every
+worker, and a fresh temporary `FileEnv`; close the pool while the carriers still run, then stop
+and join the carriers and shut down the blocking pool. A pool create error is a case failure; a
+pool close failure is reported. -/
+private def withSharedEnvSetup (reporter : Reporter) (label : String) (port : Nat)
+    (workers : Nat) (config : Pooled.Config)
     (body : SharedEnv → IO Unit) : IO Unit := do
-  let blockPool ← LeanIn.Runtime.BlockingPool.new 1
-  let fileHooks ← LeanIn.Runtime.Hooks.new
-  let env : FileEnv := { pool := blockPool, hooks := fileHooks }
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let outcome ←
-    try
-      LeanIn.Runtime.withCarrierLoop fun lp => do
-        let pooled ← Pooled.createShared poolConfig leaninConfig executor lp liveControls
-        body { pooled := pooled
-               client := uploadClientAt port
-               env := env
-               executor := executor
-               lp := lp }
-      pure none
-    catch error => pure (some error)
-  try LeanIn.Runtime.BlockingPool.shutdownAndWait blockPool catch _ => pure ()
-  try executor.stop catch _ => pure ()
-  match outcome with
-  | none => pure ()
-  | some error => reporter.fail label (toString error)
+  let blockPoolRef ← IO.mkRef (none : Option LeanIn.Runtime.BlockingPool)
+  try
+    let blockPool ← LeanIn.Runtime.BlockingPool.new 1
+    blockPoolRef.set (some blockPool)
+    let fileHooks ← LeanIn.Runtime.Hooks.new
+    let env : FileEnv := { pool := blockPool, hooks := fileHooks }
+    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 workers
+    let carriers ← LeanIn.Runtime.startCarriersFrom executor 0
+      (LeanIn.Sched.Executor.workerCount executor)
+    let outcome ←
+      try
+        match ← Pooled.create executor config liveControls with
+        | .error error =>
+            reporter.fail (label ++ " pool create") (reprStr error)
+            pure (none : Option IO.Error)
+        | .ok pooled =>
+            try
+              body { pooled := pooled
+                     client := uploadClientAt port
+                     env := env }
+              pure (none : Option IO.Error)
+            catch error => pure (some error)
+            finally
+              match ← Pooled.close pooled with
+              | none => pure ()
+              | some error => reporter.fail (label ++ " pool close") (reprStr error)
+      catch error => pure (some error)
+    try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
+    try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
+    match outcome with
+    | some error => reporter.fail label (toString error)
+    | none => pure ()
+  catch error => reporter.fail label (toString error)
+  finally
+    match ← blockPoolRef.get with
+    | some pool => (try LeanIn.Runtime.BlockingPool.shutdownAndWait pool catch _ => pure ())
+    | none => pure ()
 
-/-- Run one upload on a non-owner task while the owner thread drives worker 0 and the carrier
-loop, as `Pooled.createShared` requires for a loopless caller. -/
-private def runUploadOnShared (state : SharedEnv) (object : Blob.S3.ObjectRef)
+private def withSharedEnv (reporter : Reporter) (label : String) (port : Nat)
+    (body : SharedEnv → IO Unit) : IO Unit :=
+  withSharedEnvSetup reporter label port 1 {} body
+
+/-- Run one upload from the unpinned caller; a thrown IO error is reported to the result
+helper as a harness failure. -/
+private def runUpload (state : SharedEnv) (object : Blob.S3.ObjectRef)
     (source : String) (options : Blob.Transfer.UploadOptions) :
     IO (Except String (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)) := do
-  let done ←
-    (IO.Promise.new :
-      IO (IO.Promise (Except IO.Error
-        (Except Blob.Transfer.Failure Blob.Transfer.UploadResult))))
-  let task ← IO.asTask (do
-      let outcome : Except IO.Error
-          (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) ←
-        try
-          pure (.ok (← runPooled state.pooled
-            (uploadFile state.client state.env object source options)))
-        catch error => pure (.error error)
-      done.resolve outcome
-      pure outcome) _root_.Task.Priority.dedicated
-  let hooks ← LeanIn.Runtime.Hooks.new
-  let driven : Except IO.Error
-      (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) ←
-    try
-      LeanIn.Runtime.runOn state.lp state.executor
-        (LeanIn.Runtime.Leaf.awaitPromiseE hooks done)
-    catch error => pure (.error error)
-  let _ ← IO.wait task
-  match driven with
-  | .ok outcome => pure (.ok outcome)
-  | .error error => pure (.error (toString error))
+  try
+    pure (.ok (← runPooled state.pooled
+      (uploadFile state.client state.env object source options)))
+  catch error => pure (.error (toString error))
 
 /-! ## Result helpers -/
 
@@ -591,14 +591,14 @@ private def checkUp1 (reporter : Reporter) (executable artifactDir : String) : I
     withPeer reporter "UP1 peer" executable "up1" artifactDir fun peer => do
       withSharedEnv reporter "UP1 shared pool" peer.port fun state => do
         let object : Blob.S3.ObjectRef := { bucket := "bucket", key := "key" }
-        let first ← runUploadOnShared state object sourceFile.toString {}
+        let first ← runUpload state object sourceFile.toString {}
         match ← expectUploadOk reporter "UP1 single PUT" first with
         | none => pure ()
         | some value =>
             reporter.checkEq "UP1 single PUT result"
               ({ bytesRead := sourceSize, partCount := 1, etag := none } :
                 Blob.Transfer.UploadResult) value
-        let second ← runUploadOnShared state object emptyFile.toString {}
+        let second ← runUpload state object emptyFile.toString {}
         match ← expectUploadOk reporter "UP1 zero-byte PUT" second with
         | none => pure ()
         | some value =>
@@ -669,9 +669,10 @@ private def checkUp2 (reporter : Reporter) (executable artifactDir : String) : I
     let options : Blob.Transfer.UploadOptions :=
       { partSize := partSize, concurrency := 2, maxAttempts := 2, multipartThreshold := 0 }
     withPeer reporter "UP2 peer" executable "up2" artifactDir fun peer => do
-      withSharedEnv reporter "UP2 shared pool" peer.port fun state => do
+      withSharedEnvSetup reporter "UP2 shared pool" peer.port 1 { maxConnections := 2 }
+          fun state => do
         let object : Blob.S3.ObjectRef := { bucket := "bucket", key := "key" }
-        let result ← runUploadOnShared state object sourceFile.toString options
+        let result ← runUpload state object sourceFile.toString options
         let lines ← finishPeer reporter "UP2 peer records" peer
         match parseEvents lines with
         | .error detail => reporter.fail "UP2 peer records parse" detail
@@ -797,9 +798,10 @@ private def checkUp3 (reporter : Reporter) (executable artifactDir : String) : I
     let options : Blob.Transfer.UploadOptions :=
       { partSize := partSize, concurrency := 2, maxAttempts := 2, multipartThreshold := 0 }
     withPeer reporter "UP3 peer" executable "up3" artifactDir fun peer => do
-      withSharedEnv reporter "UP3 shared pool" peer.port fun state => do
+      withSharedEnvSetup reporter "UP3 shared pool" peer.port 1 { maxConnections := 2 }
+          fun state => do
         let object : Blob.S3.ObjectRef := { bucket := "bucket", key := "key" }
-        let result ← runUploadOnShared state object sourcePath options
+        let result ← runUpload state object sourcePath options
         let lines ← finishPeer reporter "UP3 peer records" peer
         match parseEvents lines with
         | .error detail => reporter.fail "UP3 peer records parse" detail
@@ -952,26 +954,26 @@ private def checkUp4 (reporter : Reporter) (executable artifactDir : String) : I
           "partSize must be positive" (planUpload 1024 zeroPart)
         expectUploadOptionsFailure reporter "UP4 upload zero partSize (missing file)"
           "partSize must be positive"
-          (← runUploadOnShared state object missingPath zeroPart)
+          (← runUpload state object missingPath zeroPart)
         expectOptionsFailure reporter "UP4 plan all zero fields"
           "partSize must be positive" (planUpload 1024 allZero)
         expectOptionsFailure reporter "UP4 plan zero concurrency"
           "concurrency must be positive" (planUpload 1024 zeroConcurrency)
         expectUploadOptionsFailure reporter "UP4 upload zero concurrency (missing file)"
           "concurrency must be positive"
-          (← runUploadOnShared state object missingPath zeroConcurrency)
+          (← runUpload state object missingPath zeroConcurrency)
         expectOptionsFailure reporter "UP4 plan zero maxAttempts"
           "maxAttempts must be positive" (planUpload 1024 zeroAttempts)
         expectUploadOptionsFailure reporter "UP4 upload zero maxAttempts (missing file)"
           "maxAttempts must be positive"
-          (← runUploadOnShared state object missingPath zeroAttempts)
+          (← runUpload state object missingPath zeroAttempts)
         expectOptionsFailure reporter "UP4 plan partSizeTooSmall"
           "multipart plan refused: partSizeTooSmall 4194304"
           (planUpload totalSize planRefuse)
         expectUploadOptionsFailure reporter "UP4 upload partSizeTooSmall"
           "multipart plan refused: partSizeTooSmall 4194304"
-          (← runUploadOnShared state object bigFile.toString planRefuse)
-        let control ← runUploadOnShared state object smallFile.toString {}
+          (← runUpload state object bigFile.toString planRefuse)
+        let control ← runUpload state object smallFile.toString {}
         match ← expectUploadOk reporter "UP4 affirmative control upload" control with
         | none => pure ()
         | some value =>
@@ -1007,6 +1009,132 @@ private def checkUp4 (reporter : Reporter) (executable artifactDir : String) : I
   finally
     try IO.FS.removeDirAll dir catch _ => pure ()
 
+/-! ## UP5 — multipart upload from an unpinned caller over the default pooled transport -/
+
+private def checkUp5 (reporter : Reporter) (executable artifactDir : String) : IO Unit := do
+  let dir ← IO.FS.createTempDir
+  try
+    let totalSize := 6 * 1024 * 1024
+    let partSize := 5 * 1024 * 1024
+    let firstPartLength := partSize
+    let secondPartLength := totalSize - partSize
+    let sourceBytes := fixtureBytes totalSize
+    let firstSlice := sourceBytes.extract 0 firstPartLength
+    let secondSlice := sourceBytes.extract partSize totalSize
+    let sourceFile := dir / "up5-source.bin"
+    IO.FS.writeBinFile sourceFile sourceBytes
+    let options : Blob.Transfer.UploadOptions :=
+      { partSize := partSize, concurrency := 2, maxAttempts := 1, multipartThreshold := 0 }
+    withPeer reporter "UP5 peer" executable "up5" artifactDir fun peer => do
+      withSharedEnvSetup reporter "UP5 shared pool" peer.port 2 {} fun state => do
+        let object : Blob.S3.ObjectRef := { bucket := "bucket", key := "key" }
+        let result ← runUpload state object sourceFile.toString options
+        let lines ← finishPeer reporter "UP5 peer records" peer
+        match parseEvents lines with
+        | .error detail => reporter.fail "UP5 peer records parse" detail
+        | .ok events =>
+            let requests := requestRecords events
+            let creates := requests.filter fun request =>
+              request.method == "POST" && request.path == "/bucket/key" &&
+                sortQuery request.query == sortQuery #[("uploads", "")]
+            reporter.checkEq "UP5 exactly one create request" 1 creates.size
+            let uploadIds := uploadIdRecords events
+            let uploadId? :=
+              match creates[0]? with
+              | some create =>
+                  uploadIds.findSome? fun pair =>
+                    if pair.1 == create.id then some pair.2 else none
+              | none => none
+            reporter.checkEq "UP5 create returned upload identifier"
+              (some "upload-up5") uploadId?
+            let uploadId := uploadId?.getD ""
+            let partRequests := requests.filter fun request =>
+              request.method == "PUT" && request.path == "/bucket/key" &&
+                (queryValue? request "partNumber").isSome &&
+                (queryValue? request "uploadId").isSome
+            let part1 := (partRequests.filter fun request =>
+              queryValue? request "partNumber" == some "1").qsort
+                fun left right => left.id < right.id
+            let part2 := (partRequests.filter fun request =>
+              queryValue? request "partNumber" == some "2").qsort
+                fun left right => left.id < right.id
+            reporter.checkEq "UP5 part 1 request count" 1 part1.size
+            reporter.checkEq "UP5 part 2 request count" 1 part2.size
+            for record in part1 do
+              checkPartRequest reporter "UP5 part 1" events uploadId
+                (toString firstPartLength) record firstSlice
+            for record in part2 do
+              checkPartRequest reporter "UP5 part 2" events uploadId
+                (toString secondPartLength) record secondSlice
+            let maxima := maxConcurrentValues events
+            let maxValue := maxima.foldl max 0
+            if maxValue >= 2 then
+              reporter.pass "UP5 both UploadPart requests overlap concurrently (MAX_CONCURRENT >= 2)"
+            else
+              reporter.fail "UP5 both UploadPart requests overlap concurrently (MAX_CONCURRENT >= 2)"
+                s!"MAX_CONCURRENT was {maxValue} over {maxima.size} records"
+            let etags := etagRecords events
+            let etag1? := etags.findSome? fun record =>
+              if record.partNumber == 1 then some record else none
+            let etag2? := etags.findSome? fun record =>
+              if record.partNumber == 2 then some record else none
+            match etag1?, part1[0]? with
+            | some record, some request =>
+                reporter.checkEq "UP5 part 1 ETag names the part 1 request"
+                  request.id record.id
+                reporter.checkEq "UP5 part 1 ETag value" "\"etag-1\"" record.etag
+            | _, _ =>
+                reporter.fail "UP5 part 1 ETag record"
+                  "no ETag record for part 1 or no part 1 request"
+            match etag2?, part2[0]? with
+            | some record, some request =>
+                reporter.checkEq "UP5 part 2 ETag names the part 2 request"
+                  request.id record.id
+                reporter.checkEq "UP5 part 2 ETag value" "\"etag-2\"" record.etag
+            | _, _ =>
+                reporter.fail "UP5 part 2 ETag record"
+                  "no ETag record for part 2 or no part 2 request"
+            let completes := requests.filter fun request =>
+              request.method == "POST" && request.path == "/bucket/key" &&
+                sortQuery request.query == sortQuery #[("uploadId", uploadId)]
+            reporter.checkEq "UP5 exactly one completion request" 1 completes.size
+            match completes[0]? with
+            | some complete =>
+                reporter.checkEq "UP5 completion query binds the create upload id"
+                  (some uploadId) (queryValue? complete "uploadId")
+                match ← loadCapturedBody reporter "UP5 completion" events complete.id with
+                | none => pure ()
+                | some body =>
+                    match completionParts body with
+                    | .error detail => reporter.fail "UP5 completion document parses" detail
+                    | .ok (root, parts) => do
+                        reporter.checkEq "UP5 completion document root"
+                          "CompleteMultipartUpload" root
+                        let expectedParts : Array (Nat × String) :=
+                          match etag1?, etag2? with
+                          | some first, some second => #[(1, first.etag), (2, second.etag)]
+                          | _, _ => #[]
+                        reporter.checkEq "UP5 completion parts bind the peer ETags in order"
+                          expectedParts parts
+                        reporter.checkEq "UP5 completion part numbers ascend"
+                          (#[1, 2] : Array Nat) (parts.map fun part => part.1)
+            | none =>
+                reporter.fail "UP5 completion request captured"
+                  "no completion request was recorded"
+            let abortRequests := requests.filter fun request => request.method == "DELETE"
+            reporter.checkEq "UP5 no abort request" 0 abortRequests.size
+            reporter.checkEq "UP5 no ABORT peer record" 0 (abortValues events).size
+            reporter.checkEq "UP5 total request count" 4 requests.size
+            checkEndRecord reporter "UP5 peer" events requests.size
+        match ← expectUploadOk reporter "UP5 multipart upload" result with
+        | none => pure ()
+        | some value =>
+            reporter.checkEq "UP5 multipart result"
+              ({ bytesRead := totalSize, partCount := 2, etag := none } :
+                Blob.Transfer.UploadResult) value
+  finally
+    try IO.FS.removeDirAll dir catch _ => pure ()
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -1024,6 +1152,8 @@ def run (args : List String) : IO UInt32 := do
   catch error => reporter.fail "UP3 setup" (toString error)
   try checkUp4 reporter executable artifactDir
   catch error => reporter.fail "UP4 setup" (toString error)
+  try checkUp5 reporter executable artifactDir
+  catch error => reporter.fail "UP5 setup" (toString error)
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

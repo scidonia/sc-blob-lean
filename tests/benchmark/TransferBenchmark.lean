@@ -35,8 +35,6 @@ import TransportLeanin
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Clock
-import LeanIn.Runtime.Io
-import LeanIn.Runtime.Leaf
 import LeanIn.Sched.Executor
 import LeanIn.Task.Error
 
@@ -330,11 +328,14 @@ private def leaninClient (config : BenchmarkConfig) :
         secretAccessKey := config.secretKey }
     clock := fun _ => nowTimestamp }
 
-private def poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-  { maxIdlePerOrigin := 1, now := pure 0 }
-
-private def leaninConfig : TransportLeanin.Config :=
-  { connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000 }
+/-- The pooled LeanIn transport configuration for the benchmark: HTTP/1.1 with the benchmark's
+configured concurrency as the per-worker HTTP/1.1 connection limit, so download range capacity and
+multipart part concurrency keep their configured breadth under the per-worker connection cap. -/
+private def leaninPoolConfig (config : BenchmarkConfig) :
+    Blob.Transport.Leanin.Pooled.Config :=
+  { protocol := .http1
+    connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000
+    maxConnections := config.concurrency }
 
 private def newStop : IO (LeanIn.Task.Task Unit) := do
   let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
@@ -348,24 +349,48 @@ private def liveControls : IO TransportLeanin.Controls := do
       clock := LeanIn.Runtime.Clock.live hooks
       stop := ← newStop }
 
-/-- Run `body` with a fresh blocking pool, executor, and carrier loop, shutting the pool and
-executor down before returning or rethrowing. -/
+/-- Close a pooled transport, capturing both its typed close failure and any thrown error so a
+cleanup failure can be reported without replacing a transfer failure. -/
+private def closeLeaninPooled (pooled : Blob.Transport.Leanin.Pooled) :
+    IO (Except IO.Error (Option TransportLeanin.Client.Error)) := do
+  try
+    pure (.ok (← Blob.Transport.Leanin.Pooled.close pooled))
+  catch error => pure (.error error)
+
+/-- Report a pooled close failure that occurred while another failure is propagating. -/
+private def reportCloseFailure
+    (outcome : Except IO.Error (Option TransportLeanin.Client.Error)) : IO Unit := do
+  match outcome with
+  | .ok none => pure ()
+  | .ok (some error) =>
+      IO.eprintln s!"benchmark cleanup: leanin pool close failed: {reprStr error}"
+  | .error error =>
+      IO.eprintln s!"benchmark cleanup: leanin pool close threw: {toString error}"
+
+/-- Run `body` with a fresh blocking pool and an executor whose carriers run for every worker. The
+body runs on the unpinned caller; the carriers are stopped and joined before the blocking pool is
+shut down, whether the body returns or throws. -/
 private def withLeaninRuntime {α : Type}
-    (body : Blob.Transfer.Leanin.FileEnv → Executor → LeanIn.Runtime.Io.CarrierLoop → IO α) :
+    (body : Blob.Transfer.Leanin.FileEnv → Executor → IO α) :
     IO α := do
   let blockPool ← LeanIn.Runtime.BlockingPool.new 1
-  let fileHooks ← LeanIn.Runtime.Hooks.new
-  let env : Blob.Transfer.Leanin.FileEnv := { pool := blockPool, hooks := fileHooks }
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let outcome : Except IO.Error α ←
-    try
-      pure (.ok (← LeanIn.Runtime.withCarrierLoop fun lp => body env executor lp))
-    catch error => pure (.error error)
-  try LeanIn.Runtime.BlockingPool.shutdownAndWait blockPool catch _ => pure ()
-  try executor.stop catch _ => pure ()
-  match outcome with
-  | .ok value => pure value
-  | .error error => throw error
+  try
+    let fileHooks ← LeanIn.Runtime.Hooks.new
+    let env : Blob.Transfer.Leanin.FileEnv := { pool := blockPool, hooks := fileHooks }
+    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let carriers ← LeanIn.Runtime.startCarriersFrom executor 0
+      (LeanIn.Sched.Executor.workerCount executor)
+    let outcome : Except IO.Error α ←
+      try
+        pure (.ok (← body env executor))
+      catch error => pure (.error error)
+    try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
+    try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
+    match outcome with
+    | .ok value => pure value
+    | .error error => throw error
+  finally
+    try LeanIn.Runtime.BlockingPool.shutdownAndWait blockPool catch _ => pure ()
 
 /-! ## Bucket and pre-upload -/
 
@@ -463,93 +488,99 @@ private def runLeaninDownload (config : BenchmarkConfig)
     (source destination : System.FilePath) (expectedRanges : Nat) : IO (Array Nat) := do
   removeIfExists destination
   removeIfExists (System.FilePath.mk (destination.toString ++ ".part"))
-  withLeaninRuntime fun env executor lp => do
+  withLeaninRuntime fun env executor => do
     let pooled ←
-      Blob.Transport.Leanin.Pooled.createShared poolConfig leaninConfig executor lp liveControls
+      match ← Blob.Transport.Leanin.Pooled.create executor (leaninPoolConfig config)
+          liveControls with
+      | .error error =>
+          throw (IO.userError s!"leanin pool create failed: {reprStr error}")
+      | .ok pooled => pure pooled
     let client := leaninClient config
     let request : Blob.Transfer.Leanin.DownloadRequest :=
       { client := client
         object := config.objectRef
         destination := destination.toString
         options := downloadOptions config }
-    let mut times : Array Nat := #[]
-    for _ in List.range config.iterations do
-      let start ← IO.monoNanosNow
-      let outcome ← Blob.Transfer.Leanin.download pooled env executor lp request
-      let stop ← IO.monoNanosNow
-      match outcome with
-      | .error failure =>
-          throw (IO.userError s!"download failed: {downloadFailureText failure}")
-      | .ok result =>
-          if result.bytesWritten != config.bytes then
-            throw (IO.userError
-              s!"download reported {result.bytesWritten} bytes, expected {config.bytes}")
-          if result.rangeCount != expectedRanges then
-            throw (IO.userError
-              s!"download reported {result.rangeCount} ranges, expected {expectedRanges}")
-      times := times.push (stop - start)
-    verifyFilesEqual "download" source destination config.bytes
-    pure times
-
-/-- Run one upload on a non-owner task while the owner thread drives worker 0 and the carrier
-loop, as `Pooled.createShared` requires for a loopless caller. -/
-private def runUploadOnShared {cap : Nat}
-    (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : LeanIn.Runtime.Executor cap)
-    (pooled : Blob.Transport.Leanin.Pooled)
-    (client : Blob.Client Blob.Transport.Leanin.PooledM)
-    (env : Blob.Transfer.Leanin.FileEnv) (object : Blob.S3.ObjectRef)
-    (source : String) (options : Blob.Transfer.UploadOptions) :
-    IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
-  let done ←
-    (IO.Promise.new :
-      IO (IO.Promise (Except IO.Error
-        (Except Blob.Transfer.Failure Blob.Transfer.UploadResult))))
-  let task ← IO.asTask (do
-      let outcome : Except IO.Error
-          (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) ←
-        try
-          pure (.ok (← Blob.Transport.Leanin.runPooled pooled
-            (Blob.Transfer.Leanin.uploadFile client env object source options)))
-        catch error => pure (.error error)
-      done.resolve outcome
-      pure outcome) _root_.Task.Priority.dedicated
-  let hooks ← LeanIn.Runtime.Hooks.new
-  let driven : Except IO.Error
-      (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) ←
-    try
-      LeanIn.Runtime.runOn lp executor
-        (LeanIn.Runtime.Leaf.awaitPromiseE hooks done)
-    catch error => pure (.error error)
-  let _ ← IO.wait task
-  match driven with
-  | .ok outcome => pure outcome
-  | .error error => throw (IO.userError s!"upload harness failed: {toString error}")
+    let outcome : Except IO.Error (Array Nat) ←
+      try
+        let mut times : Array Nat := #[]
+        for _ in List.range config.iterations do
+          let start ← IO.monoNanosNow
+          let outcome ← Blob.Transfer.Leanin.download pooled env request
+          let stop ← IO.monoNanosNow
+          match outcome with
+          | .error failure =>
+              throw (IO.userError s!"download failed: {downloadFailureText failure}")
+          | .ok result =>
+              if result.bytesWritten != config.bytes then
+                throw (IO.userError
+                  s!"download reported {result.bytesWritten} bytes, expected {config.bytes}")
+              if result.rangeCount != expectedRanges then
+                throw (IO.userError
+                  s!"download reported {result.rangeCount} ranges, expected {expectedRanges}")
+          times := times.push (stop - start)
+        pure (.ok times)
+      catch error => pure (.error error)
+    let closeOutcome ← closeLeaninPooled pooled
+    match outcome with
+    | .error error =>
+        reportCloseFailure closeOutcome
+        throw error
+    | .ok times =>
+        match closeOutcome with
+        | .error error => throw error
+        | .ok (some error) =>
+            throw (IO.userError s!"leanin pool close failed: {reprStr error}")
+        | .ok none => pure ()
+        verifyFilesEqual "download" source destination config.bytes
+        pure times
 
 private def runLeaninUpload (config : BenchmarkConfig) (source : System.FilePath)
     (expectedParts : Nat) : IO (Array Nat) := do
-  withLeaninRuntime fun env executor lp => do
+  withLeaninRuntime fun env executor => do
     let pooled ←
-      Blob.Transport.Leanin.Pooled.createShared poolConfig leaninConfig executor lp liveControls
+      match ← Blob.Transport.Leanin.Pooled.create executor (leaninPoolConfig config)
+          liveControls with
+      | .error error =>
+          throw (IO.userError s!"leanin pool create failed: {reprStr error}")
+      | .ok pooled => pure pooled
     let client := leaninClient config
-    let mut times : Array Nat := #[]
-    for _ in List.range config.iterations do
-      let start ← IO.monoNanosNow
-      let outcome ← runUploadOnShared lp executor pooled client env config.objectRef
-        source.toString (uploadOptions config)
-      let stop ← IO.monoNanosNow
-      match outcome with
-      | .error failure =>
-          throw (IO.userError s!"upload failed: {transferFailureText failure}")
-      | .ok result =>
-          if result.bytesRead != config.bytes then
-            throw (IO.userError
-              s!"upload reported {result.bytesRead} bytes, expected {config.bytes}")
-          if result.partCount != expectedParts then
-            throw (IO.userError
-              s!"upload reported {result.partCount} parts, expected {expectedParts}")
-      times := times.push (stop - start)
-    verifyUploadedObject config (stdClient config)
-    pure times
+    let options := uploadOptions config
+    let outcome : Except IO.Error (Array Nat) ←
+      try
+        let mut times : Array Nat := #[]
+        for _ in List.range config.iterations do
+          let start ← IO.monoNanosNow
+          let outcome ← Blob.Transport.Leanin.runPooled pooled
+            (Blob.Transfer.Leanin.uploadFile client env config.objectRef
+              source.toString options)
+          let stop ← IO.monoNanosNow
+          match outcome with
+          | .error failure =>
+              throw (IO.userError s!"upload failed: {transferFailureText failure}")
+          | .ok result =>
+              if result.bytesRead != config.bytes then
+                throw (IO.userError
+                  s!"upload reported {result.bytesRead} bytes, expected {config.bytes}")
+              if result.partCount != expectedParts then
+                throw (IO.userError
+                  s!"upload reported {result.partCount} parts, expected {expectedParts}")
+          times := times.push (stop - start)
+        pure (.ok times)
+      catch error => pure (.error error)
+    let closeOutcome ← closeLeaninPooled pooled
+    match outcome with
+    | .error error =>
+        reportCloseFailure closeOutcome
+        throw error
+    | .ok times =>
+        match closeOutcome with
+        | .error error => throw error
+        | .ok (some error) =>
+            throw (IO.userError s!"leanin pool close failed: {reprStr error}")
+        | .ok none => pure ()
+        verifyUploadedObject config (stdClient config)
+        pure times
 
 /-! ## Row assembly and entry point -/
 

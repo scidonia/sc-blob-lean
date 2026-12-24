@@ -48,7 +48,7 @@ deriving Repr
 ```
 
 - `.failure` is a whole-transfer outcome: option validation, planning, length discovery, input
-  length bound, temporary-file open/close, commit rename, or cancellation. The wrapped
+  length bound, file executor creation, temporary-file open/close, commit rename, or cancellation. The wrapped
   `Blob.Transfer.Failure` is `.options`, `.plan`, `.object`, `.io`, or `.cancelled` for the paths
   described below.
 - `.range` scopes a failure to one planned range: `RangeFailure` carries the zero-based `index` in
@@ -66,11 +66,9 @@ decoded code and message), and an `.io` failure mapped through `failureOfFs` nam
 ### `download`
 
 ```lean
-def download {cap : Nat}
+def download
     (pooled : Blob.Transport.Leanin.Pooled)
     (env : FileEnv)
-    (executor : LeanIn.Runtime.Executor cap)
-    (lp : LeanIn.Runtime.Io.CarrierLoop)
     (request : DownloadRequest) :
     IO (Except DownloadFailure Blob.Transfer.DownloadResult)
 ```
@@ -85,17 +83,21 @@ etag := etag }`:
 
 ## Preconditions
 
-`download` adds no executor, carrier loop, blocking pool, thread, or clock. The caller supplies and
-owns all runtime handles, and must satisfy:
+`download` creates one private single-worker file executor per call for its file actions and adds
+no carrier loop, blocking pool, clock, or transport executor. The caller supplies and owns the
+runtime handles, and must satisfy:
 
-- **Owner thread and loop.** Call `download` on the carrier loop's owner thread inside
-  `LeanIn.Runtime.withCarrierLoop`, with a `Pooled` created by `Blob.Transport.Leanin.Pooled.create`
-  on the same `executor` and `lp`. Pool operations must run on the owner thread; `download` does
-  not hide a violated affinity.
+- **Unpinned caller and pool.** Call `download` from an unpinned task with a `Pooled` built by
+  `Blob.Transport.Leanin.Pooled.create executor config controls` over a caller-owned executor
+  whose carriers are started and kept running, and close the `Pooled` with `Pooled.close` from an
+  unpinned task before stopping the carriers. The pooled transport selects a worker lane
+  round-robin per transport operation and refuses a `PooledM` call made from one of its own
+  executor's worker lanes with a typed failure rather than blocking.
 - **File environment.** Pass a `FileEnv` carrying a caller-owned `LeanIn.Runtime.BlockingPool` and
   its `LeanIn.Runtime.Hooks`. File actions (`openDownloadTemp`, `writeAllAt`, `close`,
-  `commitRename`) are dispatched on the supplied `executor` and `lp` through
-  `LeanIn.Runtime.runOn`, with no nested `withCarrierLoop` and no second loop.
+  `commitRename`) run as `FileM` actions on the call's private file executor through
+  `LeanIn.Runtime.runWith` with that blocking pool and hooks. Executor creation failure returns
+  `.error (.failure (.io "file executor unavailable"))` before the temporary file is opened.
 - **Client and clock.** Pass a `Blob.Client Blob.Transport.Leanin.PooledM` configured by the caller.
   The checks use a fixed clock; a real caller supplies its own clock.
 
@@ -125,6 +127,8 @@ Validation and discovery happen in this order before the temporary file is opene
 7. `planRanges inputLength options.chunkSize` splits the input into contiguous, non-overlapping
    ranges in ascending offset order; its only refusal is `.plan .chunkSizeZero`, already caught in
    step 3.
+8. `download` creates its private single-worker file executor; creation failure returns
+   `.error (.failure (.io "file executor unavailable"))` before the temporary file is opened.
 
 A zero-length object plans an empty range list: no range request is sent, the temporary file is
 opened and committed empty, and the result reports `bytesWritten = 0`, `rangeCount = 0`.
@@ -178,15 +182,18 @@ which returns whole-transfer `.failure .cancelled`.
 
 ## Bounded concurrency and memory
 
-At most `options.concurrency` ranged exchanges are open and outstanding at once. The implementation
-fills up to `min options.concurrency remainingRanges` slots by opening each next range in plan
-order, then pulls one piece from the active stream chosen in round-robin order, writes it at its
-offset, and removes a range only when its stream ends with the exact planned length; a freed slot
-is refilled from the remaining plan immediately.
+At most `min options.concurrency (max 1 (Pooled.workerCount pooled * Pooled.maxConnections
+pooled))` ranged exchanges are open and outstanding at once: the caller's concurrency is capped by
+the pooled transport's total per-worker HTTP/1.1 connection capacity so pre-opened ranges cannot
+fill every worker's connection pool before any body is read. The implementation fills up to `min
+activeRangeLimit remainingRanges` slots by opening each next range in plan order through
+`runPooled`, then pulls one piece from the active stream chosen in round-robin order, writes it at
+its offset, and removes a range only when its stream ends with the exact planned length; a freed
+slot is refilled from the remaining plan immediately.
 
 Memory is bounded by the bound on one carrier read: each active range retains only the single
 piece most recently pulled plus the piece being written, not a whole range or the whole object. The
-plan itself holds range records only. The checks observe at most `concurrency` open range
+plan itself holds range records only. The checks observe at most the active-range cap open range
 exchanges and observe a completed earlier range's bytes in the temporary file while a later range's
 body is still gated.
 
@@ -200,10 +207,18 @@ There are two caller-driven cancellation paths, both returning the whole-transfe
   opening each range, before each pull, and after a piece is pulled before it is written. The
   checks set the token before the call, during a gated `HEAD`, and during a gated range body, and
   observe no later request and no destination or temporary file.
-- **Transport stop.** When the caller's `Controls.stop` token is wired into the `Pooled` controls
-  and set, the transport produces `TransportError.protocol .cancelled`, which `download` maps to
-  `.failure .cancelled` for both an open range and a pull. Cancelling a read blocked in the carrier
-  requires this wired stop token; the request token alone is cooperative between pieces and opens.
+- **Transport stop.** The pooled transport honors the caller `Controls.stop` task returned by the
+  controls factory supplied to `Pooled.create` and produces `TransportError.protocol .cancelled`,
+  which `download` maps to `.failure .cancelled`. A stop that is already signalled (token set or
+  join cell resolved) is refused before any buffered request or streaming open sends request bytes.
+  For a streamed range, the open's head pull and every `next` pull race the stop task; when stop
+  wins, the pooled transport cancels the open `StreamHandle` on its opening worker lane and the
+  pull returns `.cancelled`, which `download` reports as `.failure .cancelled` (the checks set the
+  stop during a gated range body). Two limits apply to caller stop: an in-flight buffered
+  `Client.run` exchange (including a `HEAD` length discovery already dispatched) cannot be
+  preempted mid-exchange by caller stop because the client exposes no per-call cancel handle; and
+  a stop that fires after `Client.openStream` is entered but before a `StreamHandle` exists cannot
+  interrupt the open itself. The request token alone remains cooperative between pieces and opens.
 
 On either path `download` closes all active range streams best-effort, closes the temporary handle
 best-effort, removes the temporary path best-effort, never renames, and leaves the destination
@@ -213,12 +228,13 @@ untouched.
 
 The download checks run against a scripted loopback HTTP/1.1 peer bound to `127.0.0.1` on an
 ephemeral port (`tests/transfer-leanin-download/peer.c`), with a fixed client clock and
-non-production credentials. The peer answers each request head promptly on its own connection so
-opening `concurrency` streams never deadlocks, serves `HEAD` and ranged `GET` modes (exact
-`Content-Range`, missing `Content-Length`, `200`, wrong headers, short and long bodies, provider
-error, and gated bodies released by control lines), and records parsed request records, open
-connection counts, and closes. Assertions bind parsed records, headers, body bytes, and files;
-timeouts are only watchdogs.
+non-production credentials. Each scenario or subcase builds its own `Pooled` over a fresh
+started-carrier executor, closes it with `Pooled.close` while carriers still run, and serves
+`HEAD` and ranged `GET` modes (exact `Content-Range`, missing `Content-Length`, `200`, wrong
+headers, short and long bodies, provider error, the `good8` two-range object, and gated bodies
+released by control lines). The peer records parsed request records, open-connection census
+counts, `OVER` notices, and closes. Assertions bind parsed records, headers, body bytes, and
+files; timeouts are only watchdogs.
 
 Current limits:
 
@@ -228,9 +244,15 @@ Current limits:
 - **No cross-range consistency check.** No `ETag` or `If-Match` consistency across ranges is
   promised; the result `ETag` comes only from the `HEAD` discovery and is `none` when a length is
   declared.
-- **Single owner lane.** The implementation uses multiple open HTTP/1.1 streams serviced by the
-  carrier loop on the owner lane; it does not use multi-worker non-retaining HTTP/1.1 streaming,
-  which is tracked upstream as `sc-http-lean` issue #237.
+- **HTTP/1.1 streaming.** Range bodies use the pooled LeanIn route's non-retaining HTTP/1.1
+  streaming (`StreamOptions.retainBody := false`) across the executor's worker lanes, capped by
+  `Pooled.workerCount * Pooled.maxConnections`; the default `Pooled.Config.protocol` is `.http1`.
+  Explicit `.http2` serves buffered responses only and refuses a non-retaining stream typed before
+  request bytes. H2 large-body non-retaining streaming remains pending upstream follow-up #240;
+  HTTP/1.1 is the large-body default.
+- **Stop preemption limits.** Caller `Controls.stop` is honored before dispatch and for streaming
+  head and `next` pulls, but an in-flight buffered `Client.run` exchange and the interval after
+  `Client.openStream` is entered before a `StreamHandle` exists are not preempted by caller stop.
 - **Best-effort cleanup.** Temporary-path removal on failure or cancellation ignores removal
   errors, so a temporary file can remain if removal itself fails; the destination is still left
   untouched.
@@ -238,12 +260,16 @@ Current limits:
 ## Pins, build, and checks
 
 `packages/transfer-leanin` requires the root `blob` package at `../..`, `blob-transport-leanin`
-from `../transport-leanin`, `sc-http-lean` at tag `v0.27.0`, and `LeanIn` at tag `v0.34.0`.
+from `../transport-leanin`, `sc-http-lean` at tag `v0.28.0`, and `LeanIn` at tag `v0.34.0`.
 `lake-manifest.json` is generated by `lake update` in that package and is not hand-edited. The
 consumer check package `tests/transfer-leanin-download` requires `blob` from `../..`, `http` at
-`v0.27.0`, `transport-leanin` at `v0.27.0` (subdir), `leanin` at `v0.34.0`,
+`v0.28.0`, `transport-leanin` at `v0.28.0` (subdir), `leanin` at `v0.34.0`,
 `blob-transport-leanin` from `../../packages/transport-leanin`, and `blob-transfer-leanin` from
-`../../packages/transfer-leanin`, and links `-luv -lssl -lcrypto`.
+`../../packages/transfer-leanin`, and links `-luv -lssl -lcrypto`. The package pins `sc-http-lean`
+at tag `v0.28.0` (manifest revision `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, annotated tag
+object `d686161ad1564aa7f8488767d2a46011c7b78417`), `LeanIn` at `v0.34.0` (manifest revision
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at tag `v0.8.0` (manifest revision
+`766d720d0cc55416b634772b192f807265c2e6c2`).
 
 From the repository root, inside the flake:
 
@@ -280,3 +306,8 @@ covers:
   `Controls.stop` all return `.failure .cancelled` with no destination or temporary file; and a
   commit rename that cannot replace an existing destination directory returns `.failure (.io _)`
   while leaving that directory intact and removing the temporary path.
+- **DL6 — multi-worker lanes and active-range cap.** Over a two-worker pool
+  (`Pooled.Config{ maxConnections := 1 }`), two sequential ranges land on two distinct accept ids
+  with one request each; and with `concurrency = 4` over four gated ranges, the active-range cap
+  `min 4 (2 * 1) = 2` opens only two ranges before any body is read, then completes all four with
+  no peer `OVER`.

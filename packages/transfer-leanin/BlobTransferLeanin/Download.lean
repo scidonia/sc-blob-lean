@@ -8,9 +8,14 @@
   with a signed inclusive `Range` `GET`, writes every received piece at its offset through
   `Common.writeAllAt`, and commits the temporary file with `Common.commitRename`.
 
-  `download` runs on the carrier loop's owner thread inside `LeanIn.Runtime.withCarrierLoop`; the
-  file actions are dispatched through `LeanIn.Runtime.runOn` on the supplied executor and loop.
-  The caller supplies its own `Pooled`, `FileEnv`, executor, and loop and owns their lifetimes.
+  `download` runs in `IO` from an unpinned task and calls `runPooled` for each transport
+  operation (`HEAD`, range `GET`, stream `next`, and stream `close`), so the pooled transport
+  selects a worker lane per operation without any caller-owned worker or carrier loop. The caller
+  supplies its own `Pooled` and `FileEnv` and owns their lifetimes. File actions run on a private
+  executor through `LeanIn.Runtime.runWith` with the `FileEnv`'s blocking pool and hooks. Active
+  ranges are capped at `min options.concurrency (max 1 (workerCount * maxConnections))` so
+  opening ranges cannot fill the pooled transport's HTTP/1.1 connection capacity before any body
+  is read.
 
   The client (`DownloadRequest.client`) carries credentials, so `DownloadRequest` derives no
   `Repr` and failure details are bounded: they name only a failure class, range numbers, and a
@@ -24,7 +29,9 @@ import BlobTransferLeanin.Common
 import LeanIn.FS.Error
 import LeanIn.FS.File
 import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
+import LeanIn.Task.Error
 
 namespace Blob.Transfer.Leanin
 
@@ -73,17 +80,29 @@ private def isCancelled (cancel : Option LeanIn.Task.Cancel) : IO Bool := do
   | none => pure false
   | some token => LeanIn.Task.Cancel.isSet token
 
-/-- Dispatch one `FileM` action on the caller's loop and executor. -/
-private def runFile {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (executor : LeanIn.Runtime.Executor cap) {α : Type} (action : FileM α) :
+/-- Private file executor for download file actions, separate from the pooled transport's
+executor. -/
+private abbrev FileExecutor := LeanIn.Runtime.Executor 256
+
+private def freshFileExecutor : IO FileExecutor :=
+  LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+
+private def runFileWith {α : Type} (executor : FileExecutor) (action : FileM α) :
     IO (Except LeanIn.FS.FsError α) :=
-  LeanIn.Runtime.runOn lp executor action
+  LeanIn.Runtime.runWith executor IO.monoNanosNow (do pure false) action
+
+/-- Create the private file executor, mapping creation failure to a bounded `.io` failure. -/
+private def createFileExecutor : IO (Except Blob.Transfer.Failure FileExecutor) := do
+  try
+    pure (.ok (← freshFileExecutor))
+  catch _ =>
+    pure (.error (.io "file executor unavailable"))
 
 /-- Close the temporary handle best-effort (returned and thrown failures are ignored). -/
-private def closeHandleBestEffort {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (executor : LeanIn.Runtime.Executor cap) (handle : LeanIn.FS.File) : IO Unit := do
+private def closeHandleBestEffort (executor : FileExecutor) (handle : LeanIn.FS.File) :
+    IO Unit := do
   try
-    let _ ← runFile lp executor (LeanIn.FS.File.close handle)
+    let _ ← runFileWith executor (LeanIn.FS.File.close handle)
     pure ()
   catch _ => pure ()
 
@@ -92,10 +111,9 @@ private def removeFileBestEffort (path : String) : IO Unit := do
   try IO.FS.removeFile path catch _ => pure ()
 
 /-- Close the temporary handle and remove the temporary path, each best-effort. -/
-private def cleanupFailure {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (executor : LeanIn.Runtime.Executor cap) (handle : LeanIn.FS.File)
+private def cleanupFailure (executor : FileExecutor) (handle : LeanIn.FS.File)
     (tempPath : String) : IO Unit := do
-  closeHandleBestEffort lp executor handle
+  closeHandleBestEffort executor handle
   removeFileBestEffort tempPath
 
 /-- Release an active range stream best-effort; closing is not allowed to replace the failure. -/
@@ -190,15 +208,26 @@ private def openRange (pooled : Blob.Transport.Leanin.Pooled) (request : Downloa
       | .ok () =>
           pure (.ok { index := index, range := range, stream := result.stream, received := 0 })
 
-/-- Fill the active set up to `min options.concurrency remaining` by opening the next planned
-ranges in order. A cancellation or failed open returns the failure with the streams that were
-opened in this call so the caller can close them. -/
+/-- The maximum number of active ranges: the caller's concurrency option capped by the pooled
+transport's total per-worker connection capacity. Opening more ranges than the transport can
+admit concurrently would leave earlier requests holding connections while later pre-opened
+requests wait before any body is read. -/
+private def activeRangeLimit (pooled : Blob.Transport.Leanin.Pooled)
+    (request : DownloadRequest) : Nat :=
+  let capacity :=
+    Blob.Transport.Leanin.Pooled.workerCount pooled *
+      Blob.Transport.Leanin.Pooled.maxConnections pooled
+  min request.options.concurrency (max 1 capacity)
+
+/-- Fill the active set up to `activeRangeLimit` or the remaining planned ranges by opening the
+next planned ranges in order. A cancellation or failed open returns the failure with the streams
+that were opened in this call so the caller can close them. -/
 private partial def fillActive
     (pooled : Blob.Transport.Leanin.Pooled)
     (request : DownloadRequest) (plan : Blob.Transfer.Plan.RangePlan)
     (active : Array ActiveRange) (nextIndex : Nat) :
     IO (Except (DownloadFailure × Array ActiveRange) (Array ActiveRange × Nat)) := do
-  if active.size < request.options.concurrency && nextIndex < plan.ranges.size then
+  if active.size < activeRangeLimit pooled request && nextIndex < plan.ranges.size then
     match plan.ranges[nextIndex]? with
     | none => pure (.ok (active, nextIndex))
     | some range =>
@@ -217,9 +246,9 @@ from the next active stream in round-robin order and write a `.data` piece immed
 body that ends before `range.length` are refused. A range is removed only after it reaches `none`
 with the exact length, and its slot is refilled on the next pass while ranges remain. Any failure
 or cancellation closes every active stream best-effort before returning. -/
-private partial def downloadRanges {cap : Nat}
+private partial def downloadRanges
     (pooled : Blob.Transport.Leanin.Pooled)
-    (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : FileExecutor)
     (request : DownloadRequest) (handle : LeanIn.FS.File)
     (plan : Blob.Transfer.Plan.RangePlan)
     (active : Array ActiveRange) (nextIndex rr : Nat) :
@@ -254,7 +283,7 @@ private partial def downloadRanges {cap : Nat}
                   else
                     let remaining := active'.eraseIdx! k
                     let nextRr := if remaining.isEmpty then 0 else k % remaining.size
-                    downloadRanges pooled executor lp request handle plan remaining nextIndex'
+                    downloadRanges pooled executor request handle plan remaining nextIndex'
                       nextRr
               | .ok (some piece) =>
                   if ← isCancelled request.cancel then
@@ -264,18 +293,18 @@ private partial def downloadRanges {cap : Nat}
                     match piece with
                     | .trailers _ =>
                         let nextRr := (k + 1) % active'.size
-                        downloadRanges pooled executor lp request handle plan active'
+                        downloadRanges pooled executor request handle plan active'
                           nextIndex' nextRr
                     | .data bytes =>
                         if bytes.isEmpty then
                           let nextRr := (k + 1) % active'.size
-                          downloadRanges pooled executor lp request handle plan active'
+                          downloadRanges pooled executor request handle plan active'
                             nextIndex' nextRr
                         else if entry.received + bytes.size > entry.range.length then
                           closeActiveStreams pooled active'
                           pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body exceeded the requested length") }))
                         else
-                          match ← runFile lp executor
+                          match ← runFileWith executor
                               (writeAllAt handle
                                 (entry.range.offset + entry.received).toUInt64 bytes) with
                           | .error error =>
@@ -288,23 +317,24 @@ private partial def downloadRanges {cap : Nat}
                               let updated := { entry with received := entry.received + bytes.size }
                               let active'' := active'.set! k updated
                               let nextRr := (k + 1) % active''.size
-                              downloadRanges pooled executor lp request handle plan active''
+                              downloadRanges pooled executor request handle plan active''
                                 nextIndex' nextRr
 
 /-- Download one object to `request.destination` through the pooled LeanIn HTTP/1.1 transport.
 
-The caller runs this on the carrier loop's owner thread inside `LeanIn.Runtime.withCarrierLoop`,
-passing the `Pooled` created on the same executor and loop; file actions are dispatched with
-`LeanIn.Runtime.runOn` on that executor and loop. Options, the zero chunk size, the input length
-bound, and length discovery are refused before the temporary file is opened. On success the
-temporary handle is closed and `commitRename` puts it in place; on failure or cancellation the
-handle is closed best-effort and the temporary path is removed best-effort, the destination is
-never renamed or replaced, and the typed failure is returned. -/
-def download {cap : Nat}
+Run this from an unpinned task with a `Pooled` whose executor carriers the caller keeps running;
+every transport operation runs on a pooled worker lane selected by the adapter, and no caller
+loop or executor is used for transport dispatch. Options, the zero chunk size, the input length
+bound, and length discovery are refused before the temporary file is opened. File actions
+(`openDownloadTemp`, `writeAllAt`, `File.close`, and `commitRename`) run on a private file
+executor with the supplied `FileEnv`'s blocking pool and hooks; executor creation failure is a
+bounded `.io` failure. On success the temporary handle is closed and `commitRename` puts it in
+place; on failure or cancellation the handle is closed best-effort and the temporary path is
+removed best-effort, the destination is never renamed or replaced, and the typed failure is
+returned. -/
+def download
     (pooled : Blob.Transport.Leanin.Pooled)
     (env : FileEnv)
-    (executor : LeanIn.Runtime.Executor cap)
-    (lp : LeanIn.Runtime.Io.CarrierLoop)
     (request : DownloadRequest) :
     IO (Except DownloadFailure Blob.Transfer.DownloadResult) := do
   if ← isCancelled request.cancel then
@@ -328,27 +358,31 @@ def download {cap : Nat}
     | .error error => return .error (.failure (.plan error))
     | .ok plan => pure plan
   let tempPath := request.destination ++ request.options.temporarySuffix
+  let executor ←
+    match ← createFileExecutor with
+    | .ok executor => pure executor
+    | .error failure => return .error (.failure failure)
   let handle ←
-    match ← runFile lp executor (openDownloadTemp env tempPath) with
+    match ← runFileWith executor (openDownloadTemp env tempPath) with
     | .error error =>
         removeFileBestEffort tempPath
         return .error (.failure (failureOfFs error))
     | .ok handle => pure handle
-  match ← downloadRanges pooled executor lp request handle plan #[] 0 0 with
+  match ← downloadRanges pooled executor request handle plan #[] 0 0 with
   | .error failure =>
-      cleanupFailure lp executor handle tempPath
+      cleanupFailure executor handle tempPath
       match failure with
       | .failure cause => return .error (.failure cause)
       | .range cause => return .error (.range cause)
   | .ok () =>
-      match ← runFile lp executor (LeanIn.FS.File.close handle) with
+      match ← runFileWith executor (LeanIn.FS.File.close handle) with
       | .error error =>
-          cleanupFailure lp executor handle tempPath
+          cleanupFailure executor handle tempPath
           return .error (.failure (failureOfFs error))
       | .ok () =>
-          match ← runFile lp executor (commitRename env tempPath request.destination) with
+          match ← runFileWith executor (commitRename env tempPath request.destination) with
           | .error error =>
-              cleanupFailure lp executor handle tempPath
+              cleanupFailure executor handle tempPath
               return .error (.failure (failureOfFs error))
           | .ok () =>
               return .ok

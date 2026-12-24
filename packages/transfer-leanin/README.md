@@ -19,14 +19,17 @@ submodule directly because this root does not re-export them.
 
 ## Download
 
-`BlobTransferLeanin.Download` exposes `DownloadRequest`, `DownloadFailure`, and `download` in
-namespace `Blob.Transfer.Leanin`. `download` validates `DownloadOptions`, discovers the object
-length from `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches
-each range with a signed inclusive `Range` `GET` over the pooled HTTP/1.1 transport, writes each
-piece at its offset through `Common.writeAllAt`, and commits the temporary file through
-`Common.commitRename`. It bounds ranges in flight with `options.concurrency`, reports whole and
-per-range failures, and cancels through `options.cancel` and the caller's `Controls.stop`. See
-`docs/transfer-leanin-download.md` for the API, preconditions, and checks.
+`BlobTransferLeanin.Download` exposes `DownloadRequest`, `DownloadFailure`, and
+`download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)` in namespace
+`Blob.Transfer.Leanin`. `download` validates `DownloadOptions`, discovers the object length from
+`declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range
+with a signed inclusive `Range` `GET` over the pooled HTTP/1.1 transport, writes each piece at its
+offset through `Common.writeAllAt` on a private file executor, and commits the temporary file
+through `Common.commitRename`. Transport calls run through `runPooled` on pooled worker lanes; it
+caps active ranges at `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`,
+reports whole and per-range failures, and cancels through `options.cancel` and the caller's
+`Controls.stop` within the documented stop limits. See `docs/transfer-leanin-download.md` for the
+API, preconditions, and checks.
 
 ## Upload
 
@@ -36,10 +39,11 @@ per-range failures, and cancels through `options.cancel` and the caller's `Contr
 bytes positionally from one `LeanIn.FS.File` handle through a bounded-chunk `Http.BodySource`,
 uploads parts concurrently with `options.concurrency` bounded in flight, retries retryable part
 failures up to `options.maxAttempts`, and completes or aborts with typed `Blob.Transfer.Failure`
-results. A single `PUT` may use an owner-local `Pooled.create` pool; every multipart upload
-requires `Pooled.createShared` with the owner thread driving worker 0 and the carrier loop. See
-`docs/transfer-leanin-upload.md` for the API, semantics, failure mapping, limitations, and
-checks.
+results. Run `uploadFile` from an unpinned task over a `Pooled` built with `Pooled.create` over a
+caller-owned started-carrier executor and closed with `Pooled.close`; every transport operation
+runs through `runPooled`, so the adapter selects a worker lane per operation and multipart
+`IO.asTask` workers need no owner-thread driver. See `docs/transfer-leanin-upload.md` for the API,
+semantics, failure mapping, limitations, and checks.
 
 ## Helpers
 
@@ -83,18 +87,19 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
 The package-local check runs against a fresh temporary directory and prints one `PASS`/`FAIL` line
-per case, exiting nonzero on a mismatch. The upload suite runs as a separate consumer package and
-is not part of the repository gate.
+per case, exiting nonzero on a mismatch. The download and upload suites are separate consumer
+packages and are part of the repository gate.
 
 ## Download and Upload
 
 - Download (`BlobTransferLeanin.Download`) is implemented: it owns range planning, per-range pooled
-  streaming GETs, bounded concurrency, temporary-file download and `commitRename`, cancellation,
+  streaming GETs on worker lanes with active ranges capped by the pool's worker connection
+  capacity, temporary-file download on a private file executor and `commitRename`, cancellation,
   and typed `RangeFailure`s. See `docs/transfer-leanin-download.md` for the API, preconditions, and
   checks.
 - Upload (`BlobTransferLeanin.Upload`) is implemented: it owns single-PUT vs multipart, the
-  streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, retry, and complete/abort typed errors.
-  See `docs/transfer-leanin-upload.md` for the API, semantics, failure mapping, limitations, and
-  checks.
+  streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, worker-lane transport dispatch, retry,
+  and complete/abort typed errors. See `docs/transfer-leanin-upload.md` for the API, semantics,
+  failure mapping, limitations, and checks.
 
 `Common` supplies only the shared positional-file primitives the transfer modules build on.

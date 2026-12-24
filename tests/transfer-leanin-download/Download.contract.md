@@ -2,90 +2,140 @@
 
 These contracts state what a downstream caller observes at the public boundary of
 `Blob.Transfer.Leanin.download`. The caller imports `BlobTransferLeanin.Download` and
-`BlobTransportLeanin`, constructs a pool with `Blob.Transport.Leanin.Pooled.create`, and invokes
-`download` in `IO` on the carrier loop's owner thread inside `LeanIn.Runtime.withCarrierLoop`,
-with a caller-owned `FileEnv` (`BlockingPool` and `Hooks`) and a fixed-clock `Blob.Client PooledM`.
+`BlobTransportLeanin`, builds one `Pooled` with `Blob.Transport.Leanin.Pooled.create executor
+config controls` over a fresh executor whose carriers are started for every worker
+(`LeanIn.Runtime.startCarriersFrom executor 0 (LeanIn.Sched.Executor.workerCount executor)`), and
+invokes `download pooled env request` in `IO` from the unpinned caller, with a caller-owned
+`FileEnv` (`BlockingPool` and `Hooks`) and a fixed-clock `Blob.Client PooledM`; no carrier loop or
+owner-thread driving is used. Each scenario or independent subcase closes its pool with
+`Pooled.close` while the carriers still run, then stops and joins the carriers and shuts down the
+blocking pool, peer, and temporary directory.
 
 Each case runs against a fresh scripted loopback peer (`peer.c`) bound only to `127.0.0.1` on an
-ephemeral port, with a fresh temporary destination directory and a fresh carrier loop. The peer
-reports structured records on standard output — `PORT <port>`,
-`REQUEST <acceptId> <ordinal> <method> <path> <range>` (the range field is `-` when absent,
-otherwise the exact `Range` header value), and `CLOSED <acceptId>` — and ends on a `QUIT` line on
-its standard input. The consumer binds parsed method, path, and Range pairs and file bytes by
-parsing these records rather than matching tokens in concatenated text. The peer's records are
-the mock; no model, clock, or public network is involved, and no assertion depends on elapsed
-time. The package pins `sc-http-lean` at `v0.28.0` (manifest revision
-`bf55551a257b6e5f16b24fe1b19098efdf725bb9`), LeanIn at `v0.34.0` (manifest revision
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at `v0.8.0` (manifest revision
+ephemeral port, with a fresh temporary destination directory. The peer reports structured records
+on standard output — `PORT <port>`, `REQUEST <acceptId> <ordinal> <method> <path> <range>` (the
+range field is `-` when absent, otherwise the exact `Range` header value), `CLOSED <acceptId>`,
+`CENSUS <open> <maxOpen> <requested> <over>`, and `OVER <acceptId> <reason>` — and ends on a
+`QUIT` line on its standard input. The consumer binds parsed accept ids, ordinals, method, path,
+Range pairs, census counts, and file bytes by parsing these records rather than matching tokens in
+concatenated text. The peer's records are the mock; no model, clock, or public network is
+involved, and no assertion depends on elapsed time. The package pins `sc-http-lean` at `v0.28.0`
+(manifest revision `bf55551a257b6e5f16b24fe1b19098efdf725bb9`), LeanIn at `v0.34.0` (manifest
+revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at `v0.8.0` (manifest revision
 `766d720d0cc55416b634772b192f807265c2e6c2`).
 
-The check (`DownloadContract.lean`, built and run by `run.sh`) prints one `PASS` or `FAIL` line per
-assertion and exits nonzero on any mismatch; a case that silently skips is a defect.
+The check (`DownloadContract.lean`, built and executed by `run.sh`) prints one `PASS` or `FAIL`
+line per assertion and exits nonzero on any mismatch; a case that silently skips is a defect.
 
 ## Base revision observation
 
-The `Blob.Transfer.Leanin.Download` module and its `download` entry point are a new surface at
-base revision `de2436a7f1e803a368e043440a45bb6e92445234`.
+Observed at base revision `130e5a08497b0a663b7fd21a51483fa2cdf81403`.
 
-Absence evidence, on the `git cat-file -e` path detector:
-
-```
-$ git cat-file -e de2436a7f1e803a368e043440a45bb6e92445234:packages/transfer-leanin/BlobTransferLeanin/Download.lean
-fatal: path 'packages/transfer-leanin/BlobTransferLeanin/Download.lean' exists on disk, but not in 'de2436a7f1e803a368e043440a45bb6e92445234'
-exit 128
-```
-
-Detector-validity control, the same path detector on an existing sibling module:
+The base tree already carries the download boundary and an old pooled route. The old
+`packages/transfer-leanin/BlobTransferLeanin/Download.lean` declares the five-argument
+`download` with file actions dispatched through `LeanIn.Runtime.runOn`:
 
 ```
-$ git cat-file -e de2436a7f1e803a368e043440a45bb6e92445234:packages/transfer-leanin/BlobTransferLeanin/Common.lean
+$ git grep -n 'def download' 130e5a08497b0a663b7fd21a51483fa2cdf81403 -- packages/transfer-leanin/BlobTransferLeanin/Download.lean
+130e5a08497b0a663b7fd21a51483fa2cdf81403:packages/transfer-leanin/BlobTransferLeanin/Download.lean:220:private partial def downloadRanges {cap : Nat}
+130e5a08497b0a663b7fd21a51483fa2cdf81403:packages/transfer-leanin/BlobTransferLeanin/Download.lean:303:def download {cap : Nat}
 exit 0
 ```
 
-Equivalent-exposure check across the base tree's Lean sources — no download implementation exists
-under any name; the only match is a prose comment in the package root:
+The old `pooled` transport is supplied by `Pooled.create`/`Pooled.createShared` over the pinned
+`Http.Session.Pool` route; the base `Pooled.lean` declares:
 
 ```
-$ git grep -n -E 'BlobTransferLeanin\.Download|def download' de2436a7f1e803a368e043440a45bb6e92445234 -- 'packages/**/*.lean'
-de2436a7f1e803a368e043440a45bb6e92445234:packages/transfer-leanin/BlobTransferLeanin.lean:9:  Download and Upload arrive as later submodules (`BlobTransferLeanin.Download`,
+$ git grep -n -E 'def create|def createShared|def sweep' 130e5a08497b0a663b7fd21a51483fa2cdf81403 -- packages/transport-leanin/BlobTransportLeanin/Pooled.lean
+130e5a08497b0a663b7fd21a51483fa2cdf81403:packages/transport-leanin/BlobTransportLeanin/Pooled.lean:76:def create {cap : Nat}
+130e5a08497b0a663b7fd21a51483fa2cdf81403:packages/transport-leanin/BlobTransportLeanin/Pooled.lean:89:def createShared {cap : Nat}
+130e5a08497b0a663b7fd21a51483fa2cdf81403:packages/transport-leanin/BlobTransportLeanin/Pooled.lean:99:def sweep (pooled : Pooled) : IO Unit :=
 exit 0
 ```
 
-Alternative-name equivalent-exposure check across the base tree's `packages/` sources — the only
-matches are the shared file helpers, their documentation, and the helper check; no download
-orchestration exists under any of these names:
+The base old-API download suite was exercised at this revision in an isolated git-archive copy;
+it exited 0 with `214 checks passed`, including `PASS DL1 result.bytesWritten` and
+`PASS DL5.8 Range pair set`.
+
+That suite covers DL1–DL5 over the old `Pooled.create` route under `withCarrierLoop` and the old
+five-argument `download pooled env executor lp request`.
+
+The current scenario bytes call the new `Pooled.Config`/`Pooled.create`/`Pooled.close` shape and
+the three-argument `download pooled env request` from a started-carrier pool; compiling them
+against this base fails on the absent new API and the changed signature, observed output:
 
 ```
-$ git grep -n -E 'downloadObjectToFile|downloadToFile|openDownloadTemp|writeAllAt' de2436a7f1e803a368e043440a45bb6e92445234 -- packages/
-exit 0 (only Common helpers in packages/transfer-leanin/BlobTransferLeanin/Common.lean, their prose in packages/transfer-leanin/BlobTransferLeanin.lean and packages/transfer-leanin/README.md, and helper usage in packages/transfer-leanin/check/Main.lean; no download orchestration)
+error: DownloadContract.lean:272:22: Application type mismatch: The argument
+error: DownloadContract.lean:280:11: Unknown constant `Blob.Transport.Leanin.Pooled.Config`
+error: DownloadContract.lean:305:30: Application type mismatch: The argument
+error: DownloadContract.lean:306:10: Invalid dotted identifier notation: The expected type of `.error` could not be determined
+error: DownloadContract.lean:694:30: Application type mismatch: The argument
+error: DownloadContract.lean:991:30: Application type mismatch: The argument
+error: build failed
+exit 1
 ```
 
-The consumer test tree is absent at the base revision:
+That compile failure is prerequisite absence evidence for the migrated API, not an assertion
+failure; no runtime assertion is reached at the base for the migrated bytes.
 
-```
-$ git ls-tree de2436a7f1e803a368e043440a45bb6e92445234 -- tests/transfer-leanin-download
-exit 0 (empty)
-```
+Base observations per scenario:
 
-At the base revision the module `BlobTransferLeanin.Download` is absent, so importing it fails
-and there is no pre-change observation.
+- DL1–DL5 are outcomes the old-API transfer suite exercises and passes at base (214 checks, exit
+  0). The migrated bytes fail compile at base on `Pooled.Config`/the new `Pooled.create` signature
+  and the three-argument `download`, so each is `prerequisite-blocked`; their green result on the
+  current bytes preserves the old-route outcome and is distinguished by the base old-suite pass
+  and the base compile gap.
+- DL6 is changed behaviour at the existing `download` boundary: two-worker lane spread for
+  sequential ranges and an active-range cap derived from worker count and per-worker
+  `maxConnections`. An isolated base-revision check over the old public API — a two-worker
+  executor, `withCarrierLoop`, `Pooled.create poolConfig leaninConfig executor lp liveControls`
+  with `poolConfig := { maxIdlePerOrigin := 1, now := pure 0 }`, and the old five-argument
+  `download` — exited 1 with its own assertions failing (`11 of 28 checks failed`):
+
+  ```
+  PASS DL6.1 Range pair set
+  FAIL DL6.1 two distinct accept ids: expected 2, got 1
+  FAIL DL6.1 each accept carries exactly one GET /bucket/key at ordinal 1: the condition was false
+  FAIL DL6.2 result is ok: Blob.Transfer.Leanin.DownloadFailure.range
+    { index := 2,
+      range := { offset := 8, length := 4 },
+      failure := Blob.Transfer.Failure.object
+                   (Blob.S3.Object.Failure.transport
+                     (Blob.TransportError.protocol (Http.Engine.Failure.wire (Http.Wire.WireError.headIncomplete)))) }
+  FAIL DL6.2 request count is 4: expected 4, got 2
+  FAIL DL6.2 Range pair set: expected [(0, 3), (4, 7), (8, 11), (12, 15)], got [(0, 3), (4, 7)]
+  FAIL DL6.2 no OVER records: expected 0, got 1
+  FAIL DL6.2 first census (openCount,maxOpen,requested,overCount): expected { openCount := 2, maxOpen := 2, requested := 2, overCount := 0 }, got { openCount := 0, maxOpen := 2, requested := 2, overCount := 1 }
+  FAIL DL6.2 final census requested: expected 4, got 2
+  FAIL DL6.2 final census overCount: expected 0, got 1
+  11 of 28 checks failed
+  exit 1
+  ```
+
+  DL6.1 observed the old route pinning worker 0 and reusing one idle carrier for both sequential
+  ranges: one accept id carried both requests instead of two distinct accept ids. DL6.2 observed
+  the old route opening ranges beyond the peer connection cap: the peer emitted one `OVER`, the
+  old download returned a typed range failure for range index 2 (`offset := 8`, `length := 4`)
+  with an HTTP/1.1 head-incomplete wire failure, and the peer recorded two requests rather than
+  four. No `new surface` claim applies: the download boundary exists at base under the old API.
 
 ## Scenarios
 
 ### DL1 — a declared-length download writes every planned range at its offset and commits by rename
 
-- **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and `BlobTransportLeanin`
-  and invoking `Blob.Transfer.Leanin.download` on the carrier-loop owner thread inside
-  `LeanIn.Runtime.withCarrierLoop` with `Pooled.create` on the same executor and loop, a
-  caller-owned `FileEnv`, and a fixed-clock `Blob.Client PooledM`.
-- **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback TCP peer on `127.0.0.1`;
-  a temporary directory destination.
+- **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and `BlobTransportLeanin`,
+  building one `Pooled` over a fresh one-worker started-carrier executor with default
+  `Pooled.Config` (`protocol := .http1`, `maxConnections := 1`), and invoking
+  `Blob.Transfer.Leanin.download pooled env request` in `IO` from the unpinned caller with a
+  caller-owned `FileEnv` and a fixed-clock `Blob.Client PooledM`.
+- **Boundary:** public `Blob.Transfer.Leanin.download` in `IO` (three-argument signature);
+  loopback TCP peer on `127.0.0.1`; a temporary directory destination.
 - **Given:** one fresh peer serving the 11-byte object `hello world`; bucket `bucket`, key `key`;
   destination `<tmp>/object.bin`; options `{ chunkSize := 4, concurrency := 1, temporarySuffix :=
   ".part" }`; `declaredLength := some 11`; no cancel token. The peer answers any ranged `GET`
   with `206`, exact `Content-Range: bytes <start>-<end>/11`, `Content-Length`, and exactly the
-  requested object slice.
-- **When:** the caller invokes `download pooled env executor lp request` once.
+  requested object bytes.
+- **When:** the caller invokes `download pooled env request` once.
 - **Then:** the result is `.ok result` with `result.bytesWritten = 11`, `result.rangeCount = 3`,
   and `result.etag = none`; the destination file exists and its bytes equal `hello world`; the
   temporary path `<tmp>/object.bin.part` does not exist; the peer's parsed `REQUEST` records
@@ -95,7 +145,8 @@ and there is no pre-change observation.
   no `HEAD` request was recorded.
 - **Why:** the download splits the declared length by the shared plan, writes each range at its
   offset, and commits the completed temporary file into place without a `HEAD`.
-- **Reachability:** `new surface`; absent boundary recorded above.
+- **Reachability:** `prerequisite-blocked`; base old suite passed (DL1 among 214 checks), current
+  bytes fail compile on the absent new API and signature at base.
 - **Mock shape:** scripted loopback `peer.c` in `good11` mode; parsed `PORT`/`REQUEST`/`CLOSED`
   records; no model, clock, or public network.
 - **Paths:** `tests/transfer-leanin-download/Download.contract.md`,
@@ -104,16 +155,18 @@ and there is no pre-change observation.
   `tests/transfer-leanin-download/lakefile.lean`, `tests/transfer-leanin-download/lean-toolchain`.
 - **Focused command:**
 ```bash
-flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
+nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 ```
 
 ### DL2 — omitted length uses one signed HEAD; supplied length issues no HEAD; missing Content-Length is refused before any file
 
-- **Actor:** the same downstream caller and runtime setup as DL1.
+- **Actor:** the same downstream caller, with one fresh one-worker started-carrier default `Pooled`
+  and fresh peer and temporary directory per independent subcase, invoking `download pooled env
+  request` from the unpinned caller.
 - **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback peer `HEAD` and `GET`
   records; destination and temporary paths in a fresh temporary directory.
-- **Given / When / Then:** three independent fresh setups (each its own peer and temporary
-  directory), one download action per setup:
+- **Given / When / Then:** three independent fresh setups (each its own peer, executor, pool, and
+  temporary directory), one download action per setup:
   1. **Omitted length.** Peer `HEAD /bucket/key` answers `200` with `Content-Length: 11` and
      `ETag: "etag-a"` and no body; ranged `GET`s serve the `hello world` object as in DL1.
      Request `declaredLength := none`, `chunkSize := 4`, `concurrency := 1`, destination
@@ -137,7 +190,8 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
 - **Why:** length discovery is explicit and bounded: a caller-supplied length avoids `HEAD`, an
   omitted length gets it from one signed `HEAD` including the ETag, and an unusable `HEAD` is
   refused before any temporary file or range request.
-- **Reachability:** `new surface`; absent boundary recorded above.
+- **Reachability:** `prerequisite-blocked`; base old suite passed (DL2 among 214 checks), current
+  bytes fail compile at base on the absent new API and signature.
 - **Mock shape:** scripted loopback `peer.c` in `good11` and `head-no-length11` modes; peer `HEAD`
   responses configure `Content-Length` and `ETag` per case and log `REQUEST ... HEAD ...`
   separately from `GET`; no model, clock, or public network.
@@ -146,14 +200,15 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
 
 ### DL3 — range responses that do not match the planned range fail typed with RangeFailure and leave no destination or temporary file
 
-- **Actor:** the same downstream caller and runtime setup as DL1.
+- **Actor:** the same downstream caller, with one fresh one-worker started-carrier default `Pooled`
+  per independent subcase, invoking `download pooled env request` from the unpinned caller.
 - **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback peer range responses;
   destination and temporary paths in a fresh temporary directory.
-- **Given / When / Then:** independent fresh setups (each own peer and temporary directory), one
-  `download` call per setup, object `abcdefgh` (8 bytes), `declaredLength := some 8`, `chunkSize :=
-  4`, `concurrency := 1` (ranges `{0,4}` and `{4,4}`), destination `<tmp>/object.bin`, temporary
-  suffix `".part"`. The peer serves range 0 correctly (`206`, `Content-Range: bytes 0-3/8`) and
-  misbehaves on range 1 unless noted:
+- **Given / When / Then:** independent fresh setups (each own peer, executor, pool, and temporary
+  directory), one `download` call per setup, object `abcdefgh` (8 bytes), `declaredLength := some
+  8`, `chunkSize := 4`, `concurrency := 1` (ranges `{0,4}` and `{4,4}`), destination
+  `<tmp>/object.bin`, temporary suffix `".part"`. The peer serves range 0 correctly (`206`,
+  `Content-Range: bytes 0-3/8`) and misbehaves on range 1 unless noted:
   1. **Positive control — `200` for a single whole-object range.** Request `declaredLength := some
      4`, `chunkSize := 4` (one range `{0,4}`); peer answers `200`, `Content-Length: 4`, body
      `abcd`, no `Content-Range`. The result is `.ok` with `bytesWritten = 4`, `rangeCount = 1`,
@@ -183,7 +238,8 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
   temporary path is removed; assertions match constructors and structural fields, not prose.
 - **Why:** a range download must not accept bytes from a response that does not exactly match its
   planned range, and the refusing path is typed per range and leaves no destination artifact.
-- **Reachability:** `new surface`; absent boundary recorded above.
+- **Reachability:** `prerequisite-blocked`; base old suite passed (DL3 among 214 checks), current
+  bytes fail compile at base on the absent new API and signature.
 - **Mock shape:** scripted loopback `peer.c` in `dl3-1` through `dl3-7` modes, scripting
   `200`/`206`, `Content-Range`, `Content-Length` or chunked framing, and body length per case, and
   logging parsed `REQUEST` records; no model, clock, or public network.
@@ -193,41 +249,43 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
 ### DL4 — bounded concurrency and incremental writes to the temporary file
 
 - **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and
-  `BlobTransportLeanin` and invoking `Blob.Transfer.Leanin.download` on the carrier-loop owner
-  thread inside `LeanIn.Runtime.withCarrierLoop` with `Pooled.create` on the same executor and
-  loop, a caller-owned `FileEnv`, and a fixed-clock `Blob.Client PooledM`, while a separate
-  controller task drives the scripted peer over its standard input and output.
+  `BlobTransportLeanin`, building one `Pooled` per subcase over a fresh one-worker started-carrier
+  executor with a caller-supplied `Pooled.Config`, and invoking
+  `Blob.Transfer.Leanin.download pooled env request` in `IO` from the unpinned caller with a
+  caller-owned `FileEnv` and a fixed-clock `Blob.Client PooledM`, while a separate controller task
+  drives the scripted peer over its standard input and output.
 - **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback TCP peer on `127.0.0.1`
   whose gated responses are driven by a controller task; temporary destination directory.
 - **Given / When / Then:** two independent fresh setups (each its own peer, temporary directory,
-  and carrier loop), one `download` call per setup, `declaredLength` supplied (so no `HEAD`),
-  `temporarySuffix := ".part"`, destination `<tmp>/object.bin`, and pool configuration
-  `maxIdlePerOrigin := 4`, `now := pure 0`:
-  1. **Concurrency 2 over 4 gated ranges.** Object length 16 bytes `abcdefghijklmnop`,
-     `chunkSize := 4`, `concurrency := 2` (ranges `{0,4}`, `{4,4}`, `{8,4}`, `{12,4}`). Peer mode
-     `dl4-conc` accepts at most 2 open connections (cap 2), sends every range response head
-     immediately with exact `Content-Range`/`Content-Length`, and holds each range body until
-     `RELEASE <acceptId>`. The peer records `REQUEST <accept> <ordinal> GET /bucket/key <range>`,
-     emits `CENSUS <open> <maxOpen> <requested> <over>` on a `CENSUS` line on its standard input,
-     emits `OVER <accept> <reason>` and closes the connection if a new connection is accepted
-     while `open ≥ cap` or a new request arrives on a connection whose previous response body has
-     not been sent, and counts open TCP connections from accept until close. The controller task
-     is the sole peer stdout reader during the interaction: it reads events until it has parsed
-     exactly two `REQUEST` records (the first two planned ranges `{(0,3), (4,7)}` in either
-     order); before sending any `RELEASE` it sends `CENSUS` and records the reply; it then sends
-     `RELEASE` for both accept ids; for each subsequent `REQUEST` (the remaining ranges
-     `{(8,11), (12,15)}`) it sends `RELEASE <acceptId>`; after all four requests have been seen
-     and released it sends a final `CENSUS`, reads the reply, and returns its collected events
-     and census records. The controller blocks on peer stdout lines (read timeout is a watchdog
-     only) and never sleeps or polls. After the download returns, the test body sends `QUIT` and
-     collects any remaining lines; all peer stdin writes are serialized. Then: the result is
-     `.ok` with `bytesWritten = 16`, `rangeCount = 4`, `etag = none`; destination bytes equal
-     `abcdefghijklmnop`; the temporary path is absent; the parsed `REQUEST` records are exactly
-     four `GET /bucket/key` with range-pair set `{(0,3), (4,7), (8,11), (12,15)}` each once and
-     no `HEAD`; the first `CENSUS` is `(open=2, maxOpen=2, requested=2, over=0)`; the final
-     `CENSUS` has `requested = 4`, `maxOpen ≤ 2`, `over = 0`; no `OVER` record appears anywhere
-     in the collected peer lines.
-  2. **Concurrency 1 over 2 gated ranges.** Object length 8 bytes `abcdefgh`, `chunkSize := 4`,
+  executor, and pool), one `download` call per setup, `declaredLength` supplied (so no `HEAD`),
+  `temporarySuffix := ".part"`, destination `<tmp>/object.bin`:
+  1. **Concurrency 2 over 4 gated ranges.** Pool `Pooled.Config{ maxConnections := 2 }` on the
+     one-worker executor (active range cap `min 2 (1 * 2) = 2`). Object length 16 bytes
+     `abcdefghijklmnop`, `chunkSize := 4`, `concurrency := 2` (ranges `{0,4}`, `{4,4}`, `{8,4}`,
+     `{12,4}`). Peer mode `dl4-conc` accepts at most 2 open connections (cap 2), sends every range
+     response head immediately with exact `Content-Range`/`Content-Length`, and holds each range
+     body until `RELEASE <acceptId>`. The peer records `REQUEST <accept> <ordinal> GET /bucket/key
+     <range>`, emits `CENSUS <open> <maxOpen> <requested> <over>` on a `CENSUS` line on its
+     standard input, emits `OVER <accept> <reason>` and closes the connection if a new connection
+     is accepted while `open ≥ cap` or a new request arrives on a connection whose previous
+     response body has not been sent, and counts open TCP connections from accept until close.
+     The controller task is the sole peer stdout reader during the interaction: it reads events
+     until it has parsed exactly two `REQUEST` records (the first two planned ranges `{(0,3),
+     (4,7)}` in either order); before sending any `RELEASE` it sends `CENSUS` and records the
+     reply; it then sends `RELEASE` for both accept ids; for each subsequent `REQUEST` (the
+     remaining ranges `{(8,11), (12,15)}`) it sends `RELEASE <acceptId>`; after all four requests
+     have been seen and released it sends a final `CENSUS`, reads the reply, and returns its
+     collected events and census records. The controller blocks on peer stdout lines (read timeout
+     is a watchdog only) and never sleeps or polls. After the download returns, the test body
+     sends `QUIT` and collects any remaining lines; all peer stdin writes are serialized. Then:
+     the result is `.ok` with `bytesWritten = 16`, `rangeCount = 4`, `etag = none`; destination
+     bytes equal `abcdefghijklmnop`; the temporary path is absent; the parsed `REQUEST` records
+     are exactly four `GET /bucket/key` with range-pair set `{(0,3), (4,7), (8,11), (12,15)}`
+     each once and no `HEAD`; the first `CENSUS` is `(open=2, maxOpen=2, requested=2, over=0)`;
+     the final `CENSUS` has `requested = 4`, `maxOpen ≤ 2`, `over = 0`; no `OVER` record appears
+     anywhere in the collected peer lines.
+  2. **Concurrency 1 over 2 gated ranges.** Pool default `Pooled.Config{}` (`maxConnections := 1`)
+     on the one-worker executor. Object length 8 bytes `abcdefgh`, `chunkSize := 4`,
      `concurrency := 1` (ranges `{0,4}`, `{4,4}`). Peer mode `dl4-seq` is the same gated peer
      with cap 1, object `abcdefgh`. The controller task reads the first `REQUEST` (range
      `bytes=0-3`) and sends `RELEASE` for its accept id; it reads until the second `REQUEST`
@@ -246,26 +304,29 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
 - **Why:** the download must bound in-flight ranges by the configured concurrency and write
   received pieces into the temporary file as they arrive rather than buffering the object or
   waiting for commit.
-- **Reachability:** `new surface`; absent boundary recorded above.
-- **Mock shape:** existing loopback `peer.c` extended with `dl4-conc` (cap 2, 16-byte object)
-  and `dl4-seq` (cap 1, 8-byte object) modes: immediate response heads, bodies held until
-  `RELEASE <acceptId>`, `CENSUS`/`OVER` records on stdout, and `RELEASE`/`CENSUS`/`QUIT` lines
-  on stdin, with connection-cap enforcement; the contract appends a controller task and DL4
-  assertions; no model, clock, sleep/polling, or public network.
+- **Reachability:** `prerequisite-blocked`; base old suite passed (DL4 among 214 checks) with the
+  old `dl4PoolConfig { maxIdlePerOrigin := 4, now := pure 0 }` and old `download ... executor lp`
+  under `withCarrierLoop`; current bytes fail compile at base on the absent new API and signature.
+- **Mock shape:** existing loopback `peer.c` `dl4-conc` (cap 2, 16-byte object) and `dl4-seq` (cap
+  1, 8-byte object): immediate response heads, bodies held until `RELEASE <acceptId>`,
+  `CENSUS`/`OVER` records on stdout, and `RELEASE`/`CENSUS`/`QUIT` lines on stdin, with
+  connection-cap enforcement; the contract appends a controller task and DL4 assertions; no
+  model, clock, sleep/polling, or public network.
 - **Paths:** same suite files.
 - **Focused command:** same as DL1.
 
 ### DL5 — whole-transfer refusals, cancellation, and commit failure leave no destination
 
 - **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and
-  `BlobTransportLeanin` and running `Blob.Transfer.Leanin.download` on the carrier-loop owner
-  thread inside `LeanIn.Runtime.withCarrierLoop` with `Pooled.create` on the same executor and
-  loop, a caller-owned `FileEnv`, and a fixed-clock `Blob.Client PooledM`; for gated cases a
-  separate controller task drives the peer's standard input and output.
+  `BlobTransportLeanin`, building one fresh one-worker started-carrier default `Pooled` per
+  independent subcase, and running `Blob.Transfer.Leanin.download pooled env request` from the
+  unpinned caller with a caller-owned `FileEnv` and a fixed-clock `Blob.Client PooledM`; DL5.5 and
+  DL5.6 use a separate controller task for the gated peer; DL5.7 passes a shared stop controls
+  factory to `Pooled.create`.
 - **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; loopback TCP peer on `127.0.0.1`;
   destination and temporary paths in a fresh temporary directory per case.
 - **Given / When / Then:** eight independent fresh setups (each its own peer, temporary directory,
-  and carrier loop; no cross-case coupling), one `download` call per setup, destination
+  executor, and pool; no cross-case coupling), one `download` call per setup, destination
   `<tmp>/object.bin`, temporary suffix `".part"`:
   1. **Option refusal before effects.** `declaredLength := none`, `chunkSize := 4`,
      `concurrency := 0`; peer mode `good11`. The result matches `.error (.failure (.options _))`
@@ -319,17 +380,69 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin
 - **Why:** failures and cancellation must be typed at the right scope, must occur before any file
   or request effect where possible, and must never leave a destination file or temporary path
   behind.
-- **Reachability:** `new surface` — the module and `download` do not exist at base revision
-  `de2436a7f1e803a368e043440a45bb6e92445234`; the base observation above applies unchanged (no
-  reconstructed cut).
-- **Mock shape:** existing loopback `peer.c` extended additively with `dl5-head-404`,
-  `dl5-head-gate`, and `dl5-gate` modes; `RELEASE <acceptId>` releases a held HEAD head or held
-  range body, and `QUIT` exits. The contract appends a shared-stop controls helper and DL5 case
-  checks; no model, clock, sleep/polling, or public network.
+- **Reachability:** `prerequisite-blocked`; base old suite passed (DL5 among 214 checks) including
+  `DL5.7 result is .error (.failure .cancelled)` over the old `Pooled.create`/`withCarrierLoop`
+  route and old five-argument `download`; current bytes fail compile at base on the absent new
+  API and signature.
+- **Mock shape:** existing loopback `peer.c` `good11`, `dl5-head-404`, `dl5-head-gate`, `dl5-gate`
+  modes; `RELEASE <acceptId>` releases a held HEAD head or held range body, and `QUIT` exits. The
+  contract appends a shared-stop controls helper and DL5 case checks; no model, clock,
+  sleep/polling, or public network.
 - **Paths:** `tests/transfer-leanin-download/Download.contract.md`,
   `tests/transfer-leanin-download/DownloadContract.lean`,
   `tests/transfer-leanin-download/peer.c`.
 - **Focused command:**
 ```bash
-flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
+nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 ```
+
+### DL6 — multi-worker range download spreads ranges across worker lanes and caps active ranges to worker capacity
+
+- **Actor:** a downstream transfer caller importing `BlobTransferLeanin.Download` and
+  `BlobTransportLeanin`, with a fresh two-worker executor (`Executor.new 256 2`), carriers started
+  for both workers, and one `Pooled.create executor { maxConnections := 1 } controls` (default
+  `.http1`), invoking `download pooled env request` in `IO` from the unpinned caller with no
+  carrier loop or owner-thread driving; each subcase has its own fresh peer, executor, and
+  temporary directory.
+- **Boundary:** public three-argument `download` in `IO` over a two-worker pooled transport;
+  loopback peer structured `REQUEST`/`CENSUS`/`OVER` records bound by accept id, ordinal, and
+  Range pair; destination and temporary files.
+- **Observable outcome:**
+  1. **DL6.1 lane spread (sequential range reads).** Fresh `good8` peer serving keep-alive
+     `abcdefgh`; request `declaredLength := some 8`, `chunkSize := 4`, `concurrency := 1`,
+     `temporarySuffix := ".part"`. Result `.ok` with `bytesWritten = 8`, `rangeCount = 2`,
+     `etag = none`; destination bytes `abcdefgh`; temp absent; parsed `REQUEST` records are
+     exactly two `GET /bucket/key`, one `Range: bytes=0-3` and one `Range: bytes=4-7` (set
+     exact, each once), no `HEAD`; the two requests carry two distinct accept ids, each carrying
+     exactly one request at ordinal `1` and path `/bucket/key`. (Two sequential range opens
+     through a two-worker `maxConnections := 1` pool land on two worker connections; no accept
+     carries both ranges.)
+  2. **DL6.2 active-range cap over gated ranges.** Peer `dl4-conc` (cap 2, 16-byte object, gated
+     bodies released by `RELEASE <acceptId>`, `CENSUS`/`OVER` records), object
+     `abcdefghijklmnop`, `chunkSize := 4`, `concurrency := 4` (`Pooled.Config{ maxConnections :=
+     1 }`, two workers; active range limit `min 4 (2 * 1) = 2`), controller task following the
+     existing DL4 protocol: reads the first two `REQUEST`s, sends `CENSUS` and records it,
+     releases both accept ids, then releases each subsequent range `REQUEST`, then sends final
+     `CENSUS`; result `.ok` with `bytesWritten = 16`, `rangeCount = 4`, `etag = none`;
+     destination bytes `abcdefghijklmnop`; temp absent; parsed requests are exactly four
+     `GET /bucket/key` with Range pair set `{(0,3), (4,7), (8,11), (12,15)}` each once and no
+     `HEAD`; first `CENSUS` is `(open=2, maxOpen=2, requested=2, over=0)` (only the capped two
+     active ranges were opened before any body was read); final `CENSUS` has `requested = 4`,
+     `maxOpen ≤ 2`, `over = 0`; no `OVER` record anywhere. No assertion depends on elapsed
+     time; the peer gate and controller events are the synchronisation points with watchdogs
+     only.
+- **Why:** range download must use the available worker lanes and respect each worker's
+  connection capacity instead of opening more ranges than the transport can admit.
+- **Reachability:** `red`; an isolated base-revision check over the old public API failed its own `Then` assertions
+  (two distinct accept ids and one request per accept for DL6.1; `.ok`/census/`over = 0` for
+  DL6.2) while the migrated scenario bytes fail compile at base on the new API (prerequisite
+  compile gap, not the red).
+- **Mock shape:** existing download `peer.c` routes preserved; additive `good8` mode serves
+  `abcdefgh` with HEAD 200 `Content-Length: 8` ETag `"etag-b"` and ranged GET 206 exact
+  `Content-Range: bytes <start>-<end>/8`, exact `Content-Length`, exact bytes, keep-alive, same
+  structured `REQUEST`/`CLOSED` records; existing `dl4-conc` and `CENSUS`/`OVER`/`RELEASE`
+  controls reused for DL6.2. No model, public network, or elapsed-time assertion.
+- **Paths:** `tests/transfer-leanin-download/DownloadContract.lean`,
+  `tests/transfer-leanin-download/Download.contract.md`,
+  `tests/transfer-leanin-download/peer.c`.
+- **Focused command:** `nix develop path:$PWD -c tests/transfer-leanin-download/run.sh`.

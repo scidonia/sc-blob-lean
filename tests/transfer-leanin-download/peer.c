@@ -13,6 +13,8 @@
  * `QUIT` line on standard input ends the process after flushing its records.
  *
  * Modes (argv[1]):
+ *   good8             object "abcdefgh"; HEAD 200 Content-Length 8 ETag "etag-b";
+ *                     ranged GET 206 exact Content-Range and slice.
  *   good11            object "hello world"; HEAD 200 Content-Length 11 ETag "etag-a";
  *                     ranged GET 206 exact Content-Range and slice.
  *   head-no-length11  HEAD 200 with ETag and no Content-Length; GET answers 500.
@@ -488,6 +490,9 @@ static int handle_request(int fd, const Head *head) {
     if (strcmp(mode, "head-no-length11") == 0) {
       return send_buffered(fd, 200, "OK", NULL, NULL, "\"etag-a\"", NULL, 0);
     }
+    if (strcmp(mode, "good8") == 0) {
+      return send_head_good(fd, "8", "\"etag-b\"");
+    }
     if (strcmp(mode, "dl3-1") == 0 || strncmp(mode, "dl3-", 4) == 0) {
       return send_head_good(fd, "8", "\"etag-dl3\"");
     }
@@ -541,6 +546,14 @@ static int handle_request(int fd, const Head *head) {
       return send_chunked(fd, 206, "Partial Content", "bytes 4-7/8", "efghij", 6);
     }
     return send_range_good(fd, object_abcdefgh, 8, s, e);
+  }
+
+  if (strcmp(mode, "good8") == 0) {
+    if (!has_range) {
+      return send_buffered(fd, 200, "OK", NULL, "8", "\"etag-b\"",
+                           object_abcdefgh, 8);
+    }
+    return send_range_good(fd, object_abcdefgh, 8, start, end);
   }
 
   /* good11: ranged GET serves the exact slice, an unranged GET serves the whole object. */

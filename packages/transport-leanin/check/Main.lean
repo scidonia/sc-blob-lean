@@ -519,17 +519,47 @@ private def checkEarlyRelease (reporter : Reporter) (lp : LeanIn.Runtime.Io.Carr
 private def pooledControls : IO TransportLeanin.Controls := do
   liveControls (← newStop)
 
-/-- A pooled transport over the caller's existing carrier loop and executor. -/
-private def newPooled (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : CheckExecutor) :
-    IO Blob.Transport.Leanin.Pooled := do
-  let poolConfig : Http.Session.Pool.Config TransportLeanin.Error := { maxIdlePerOrigin := 4 }
-  Blob.Transport.Leanin.Pooled.create poolConfig config executor lp pooledControls
+/-- Build a pooled transport over `executor` with its default configuration, reporting a create
+failure as a case failure instead of skipping the case. -/
+private def createPooled (reporter : Reporter) (label : String)
+    (executor : CheckExecutor) : IO (Option Blob.Transport.Leanin.Pooled) := do
+  match ← Blob.Transport.Leanin.Pooled.create executor {} pooledControls with
+  | .error error => do
+      reporter.fail (label ++ " pool create") (reprStr error)
+      pure none
+  | .ok pooled => pure (some pooled)
 
-private def checkPooledBuffered (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (executor : CheckExecutor) (executable : String) : IO Unit :=
-  withPeer reporter executable "normal" fun peer => do
+/-- Close a pooled transport while its executor's carriers still run, reporting any close
+failure as a case failure. -/
+private def closePooled (reporter : Reporter) (label : String)
+    (pooled : Blob.Transport.Leanin.Pooled) : IO Unit := do
+  match ← Blob.Transport.Leanin.Pooled.close pooled with
+  | none => pure ()
+  | some error => reporter.fail (label ++ " pool close") (reprStr error)
+
+/-- Run one pooled smoke case over a fresh executor whose carriers are started for every worker,
+with the pool closed before the carriers are stopped and joined. -/
+private def withPooledCase (reporter : Reporter) (label mode executable : String)
+    (body : Peer → Blob.Transport.Leanin.Pooled → IO Unit) : IO Unit :=
+  withPeer reporter executable mode fun peer => do
+    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let carriers ← LeanIn.Runtime.startCarriersFrom executor 0
+      (LeanIn.Sched.Executor.workerCount executor)
+    try
+      match ← createPooled reporter label executor with
+      | none => pure ()
+      | some pooled => do
+          try
+            body peer pooled
+          finally
+            closePooled reporter label pooled
+    finally
+      try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
+      try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
+
+private def checkPooledBuffered (reporter : Reporter) (executable : String) : IO Unit :=
+  withPooledCase reporter "leanin pooled buffered normal" "normal" executable fun peer pooled => do
     let request ← getRequest peer.port
-    let pooled ← newPooled lp executor
     match ← Blob.Transport.Leanin.runPooled pooled (Blob.Transport.buffered request) with
     | .error error => reporter.fail "leanin pooled buffered normal" (reprStr error)
     | .ok response => do
@@ -546,11 +576,9 @@ private partial def drainPooled (pooled : Blob.Transport.Leanin.Pooled)
   | .ok none => pure (.ok pieces)
   | .ok (some piece) => drainPooled pooled stream (pieces.push (pieceTag piece))
 
-private def checkPooledChunked (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (executor : CheckExecutor) (executable : String) : IO Unit :=
-  withPeer reporter executable "chunked" fun peer => do
+private def checkPooledChunked (reporter : Reporter) (executable : String) : IO Unit :=
+  withPooledCase reporter "leanin pooled streamed chunked" "chunked" executable fun peer pooled => do
     let request ← getRequest peer.port
-    let pooled ← newPooled lp executor
     match ← Blob.Transport.Leanin.runPooled pooled (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin pooled streamed chunked" (reprStr error)
     | .ok stream => do
@@ -847,8 +875,8 @@ def run (args : List String) : IO UInt32 := do
   LeanIn.Runtime.withCarrierLoop fun lp => checkBounded reporter lp executor boundedPeer
   LeanIn.Runtime.withCarrierLoop fun lp => checkEarlyRelease reporter lp executor boundedPeer
   LeanIn.Runtime.withCarrierLoop fun lp => checkChunked reporter lp executor executable
-  LeanIn.Runtime.withCarrierLoop fun lp => checkPooledBuffered reporter lp executor executable
-  LeanIn.Runtime.withCarrierLoop fun lp => checkPooledChunked reporter lp executor executable
+  checkPooledBuffered reporter executable
+  checkPooledChunked reporter executable
   LeanIn.Runtime.withCarrierLoop fun lp => checkPut reporter lp executor executable
   checkEarlyResponse reporter executor earlyResponsePeer
   LeanIn.Runtime.withCarrierLoop fun lp => checkDeadline reporter lp executor executable
