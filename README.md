@@ -107,6 +107,26 @@ a typed `PlanError.chunkSizeZero`, a zero input length plans an empty range list
 invariants are kernel-checked. See `docs/transfer-plan.md` for the API, algorithm, and proven
 theorem, and `tests/transfer-plan/run.sh` for the checks.
 
+## Standalone Std file transfers
+
+`packages/transfer-std` (package `«blob-transfer-std»`, import root `BlobTransferStd`, namespace
+`Blob.Transfer.Std`) adds sequential file transfer over the configured Std adapter.
+`downloadObjectToFile` reads the object's `Content-Length` with a `HEAD`, plans ranges with
+`Blob.Transfer.Plan.planRanges`, requests them in ascending order, streams each `206` body to
+`<destination><temporarySuffix>`, and commits by renaming the temporary file only after every
+range completed with its exact byte count; a failure removes the temporary file best-effort and
+leaves the destination untouched. `uploadFileToObject` sends the local file in one streaming
+`PUT` whose file-backed `Http.BodySource` reads 64 KiB pieces, declaring the exact
+`Content-Length` and signing as `UNSIGNED-PAYLOAD` through `Blob.S3.Object.putObject`. The mode
+is sequential: no multipart upload, automatic retry, redirect following, or concurrent ranges;
+`UploadOptions.partSize`, `concurrency`, and `maxAttempts` are validated without changing the
+single `PUT`, and `multipartThreshold` has no effect. See `docs/transfer-std.md` for the API,
+failure mapping, option use, and limits; the suite runs from the repository root:
+
+```bash
+nix develop path:$PWD -c tests/transfer-std/run.sh
+```
+
 ## Build
 
 Every command runs through the flake; no activated shell is needed.
@@ -141,6 +161,10 @@ require «blob-transport-std» from git "https://github.com/scidonia/sc-blob-lea
 
 Use `packages/transport-leanin` instead of `packages/transport-std` for the LeanIn adapter. The
 core package itself imports no adapter.
+
+Sequential file download and upload over the Std adapter lives in `packages/transfer-std`
+(package `«blob-transfer-std»`, import root `BlobTransferStd`); see `docs/transfer-std.md` for
+its API and limits.
 
 Signing uses SHA-256 from `sc-crypto-ffi`, so every executable that links the library adds the
 OpenSSL library. The bridge archive is linked automatically through the dependency; only the
