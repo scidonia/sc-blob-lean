@@ -25,13 +25,18 @@ it directly keeps this package's lock portable: a consumer inherits this git pin
 path into the root package's build directory. -/
 require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0"
 
+/-- The pooled LeanIn transport adapter, so `Upload` can run `Blob.S3` operations in
+`Blob.Transport.Leanin.PooledM` without depending on the caller's adapter copy. -/
+require «blob-transport-leanin» from "../transport-leanin"
+
 /-- LeanIn is the concurrency runtime carrying the file surface, pinned to the `v0.34.0` release
 tag. This package declares it directly so its manifest resolves the inherited `leanin-core`
 package from its own LeanIn checkout in a clean tree. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
 /-- The transfer foundation library. Its import root is `BlobTransferLeanin`; the helpers live in
-the `Blob.Transfer.Leanin` namespace. Download and Upload arrive as later submodules. -/
+the `Blob.Transfer.Leanin` namespace. Upload is implemented in the `Upload` submodule; Download
+arrives as a later submodule. -/
 @[default_target]
 lean_lib BlobTransferLeanin where
   globs := #[.one `BlobTransferLeanin, .submodules `BlobTransferLeanin]

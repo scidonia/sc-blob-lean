@@ -6,8 +6,9 @@
   `openUploadSource`, `writeAllAt`, `readExactAt`, `commitRename`, and `failureOfFs`) that later
   transfer modes build on.
 
-  Download and Upload arrive as later submodules (`BlobTransferLeanin.Download`,
-  `BlobTransferLeanin.Upload`); this root does not re-export those future modules. Consumers import
-  them directly once they exist.
+  Upload is implemented in the submodule `BlobTransferLeanin.Upload` (`UploadPlan`, `planUpload`,
+  and `uploadFile`), and Download will arrive in a later submodule
+  (`BlobTransferLeanin.Download`); this root does not re-export the submodules. Consumers import
+  `BlobTransferLeanin.Upload` directly.
 -/
 import BlobTransferLeanin.Common
