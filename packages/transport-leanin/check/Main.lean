@@ -2,8 +2,8 @@
   Loopback conformance checks for the configured LeanIn transport.
 
   Every case goes through the application path: `Blob.Transport.buffered` or
-  `Blob.Transport.streaming` in `Blob.Transport.Leanin.LeaninM`, run by `runLeanin` on the
-  caller's executor. The existing cases use the shared `tests/peer/peer.c`; the bounded
+  `Blob.Transport.streaming` in `Blob.Transport.Leanin.LeaninM`, run by `runLeanin` on a
+  caller-owned carrier loop and executor. The existing cases use the shared `tests/peer/peer.c`; the bounded
   buffered-body case uses the package-local `check/bounded-peer.c`, and the early-response upload
   case uses `check/early-response-peer.c`, which takes its commands on standard input. Each peer
   is started by path, binds only 127.0.0.1, and serves one connection.
@@ -12,6 +12,7 @@ import Blob.S3
 import BlobTransportLeanin
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Io
 import LeanIn.Sched.Executor
 import LeanIn.Task.Error
 
@@ -410,31 +411,35 @@ private def readArmedControls (executor : CheckExecutor) (stop : LeanIn.Task.Tas
          stop := stop
          readDeadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
 
-/-- Run one configured class action and bring an effect-level adapter failure back into the
-value at this boundary. -/
-private def runConfigured (executor : CheckExecutor) (controls : TransportLeanin.Controls)
-    (action : Blob.Transport.Leanin.LeaninM α) : IO (Except TransportError α) := do
-  match ← LeanIn.Runtime.run executor (Blob.Transport.Leanin.runLeanin (config) controls action) with
+/-- Run one configured class action on the caller's carrier loop and bring an effect-level
+adapter failure back into the value at this boundary. With the default pinned TCP client the
+carrier is owner-affine, so every operation runs on the loop that opened it. -/
+private def runConfigured (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : CheckExecutor)
+    (controls : TransportLeanin.Controls) (action : Blob.Transport.Leanin.LeaninM α) :
+    IO (Except TransportError α) := do
+  match ← LeanIn.Runtime.runOn lp executor
+      (Blob.Transport.Leanin.runLeanin (config) controls action) with
   | .ok value => pure (.ok value)
   | .error error => pure (.error (Blob.Transport.Leanin.errorOf error))
 
-/-- Run a class method, whose value is itself `Except TransportError`, and flatten only the
-effect-level failure at the boundary. -/
-private def runValue (executor : CheckExecutor) (controls : TransportLeanin.Controls)
+/-- Run a class method on the caller's carrier loop; the value is itself `Except TransportError`,
+and only the effect-level failure is flattened at the boundary. -/
+private def runValue (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : CheckExecutor)
+    (controls : TransportLeanin.Controls)
     (action : Blob.Transport.Leanin.LeaninM (Except TransportError α)) :
     IO (Except TransportError α) := do
-  match ← runConfigured executor controls action with
+  match ← runConfigured lp executor controls action with
   | .error error => pure (.error error)
   | .ok value => pure value
 
 /-! ## Cases -/
 
-private def checkBuffered (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkBuffered (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "normal" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
-    match ← runValue executor controls (Blob.Transport.buffered request) with
+    match ← runValue lp executor controls (Blob.Transport.buffered request) with
     | .error error => reporter.fail "leanin buffered normal" (reprStr error)
     | .ok response => do
         reporter.checkEq "leanin buffered normal: status" 200 response.status.code
@@ -445,15 +450,15 @@ private def checkBuffered (reporter : Reporter) (executor : CheckExecutor)
 /-- An application caller of `Blob.Transport.buffered` in `Blob.Transport.Leanin.LeaninM`: under
 a four-octet body bound, a peer that announces and delivers five octets must be refused with the
 typed bound and never assembled into a response. -/
-private def checkBounded (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkBounded (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "bounded" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
     let bounded : TransportLeanin.Config := { limits := { maxBodyBytes := 4 } }
     let action : Blob.Transport.Leanin.LeaninM (Except TransportError Http.Response) :=
       Blob.Transport.buffered request
-    match ← LeanIn.Runtime.run executor
+    match ← LeanIn.Runtime.runOn lp executor
         (Blob.Transport.Leanin.runLeanin bounded controls action) with
     | .error error =>
         reporter.fail "leanin buffered bound: over-limit body is refused"
@@ -476,15 +481,15 @@ the connection open. The call must return the typed over-limit refusal and nothi
 peer must observe the caller releasing the carrier before the sixth completion octet arrived: an
 effect failure, a response, any other failure, and a close the peer forced by sending the
 completion octet all fail the case. -/
-private def checkEarlyRelease (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkEarlyRelease (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "early-release" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
     let bounded : TransportLeanin.Config := { limits := { maxBodyBytes := 4 } }
     let action : Blob.Transport.Leanin.LeaninM (Except TransportError Http.Response) :=
       Blob.Transport.buffered request
-    let outcome ← LeanIn.Runtime.run executor
+    let outcome ← LeanIn.Runtime.runOn lp executor
       (Blob.Transport.Leanin.runLeanin bounded controls action)
     match outcome with
     | .ok (.error (.protocol (.wire (.bodyTooLarge 4)))) =>
@@ -510,41 +515,42 @@ private def checkEarlyRelease (reporter : Reporter) (executor : CheckExecutor)
       reporter.fail "leanin buffered early release: peer observes close before completion"
         s!"expected {expected}, got {report}"
 
-private partial def drain (executor : CheckExecutor) (controls : TransportLeanin.Controls)
+private partial def drain (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : CheckExecutor)
+    (controls : TransportLeanin.Controls)
     (stream : Blob.Stream Blob.Transport.Leanin.LeaninM) (pieces : Array String) :
     IO (Except TransportError (Array String)) := do
-  match ← runValue executor controls stream.next with
+  match ← runValue lp executor controls stream.next with
   | .error error => pure (.error error)
   | .ok none => pure (.ok pieces)
-  | .ok (some piece) => drain executor controls stream (pieces.push (pieceTag piece))
+  | .ok (some piece) => drain lp executor controls stream (pieces.push (pieceTag piece))
 
-private def checkChunked (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkChunked (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "chunked" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
-    match ← runValue executor controls (Blob.Transport.streaming request) with
+    match ← runValue lp executor controls (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin streamed chunked" (reprStr error)
     | .ok stream => do
         reporter.checkEq "leanin streamed chunked: status" 200 stream.response.status.code
-        match ← drain executor controls stream #[] with
+        match ← drain lp executor controls stream #[] with
         | .error error => reporter.fail "leanin streamed chunked: drain" (reprStr error)
         | .ok pieces =>
             reporter.checkEq "leanin streamed chunked: piece order"
               #["data:hello", "trailers:X-Trailer=yes"] pieces
-        match ← runConfigured executor controls stream.close with
+        match ← runConfigured lp executor controls stream.close with
         | .error error => reporter.fail "leanin stream close: first" (reprStr error)
         | .ok () =>
-            match ← runConfigured executor controls stream.close with
+            match ← runConfigured lp executor controls stream.close with
             | .error error => reporter.fail "leanin stream close: second" (reprStr error)
             | .ok () => reporter.pass "leanin stream close: idempotent"
 
-private def checkPut (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkPut (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "put" fun peer => do
     let request := putSourceRequest peer.port
     let controls ← liveControls (← newStop)
-    match ← runValue executor controls (Blob.Transport.buffered request) with
+    match ← runValue lp executor controls (Blob.Transport.buffered request) with
     | .error error => reporter.fail "leanin source PUT" (reprStr error)
     | .ok response =>
         reporter.checkEq "leanin source PUT: peer-observed declared length and body"
@@ -569,8 +575,12 @@ private def checkEarlyResponse (reporter : Reporter) (executor : CheckExecutor)
         url := S3.objectUrl (endpoint peer.port) objectRef
         bodySource := some source.source }
     let controls ← liveControls (← newStop)
+    -- The call owns its carrier loop for its one buffered action: the default pinned client is
+    -- owner-affine, so the loop must live on the thread that drives the action; the task has no
+    -- loop registered of its own and creates this call's.
     let callTask ← IO.asTask
-      (runValue executor controls (Blob.Transport.buffered request))
+      (LeanIn.Runtime.withCarrierLoop fun callLoop =>
+        runValue callLoop executor controls (Blob.Transport.buffered request))
       _root_.Task.Priority.dedicated
     let settled ← IO.mkRef
       (none : Option (Option (Except TransportError Http.Response)))
@@ -667,17 +677,17 @@ private def checkEarlyResponse (reporter : Reporter) (executor : CheckExecutor)
               "leanin buffered early response: the call terminates during cleanup"
               "the call was still running 5000 ms after the source gate was released and the peer was stopped"
 
-private def checkDeadline (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkDeadline (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "hold" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop) (readDeadline := some 500)
-    match ← runValue executor controls (Blob.Transport.streaming request) with
+    match ← runValue lp executor controls (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin read deadline: opens" (reprStr error)
     | .ok stream => do
-        match ← runValue executor controls stream.next with
+        match ← runValue lp executor controls stream.next with
         | .ok (some (.data _)) =>
-            match ← runValue executor controls stream.next with
+            match ← runValue lp executor controls stream.next with
             | .error (.protocol .deadlineExpired) =>
                 reporter.pass "leanin read deadline: per-read bound is deadlineExpired"
             | .error error =>
@@ -687,68 +697,65 @@ private def checkDeadline (reporter : Reporter) (executor : CheckExecutor)
         | other =>
             reporter.fail "leanin read deadline: first piece" (pieceResultText other)
 
-private def checkCancellation (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkCancellation (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "hold" fun peer => do
     let request ← getRequest peer.port
     let stop ← newStop
     let armed ← ReadArmed.new
     let controls ← readArmedControls executor stop armed
-    match ← runValue executor controls (Blob.Transport.streaming request) with
+    match ← runValue lp executor controls (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin cancellation: opens" (reprStr error)
     | .ok stream => do
-        match ← runValue executor controls stream.next with
+        match ← runValue lp executor controls stream.next with
         | .ok (some (.data _)) => do
             -- The reads that opened the stream and delivered the first piece armed bounds of
-            -- their own; only the next read's bound is the one the stop must find parked.
+            -- their own; only the next read's bound is the one the stop must find parked. The
+            -- read runs on the loop that opened the stream, on the owner thread; a second OS
+            -- thread only waits for the arm and signals the caller's stop token.
             armed.start
-            let readTask ← IO.asTask (do
+            let wasArmed ← IO.mkRef false
+            let signalTask ← IO.asTask (do
+              let armedNow ← armed.wait
+              wasArmed.set armedNow
+              if armedNow then do
+                stop.token.set
+                LeanIn.Task.Join.resolveFirst stop.cell
+                  (LeanIn.Runtime.sharedPush executor) ()) _root_.Task.Priority.dedicated
+            let readOutcome ←
               try
-                runValue executor controls stream.next
+                runValue lp executor controls stream.next
               finally
-                armed.finish) _root_.Task.Priority.dedicated
-            if ← armed.wait then do
-              stop.token.set
-              LeanIn.Task.Join.resolveFirst stop.cell
-                (LeanIn.Runtime.sharedPush executor) ()
-              if ← awaitTask readTask 5000 then do
-                match ← IO.wait readTask with
-                | .ok (.error (.protocol .cancelled)) =>
-                    reporter.pass "leanin cancellation: parked read is cancelled"
-                | .ok (.error error) =>
-                    reporter.fail "leanin cancellation" s!"expected cancelled, got {reprStr error}"
-                | .ok (.ok _) =>
-                    reporter.fail "leanin cancellation" "the parked read returned a piece"
-                | .error error =>
-                    reporter.fail "leanin cancellation" s!"the read task failed: {error}"
-              else
-                reporter.fail "leanin cancellation"
-                  "the parked read was still running 5000 ms after its stop token was set"
-            else do
-              let _ ← awaitTask readTask 5000
-              match ← IO.wait readTask with
-              | .ok outcome =>
-                  reporter.fail "leanin cancellation"
-                    s!"the read ended before its bound was armed: {pieceResultText outcome}"
+                armed.finish
+            let _ ← IO.wait signalTask
+            if ← wasArmed.get then
+              match readOutcome with
+              | .error (.protocol .cancelled) =>
+                  reporter.pass "leanin cancellation: parked read is cancelled"
               | .error error =>
-                  reporter.fail "leanin cancellation" s!"the read task failed: {error}"
+                  reporter.fail "leanin cancellation" s!"expected cancelled, got {reprStr error}"
+              | .ok _ =>
+                  reporter.fail "leanin cancellation" "the parked read returned a piece"
+            else
+              reporter.fail "leanin cancellation"
+                s!"the read ended before its bound was armed: {pieceResultText readOutcome}"
         | other =>
             reporter.fail "leanin cancellation: first piece" (pieceResultText other)
 
-private def checkCloseLive (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkCloseLive (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "hold" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
-    match ← runValue executor controls (Blob.Transport.streaming request) with
+    match ← runValue lp executor controls (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin live close: opens" (reprStr error)
     | .ok stream => do
-        match ← runValue executor controls stream.next with
+        match ← runValue lp executor controls stream.next with
         | .ok (some (.data _)) => do
-            match ← runConfigured executor controls stream.close with
+            match ← runConfigured lp executor controls stream.close with
             | .error error => reporter.fail "leanin live close: first" (reprStr error)
             | .ok () =>
-                match ← runConfigured executor controls stream.close with
+                match ← runConfigured lp executor controls stream.close with
                 | .error error => reporter.fail "leanin live close: second" (reprStr error)
                 | .ok () => reporter.pass "leanin live close: releases carrier and is idempotent"
         | other => reporter.fail "leanin live close: first piece" (pieceResultText other)
@@ -762,10 +769,11 @@ private def sentinelRequest : IO Http.Request := do
          url := { scheme := "ftp", host := "127.0.0.1", path := "/" }
          headers := #[header] }
 
-private def checkDetail (reporter : Reporter) (executor : CheckExecutor) : IO Unit := do
+private def checkDetail (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) : IO Unit := do
   let request ← sentinelRequest
   let controls ← liveControls (← newStop)
-  match ← runValue executor controls (Blob.Transport.buffered request) with
+  match ← runValue lp executor controls (Blob.Transport.buffered request) with
   | .ok _ => reporter.fail "leanin failure detail" "the unsupported scheme carried an exchange"
   | .error error =>
       reporter.check "leanin failure detail: no bearer material"
@@ -780,16 +788,19 @@ def run (args : List String) : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let boundedPeer ← compileBoundedPeer executable
   let earlyResponsePeer ← compileEarlyResponsePeer executable
-  checkBuffered reporter executor executable
-  checkBounded reporter executor boundedPeer
-  checkEarlyRelease reporter executor boundedPeer
-  checkChunked reporter executor executable
-  checkPut reporter executor executable
+  -- Each case owns its carrier loop for its stream or exchange lifecycle: the default pinned TCP
+  -- client is owner-affine, and a case that installs a harness clock on its loop needs a loop of
+  -- its own so a later live-clock case keeps a live wheel.
+  LeanIn.Runtime.withCarrierLoop fun lp => checkBuffered reporter lp executor executable
+  LeanIn.Runtime.withCarrierLoop fun lp => checkBounded reporter lp executor boundedPeer
+  LeanIn.Runtime.withCarrierLoop fun lp => checkEarlyRelease reporter lp executor boundedPeer
+  LeanIn.Runtime.withCarrierLoop fun lp => checkChunked reporter lp executor executable
+  LeanIn.Runtime.withCarrierLoop fun lp => checkPut reporter lp executor executable
   checkEarlyResponse reporter executor earlyResponsePeer
-  checkDeadline reporter executor executable
-  checkCancellation reporter executor executable
-  checkCloseLive reporter executor executable
-  checkDetail reporter executor
+  LeanIn.Runtime.withCarrierLoop fun lp => checkDeadline reporter lp executor executable
+  LeanIn.Runtime.withCarrierLoop fun lp => checkCancellation reporter lp executor executable
+  LeanIn.Runtime.withCarrierLoop fun lp => checkCloseLive reporter lp executor executable
+  LeanIn.Runtime.withCarrierLoop fun lp => checkDetail reporter lp executor
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

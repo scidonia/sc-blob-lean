@@ -41,11 +41,24 @@ completed; `buffered` stops at the terminal event and never issues that pull, so
 is not masked. `Blob.Transport.streaming` is the live response-body route, and no early-response
 upload guarantee is stated for it.
 
-## Configuration, deadline, and cancellation
+## Configuration, loop ownership, deadline, and cancellation
 
-`TransportLeanin.Config` carries the response bounds, TLS read geometry, connect timeout, trust
-anchor, and ALPN offer. `TransportLeanin.Controls` carries the caller's hooks and clock, the stop
-handle, and `readDeadline`.
+`TransportLeanin.Config` carries the response bounds, TLS read geometry, connect timeout, client
+kind, resolver, protocol preference, trust anchor, and ALPN offer. `clientKind` defaults to
+`.pinned`, the owner-affine TCP client; `.ordinary` selects the ordinary client whose release is
+not owner-lane. `Config.protocol` defaults to `.negotiate` and is read only by
+`TransportLeanin.Negotiation.configure`; the exchange routes used here ignore it and carry
+HTTP/1.1. `TransportLeanin.Controls` carries the caller's hooks and clock, the stop handle, and
+`readDeadline`.
+
+The carrier loop belongs to the caller. A LeanIn `Task.EAsync` action reaches the pinned TCP
+client only on the loop that owns the carrier, so a caller opens one
+`LeanIn.Runtime.withCarrierLoop` per stream or connection lifecycle and runs every action on
+that loop and one executor through `LeanIn.Runtime.runOn`: the open, each body pull, and the
+close of a stream all use the same loop. A fresh `LeanIn.Runtime.run` creates a loop for that
+call and shuts it down on return, so it cannot span an open/pull/close lifecycle. The adapter
+keeps its public entry points (`EA`, `LeaninM`, `runLeanin`, `errorOf`, and the `Transport`
+instance) unchanged.
 
 `TransportLeanin.Config.limits.maxBodyBytes` bounds the body a `buffered` exchange assembles; its
 default is 1 MiB (1,048,576 octets). A piece that would take the assembled body past that bound is

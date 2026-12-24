@@ -6,7 +6,8 @@ The LeanIn live interop package.
 
 This is a manual, gated exercise, not a CI target: it drives the blob operations against real
 provider endpoints with the same environment the Std.Async live harness uses, but through
-`BlobTransportLeanin` and `LeanIn.Runtime.run`.
+`BlobTransportLeanin` on one caller-owned carrier loop (`LeanIn.Runtime.withCarrierLoop` and
+`LeanIn.Runtime.runOn`).
 -/
 package «blob-live-leanin» where
   version := v!"0.1.0"

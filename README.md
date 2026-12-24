@@ -190,16 +190,18 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.15.1`:
+The package pins `sc-http-lean` at tag `v0.27.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.15.1"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0"
 ```
 
-`lake-manifest.json` records the commit `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`; the tag is
-lightweight, so the revision is the commit the tag names. The transport adapters' dependency
-chain pins LeanIn at tag `v0.9.2`, whose manifest revision is
-`10f532be87525381cd681fff1012ebaab7b8757b`.
+`lake-manifest.json` records the commit `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`; the tag is
+annotated (tag object `764b61176ffdac2716a3bde2e5385ff54de85621`), so the revision is the
+commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.0`,
+whose manifest revision is `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and `sc_tls` at tag
+`v0.8.0`, whose annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose
+commit is `766d720d0cc55416b634772b192f807265c2e6c2`.
 
 It also pins `sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`:
 

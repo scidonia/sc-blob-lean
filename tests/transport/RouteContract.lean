@@ -21,6 +21,7 @@ import BlobTransportStd
 import BlobTransportLeanin
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Io
 import LeanIn.Sched.Executor
 import LeanIn.Task.Error
 
@@ -202,30 +203,32 @@ private def liveControls (stop : LeanIn.Task.Task Unit) : IO TransportLeanin.Con
          clock := LeanIn.Runtime.Clock.live hooks
          stop := stop }
 
-/-- Run a class action under the consumer's configuration and controls, flattening only an
-effect-level adapter failure at this boundary. -/
-private def runLeaninValue (executor : CheckExecutor) (controls : TransportLeanin.Controls)
+/-- Run a class action under the consumer's configuration and controls on the caller-owned
+carrier loop, flattening only an effect-level adapter failure at this boundary. -/
+private def runLeaninValue (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : CheckExecutor)
+    (controls : TransportLeanin.Controls)
     (action : Blob.Transport.Leanin.LeaninM (Except TransportError α)) :
     IO (Except TransportError α) := do
-  match ← LeanIn.Runtime.run executor
+  match ← LeanIn.Runtime.runOn lp executor
       (Blob.Transport.Leanin.runLeanin leaninConfig controls action) with
   | .error error => pure (.error (Blob.Transport.Leanin.errorOf error))
   | .ok value => pure value
 
-private def runLeaninConfigured (executor : CheckExecutor)
-    (controls : TransportLeanin.Controls) (action : Blob.Transport.Leanin.LeaninM α) :
+private def runLeaninConfigured (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (controls : TransportLeanin.Controls)
+    (action : Blob.Transport.Leanin.LeaninM α) :
     IO (Except TransportError α) := do
-  match ← LeanIn.Runtime.run executor
+  match ← LeanIn.Runtime.runOn lp executor
       (Blob.Transport.Leanin.runLeanin leaninConfig controls action) with
   | .error error => pure (.error (Blob.Transport.Leanin.errorOf error))
   | .ok value => pure (.ok value)
 
-private def checkLeaninBuffered (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkLeaninBuffered (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "normal" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
-    match ← runLeaninValue executor controls (Blob.Transport.buffered request) with
+    match ← runLeaninValue lp executor controls (Blob.Transport.buffered request) with
     | .error error => reporter.fail "leanin public buffered normal" (reprStr error)
     | .ok response => do
         reporter.checkEq "leanin public buffered normal: status" 200 response.status.code
@@ -233,29 +236,29 @@ private def checkLeaninBuffered (reporter : Reporter) (executor : CheckExecutor)
           (header? response.headers "content-type")
         reporter.checkEq "leanin public buffered normal: body" "hello" (textOf response.body)
 
-private partial def drainLeanin (executor : CheckExecutor)
+private partial def drainLeanin (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : CheckExecutor)
     (controls : TransportLeanin.Controls) (stream : Blob.Stream Blob.Transport.Leanin.LeaninM)
     (pieces : Array String) : IO (Except TransportError (Array String)) := do
-  match ← runLeaninValue executor controls stream.next with
+  match ← runLeaninValue lp executor controls stream.next with
   | .error error => pure (.error error)
   | .ok none => pure (.ok pieces)
-  | .ok (some piece) => drainLeanin executor controls stream (pieces.push (pieceTag piece))
+  | .ok (some piece) => drainLeanin lp executor controls stream (pieces.push (pieceTag piece))
 
-private def checkLeaninStreamed (reporter : Reporter) (executor : CheckExecutor)
-    (executable : String) : IO Unit :=
+private def checkLeaninStreamed (reporter : Reporter) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Unit :=
   withPeer reporter executable "chunked" fun peer => do
     let request ← getRequest peer.port
     let controls ← liveControls (← newStop)
-    match ← runLeaninValue executor controls (Blob.Transport.streaming request) with
+    match ← runLeaninValue lp executor controls (Blob.Transport.streaming request) with
     | .error error => reporter.fail "leanin public streamed chunked" (reprStr error)
     | .ok stream => do
         reporter.checkEq "leanin public streamed chunked: status" 200 stream.response.status.code
-        match ← drainLeanin executor controls stream #[] with
+        match ← drainLeanin lp executor controls stream #[] with
         | .error error => reporter.fail "leanin public streamed chunked: drain" (reprStr error)
         | .ok pieces =>
             reporter.checkEq "leanin public streamed chunked: data and trailer order"
               #["data:hello", "trailers:X-Trailer=yes"] pieces
-        match ← runLeaninConfigured executor controls stream.close with
+        match ← runLeaninConfigured lp executor controls stream.close with
         | _ => pure ()
 
 /-! ## Entry point -/
@@ -270,8 +273,10 @@ def run (args : List String) : IO UInt32 := do
   checkStdBuffered reporter executable
   checkStdStreamed reporter executable
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  checkLeaninBuffered reporter executor executable
-  checkLeaninStreamed reporter executor executable
+  -- The default pinned TCP client is owner-affine, so each LeanIn route gets one caller-owned
+  -- carrier loop across its stream's open, pull, and close operations.
+  LeanIn.Runtime.withCarrierLoop fun lp => checkLeaninBuffered reporter lp executor executable
+  LeanIn.Runtime.withCarrierLoop fun lp => checkLeaninStreamed reporter lp executor executable
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

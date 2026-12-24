@@ -47,6 +47,10 @@ the remaining time, so the deadline is not restarted per read. `TransportStd.Con
 one-shot `Cancel` handle that a caller may signal from another thread or task. Both are passed
 through unchanged.
 
+`TransportStd.Config.protocol` defaults to `.negotiate` and is read only by
+`TransportStd.Negotiation.configure`; the exchange routes used here ignore it and carry
+HTTP/1.1. No caller-owned runtime loop is needed for this adapter.
+
 `TransportStd.Config.limits.maxBodyBytes` bounds the body a `buffered` exchange assembles; its
 default is 1 MiB (1,048,576 octets). A piece that would take the assembled body past that bound is
 refused with the wire's typed `Http.Wire.WireError.bodyTooLarge limit`, surfaced as
