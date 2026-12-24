@@ -25,22 +25,26 @@ precondition pair is refused rather than silently ignored.
   metadata token returned by the write; a lost race is a typed conflict or not-found outcome.
 - S3-compatible signing with SigV4; Azure Shared Key and service SAS; Google generation
   preconditions on the S3-compatible path.
-- Transport adapters for `Std.Async` and LeanIn behind the same `Blob.Transport` interface.
+- Transport adapters for `Std.Async` and LeanIn behind the same `Blob.Transport` interface,
+  pinned to `sc-http-lean` `v0.27.0`.
+- Pure range transfer planning and shared transfer option, result, and failure types in
+  `Blob.Transfer` and `Blob.Transfer.Plan`.
 
 The client does not retry a lost conditional race; the caller owns retries. Multi-key atomic
 batches and conditional delete are out of scope.
 
 ## Dependency pins
 
-- `sc-http-lean` `v0.15.1`, commit
-  `337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`, with LeanIn `0.9.2`.
+- `sc-http-lean` `v0.27.0`, commit `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, with LeanIn
+  `v0.34.0` (commit `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) and `sc_tls` `v0.8.0`
+  (commit `766d720d0cc55416b634772b192f807265c2e6c2`).
 - `sc-crypto-ffi` `v0.1.0`, commit `1183ccc29997213aeccc631367b389e5e61ec031`; SHA-256 comes
   from OpenSSL through that package, while HMAC-SHA256, hex, and base64 are Lean.
 - `lexpat` at commit `5f9a8fb9b622670c67392866a3089c26f16edf3c`; XML parsing and the multipart
   completion writer use that library.
 
-The next upstream runtime migration (LeanIn 0.10 / `sc-http-lean` v0.16) is a separate change;
-this release remains on the documented `v0.15.1` pin.
+The H1 streaming and file-transfer milestone uses this pin; its remaining items and their
+transfer surface are recorded in the Work DAG section below.
 
 ## Verification
 
