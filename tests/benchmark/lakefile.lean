@@ -37,12 +37,12 @@ require «blob-transport-leanin» from "../../packages/transport-leanin"
 /-- The LeanIn concurrent file transfer package. -/
 require «blob-transfer-leanin» from "../../packages/transfer-leanin"
 
-/-- The shared HTTP package, pinned by the same `v0.27.0` tag the root `blob` package pins. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0"
+/-- The shared HTTP package, pinned by the same `v0.28.0` tag the root `blob` package pins. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
 
-/-- The shared LeanIn adapter, pinned by the same `v0.27.0` tag. Its own `require http from
+/-- The shared LeanIn adapter, pinned by the same `v0.28.0` tag. Its own `require http from
 "../.."` resolves to the `http` package pinned above. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0" / "packages/transport-leanin"
 
 /-- LeanIn is the concurrency runtime carrying the LeanIn transport and file effects, pinned to
 the `v0.34.0` release tag. This package declares it directly so its manifest resolves the

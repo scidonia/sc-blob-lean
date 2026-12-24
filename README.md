@@ -137,8 +137,9 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 The LeanIn transport adapter (`packages/transport-leanin`, import `BlobTransportLeanin`) also
 exports a pooled HTTP/1.1 route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`,
 `runPooled`, `Pooled.create`, `Pooled.createShared`, `Pooled.sweep`). Pool operations and resumed
-steps run on worker 0's pinned lane of the caller-supplied executor; at the pinned `sc-http-lean`
-`v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is tracked by `sc-http-lean` issue #237.
+steps run on worker 0's pinned lane of the caller-supplied executor. `sc-http-lean` `v0.28.0`
+adds a separate multi-worker non-retaining HTTP/1.1 client route (tracked by issue #237); this
+package does not adopt that route yet and its pooled routes remain the worker-0 pinned baseline.
 See `packages/transport-leanin/README.md` for the pooled API, preconditions, and checks.
 
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
@@ -289,14 +290,14 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.27.0`:
+The package pins `sc-http-lean` at tag `v0.28.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
 ```
 
-`lake-manifest.json` records the commit `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`; the tag is
-annotated (tag object `764b61176ffdac2716a3bde2e5385ff54de85621`), so the revision is the
+`lake-manifest.json` records the commit `bf55551a257b6e5f16b24fe1b19098efdf725bb9`; the tag is
+annotated (tag object `d686161ad1564aa7f8488767d2a46011c7b78417`), so the revision is the
 commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.0`,
 whose manifest revision is `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and `sc_tls` at tag
 `v0.8.0`, whose annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose

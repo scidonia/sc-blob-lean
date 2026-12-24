@@ -124,9 +124,9 @@ owner thread. `Pooled.createShared` wraps `TransportLeanin.sharedPooledPool`: it
 non-carrier caller that blocks on worker 0 while the application keeps driving worker 0 and the
 loop, refuses a carrier task or a different-loop owner, and runs no timer.
 
-At the pinned `sc-http-lean` `v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is not
-available; it is tracked by `sc-http-lean` issue #237. This route is the worker-0 pinned
-baseline, and a later multi-worker adoption depends on #237.
+`sc-http-lean` `v0.28.0` adds a separate multi-worker non-retaining HTTP/1.1 client route
+(upstream issue #237). This package does not adopt that route yet: the pooled routes described
+here remain the worker-0 pinned baseline.
 
 ### Pooled checks
 

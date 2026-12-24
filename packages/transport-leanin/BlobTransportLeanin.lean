@@ -45,7 +45,7 @@
 
   This root also exports the pooled route in `BlobTransportLeanin.Pooled`: `Pooled`,
   `Pooled.create`/`createShared`/`sweep`, `PooledM`, `runPooled`, and its `Blob.Transport PooledM`
-  instance over the public sc-http-lean v0.27.0 `Http.Session.Pool`; `errorOf` lives there so both
+  instance over the public sc-http-lean v0.28.0 `Http.Session.Pool`; `errorOf` lives there so both
   LeanIn transports share one failure classification.
 -/
 import Blob.Transport

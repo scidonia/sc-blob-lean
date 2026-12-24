@@ -1,6 +1,6 @@
 /-
   The pooled HTTP/1.1 `Blob.Transport` over LeanIn's `Task.EAsync`, backed by the public
-  sc-http-lean v0.27.0 pool route (`TransportLeanin.pooledPool` / `sharedPooledPool` and
+  sc-http-lean v0.28.0 pool route (`TransportLeanin.pooledPool` / `sharedPooledPool` and
   `Http.Session.Pool.sendBounded` / `sendStream`).
 
   A `Pooled` value is opaque: it carries the upstream pool and the configured whole-response body

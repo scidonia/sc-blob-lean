@@ -75,9 +75,9 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.27.0`, whose annotated tag object is
-`764b61176ffdac2716a3bde2e5385ff54de85621` and whose manifest revision (the commit the tag
-names) is `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`. The upstream LeanIn adapter pins LeanIn
+The package pins `sc-http-lean` at tag `v0.28.0`, whose annotated tag object is
+`d686161ad1564aa7f8488767d2a46011c7b78417` and whose manifest revision (the commit the tag
+names) is `bf55551a257b6e5f16b24fe1b19098efdf725bb9`. The upstream LeanIn adapter pins LeanIn
 at tag `v0.34.0` (lightweight tag), whose manifest revision is
 `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; both adapters pin `sc_tls` at tag `v0.8.0`, whose
 annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose commit is

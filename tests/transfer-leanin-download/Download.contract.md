@@ -14,8 +14,8 @@ otherwise the exact `Range` header value), and `CLOSED <acceptId>` — and ends 
 its standard input. The consumer binds parsed method, path, and Range pairs and file bytes by
 parsing these records rather than matching tokens in concatenated text. The peer's records are
 the mock; no model, clock, or public network is involved, and no assertion depends on elapsed
-time. The package pins `sc-http-lean` at `v0.27.0` (manifest revision
-`fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`), LeanIn at `v0.34.0` (manifest revision
+time. The package pins `sc-http-lean` at `v0.28.0` (manifest revision
+`bf55551a257b6e5f16b24fe1b19098efdf725bb9`), LeanIn at `v0.34.0` (manifest revision
 `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at `v0.8.0` (manifest revision
 `766d720d0cc55416b634772b192f807265c2e6c2`).
 

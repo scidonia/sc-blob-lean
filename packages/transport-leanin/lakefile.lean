@@ -20,15 +20,15 @@ package «blob-transport-leanin» where
 /-- The root library: the transport capability this package implements. -/
 require blob from "../.."
 
-/-- The shared HTTP package, pinned by the same `v0.27.0` tag the root `blob` package pins. Naming
+/-- The shared HTTP package, pinned by the same `v0.28.0` tag the root `blob` package pins. Naming
 it directly keeps this package's lock portable: a consumer inherits this git pin rather than a
 path into this package's own build directory. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
 
-/-- The shared LeanIn adapter, pinned by the same `v0.27.0` tag the root package pins. The
+/-- The shared LeanIn adapter, pinned by the same `v0.28.0` tag the root package pins. The
 adapter's own `require http from "../.."` resolves to the `http` package pinned above, so both
 share the one HTTP source tree. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0" / "packages/transport-leanin"
 
 /-- LeanIn is the concurrency runtime the upstream adapter carries its exchange over, pinned to
 the `v0.34.0` release tag. This package declares it directly so its manifest resolves the
