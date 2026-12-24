@@ -83,6 +83,68 @@ body and applies no body bound.
   connect timeout to expire, because the local peer completes the connection first; an expired
   connect bound maps through the same adapter failure class as any other connect refusal.
 
+## Pooled HTTP/1.1 transport
+
+The same import root `BlobTransportLeanin` also exports a pooled HTTP/1.1 route. Its names live
+in `Blob.Transport.Leanin`: `Pooled`, `PooledM`, `runPooled`, `Pooled.create`,
+`Pooled.createShared`, `Pooled.sweep`, and `instance : Blob.Transport PooledM`. `errorOf` is
+defined in `BlobTransportLeanin/Pooled.lean` and re-exported by the root module, so both LeanIn
+transports share one failure classification.
+
+| Entry point | Purpose |
+| --- | --- |
+| `Pooled` | Opaque pooled transport; carries the upstream pool and the configured buffered-body bound. No public constructor or eliminator exposes the carrier. |
+| `PooledM : Type → Type` | `ReaderT Pooled IO`, the pooled transport effect. |
+| `runPooled : Pooled → PooledM α → IO α` | Run one class action with the pooled transport. |
+| `Pooled.create` | Builds the owner-local pool over `TransportLeanin.pooledPool`. |
+| `Pooled.createShared` | Builds the additive shared pool over `TransportLeanin.sharedPooledPool`. |
+| `Pooled.sweep : Pooled → IO Unit` | Runs one explicit whole-pool idle-expiry pass, forwarding `Http.Session.Pool.sweep`. |
+| `instance : Blob.Transport PooledM` | `buffered` uses `Http.Session.Pool.sendBounded`; `streaming` uses `Http.Session.Pool.sendStream`. |
+
+`buffered` calls `Http.Session.Pool.sendBounded` under the stored
+`TransportLeanin.Config.limits.maxBodyBytes` bound (1 MiB by default), so an over-limit response
+is refused with the wire's typed `bodyTooLarge limit` rather than assembled. `streaming` calls
+`Http.Session.Pool.sendStream` and passes each `Http.StreamPiece` unchanged — the response head,
+body data pieces, trailers, and the terminal `none` — with no body assembly and no assembled-body
+bound on the streaming route. The adapter adds no buffering, no piece retention, and no second
+HTTP model.
+
+Closing a stream before `none` abandons the exchange and closes the carrier. Reading to `none`
+applies the pool's reuse decision and returns the carrier to the idle bucket. Request bodies on
+this HTTP/1.1 pool route are write-first: there is no interleaved request/response streaming.
+`Pooled.sweep` is explicit; the pool runs no timer and no background task.
+
+### Worker-0 pinning and sc-http-lean issue #237
+
+Every pool operation and every resumed step runs on worker 0's pinned lane of the caller-supplied
+executor. The caller owns the carrier loop and the executor, and the loop must outlive the pool.
+
+`Pooled.create` wraps `TransportLeanin.pooledPool` and requires all calls to come from the loop
+owner thread. `Pooled.createShared` wraps `TransportLeanin.sharedPooledPool`: it accepts a
+non-carrier caller that blocks on worker 0 while the application keeps driving worker 0 and the
+loop, refuses a carrier task or a different-loop owner, and runs no timer.
+
+At the pinned `sc-http-lean` `v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is not
+available; it is tracked by `sc-http-lean` issue #237. This route is the worker-0 pinned
+baseline, and a later multi-worker adoption depends on #237.
+
+### Pooled checks
+
+The package-local check carries pooled buffered (`normal`) and pooled streaming (`chunked`) smoke
+cases and runs through the existing runner:
+
+```bash
+nix develop path:$PWD -c tests/transport/run.sh
+```
+
+The loopback pooled suite exercises the public pooled route through its own runner:
+
+```bash
+nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+```
+
+That suite is separate from the repository gate (`tests/gate/run.sh`), which does not run it.
+
 ## Limits
 
 - HTTP/1.1 over `http` and verified `https`; HTTP/2, proxies, and compression negotiation are out
@@ -121,5 +183,5 @@ The LeanIn check prints one `PASS` or `FAIL` line per case and exits nonzero on 
 exercises a buffered response, a buffered response over the configured body bound, a chunked
 stream with a trailer, a source-backed `PUT` with a declared length, a final response that
 arrives while a source-backed upload is being written, a per-read deadline, a stop on a parked
-read, idempotent close, and failure-detail handling. The peer binds only `127.0.0.1`; no case
-resolves a name or contacts the public network.
+read, idempotent close, failure-detail handling, and pooled buffered and pooled streaming smoke
+cases. The peer binds only `127.0.0.1`; no case resolves a name or contacts the public network.

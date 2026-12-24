@@ -97,6 +97,8 @@ runtime.
   SAS authentication, and customer-provided keys over HTTPS.
 - **Typed failures**: transport, build, signing, decode, service, and unsupported-operation
   failures stay distinguishable; a capability check refuses before a request is sent.
+- **Transfer foundation**: the runtime-free `Blob.Transfer` options, results, and failures, and
+  the LeanIn file-transfer helpers over `LeanIn.FS.File`.
 
 ## Transfer planning
 
@@ -106,6 +108,26 @@ options, results, and typed failures used by the transfer modes. A zero chunk si
 a typed `PlanError.chunkSizeZero`, a zero input length plans an empty range list, and the plan
 invariants are kernel-checked. See `docs/transfer-plan.md` for the API, algorithm, and proven
 theorem, and `tests/transfer-plan/run.sh` for the checks.
+
+## LeanIn transfer
+
+`packages/transfer-leanin` is the `blob-transfer-leanin` LeanIn file-transfer foundation package,
+import root `BlobTransferLeanin` (namespace `Blob.Transfer.Leanin`). It provides `FileEnv` and
+`FileM` with shared helpers over `LeanIn.FS.File` — `failureOfFs`, `openDownloadTemp`,
+`openUploadSource`, `writeAllAt`, `readExactAt`, and `commitRename` — reusing the `Blob.Transfer`
+failure model. Download and Upload are not implemented yet; they arrive as later submodules. See
+`docs/transfer-leanin.md` and `packages/transfer-leanin/README.md`.
+
+The LeanIn transport adapter (`packages/transport-leanin`, import `BlobTransportLeanin`) also
+exports a pooled HTTP/1.1 route in `Blob.Transport.Leanin.Pooled` (`Pooled`, `PooledM`,
+`runPooled`, `Pooled.create`, `Pooled.createShared`, `Pooled.sweep`). Pool operations and resumed
+steps run on worker 0's pinned lane of the caller-supplied executor; at the pinned `sc-http-lean`
+`v0.27.0`, multi-worker non-retaining HTTP/1.1 streaming is tracked by `sc-http-lean` issue #237.
+See `packages/transport-leanin/README.md` for the pooled API, preconditions, and checks.
+
+The transfer package check and the pooled loopback suite are not yet part of the repository gate;
+run them with `nix develop path:$PWD -c packages/transfer-leanin/check/run.sh` and
+`nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh`.
 
 ## Build
 
@@ -140,7 +162,8 @@ require «blob-transport-std» from git "https://github.com/scidonia/sc-blob-lea
 ```
 
 Use `packages/transport-leanin` instead of `packages/transport-std` for the LeanIn adapter. The
-core package itself imports no adapter.
+LeanIn file-transfer foundation is `packages/transfer-leanin`. The core package itself imports no
+adapter.
 
 Signing uses SHA-256 from `sc-crypto-ffi`, so every executable that links the library adds the
 OpenSSL library. The bridge archive is linked automatically through the dependency; only the
@@ -174,7 +197,7 @@ Blob/Client.lean        high-level S3 client facade
 Blob/Azure/             native Azure Blob backend: client, facade, XML, CSEK, auth
 Blob/Driver.lean        retry and redirect decisions
 Blob/Proof/             kernel-checked invariants and axiom-audited theorems
-packages/               Std.Async and LeanIn transport adapters
+packages/               Std.Async and LeanIn transport adapters; LeanIn transfer foundation
 ```
 
 The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
