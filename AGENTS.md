@@ -81,19 +81,19 @@ names) is `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`. The upstream LeanIn adapte
 at tag `v0.34.0` (lightweight tag), whose manifest revision is
 `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; both adapters pin `sc_tls` at tag `v0.8.0`, whose
 annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose commit is
-`766d720d0cc55416b634772b192f807265c2e6c2`. At these pins the LeanIn runtime gives each
-`LeanIn.Runtime.run` its own loop and shuts it down on return, so the LeanIn transport's default
-pinned TCP client is owner-affine: callers open one `LeanIn.Runtime.withCarrierLoop` per
-connection or stream lifecycle and dispatch each operation through `LeanIn.Runtime.runOn` on
-the same executor. The blob adapters still carry HTTP/1.1; `TransportStd.Config` and
-`TransportLeanin.Config` add a defaulted `protocol := .negotiate` preference that only
-`TransportStd.Negotiation.configure` and `TransportLeanin.Negotiation.configure` read (the
-exchange routes ignore it), and
+`766d720d0cc55416b634772b192f807265c2e6c2`. At these pins, on its fresh branch,
+`LeanIn.Runtime.run` creates a loop for that call and shuts it down on return, so the LeanIn
+transport's default pinned TCP client is owner-affine: callers open one
+`LeanIn.Runtime.withCarrierLoop` per connection or stream lifecycle and dispatch each operation
+through `LeanIn.Runtime.runOn` on the same executor. The blob adapters still carry HTTP/1.1;
+`TransportStd.Config` and `TransportLeanin.Config` add a defaulted `protocol := .negotiate`
+preference that is consulted only by `TransportStd.Negotiation` and
+`TransportLeanin.Negotiation` (the exchange routes ignore it), and
 `BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller request,
 `failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
 `protocol` class is an HTTP/1.1 engine failure. A tag or revision change requires re-running the
-build, the check executable, and the axiom probe; a result belongs to the pinned revision it
-observed. The sibling path checkout is no longer used.
+build, the check executable, the axiom probe, and `tests/transport/manifest-pins.sh`; a result
+belongs to the pinned revision it observed. The sibling path checkout is no longer used.
 
 The package pins `scidonia/sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`, whose
 manifest revision is `1183ccc29997213aeccc631367b389e5e61ec031` (annotated tag object

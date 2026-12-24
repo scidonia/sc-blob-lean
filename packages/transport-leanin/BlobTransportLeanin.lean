@@ -31,8 +31,8 @@
   run on one caller-owned loop, so a caller opens `LeanIn.Runtime.withCarrierLoop` once per
   stream or connection lifecycle and dispatches each action through `LeanIn.Runtime.runOn` on
   the same executor. A fresh `LeanIn.Runtime.run` loop shuts down when that call returns and
-  cannot span an exchange's open, pull, and close. `Config.protocol` is read only by
-  `TransportLeanin.Negotiation.configure`; these routes carry HTTP/1.1 and ignore it.
+  cannot span an exchange's open, pull, and close. `Config.protocol` is consulted only by
+  `TransportLeanin.Negotiation`; the exchange routes used here ignore it and carry HTTP/1.1.
 
   The deadline and stop outcomes stay distinct: the adapter's `.protocolFailed .deadlineExpired`
   and `.protocolFailed .cancelled` become `TransportError.protocol` with those same engine

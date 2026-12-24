@@ -46,9 +46,9 @@ upload guarantee is stated for it.
 `TransportLeanin.Config` carries the response bounds, TLS read geometry, connect timeout, client
 kind, resolver, protocol preference, trust anchor, and ALPN offer. `clientKind` defaults to
 `.pinned`, the owner-affine TCP client; `.ordinary` selects the ordinary client whose release is
-not owner-lane. `Config.protocol` defaults to `.negotiate` and is read only by
-`TransportLeanin.Negotiation.configure`; the exchange routes used here ignore it and carry
-HTTP/1.1. `TransportLeanin.Controls` carries the caller's hooks and clock, the stop handle, and
+not owner-lane. `Config.protocol` defaults to `.negotiate` and is consulted only by
+`TransportLeanin.Negotiation`; the exchange routes used here ignore it and carry HTTP/1.1.
+`TransportLeanin.Controls` carries the caller's hooks and clock, the stop handle, and
 `readDeadline`.
 
 The carrier loop belongs to the caller. A LeanIn `Task.EAsync` action reaches the pinned TCP

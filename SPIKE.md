@@ -343,7 +343,7 @@ header text), #32 (`TransportStd` connect timeout).
    `sc-http-lean` v0.6.0 provides `Request.bodySource` with replayable
    `BodySource`/`BodyReader`; the package was pinned at
    `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.27.0`,
-   `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, with LeanIn `0.34.0` and `sc_tls` `v0.8.0`). Those two operations accept either a whole
+   `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`, with LeanIn `v0.34.0` and `sc_tls` `v0.8.0`). Those two operations accept either a whole
    `ByteArray` or a source, while other S3 operations remain whole-body only. A source request
    is signed as `UNSIGNED-PAYLOAD` because the builders never open or hash it, its declared
    length supplies `Content-Length`, and an undeclared length uses ordinary chunked framing
