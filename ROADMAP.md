@@ -32,11 +32,12 @@ As of the completed H1 streaming/file-transfer milestone (`v0.3.0`):
   `Blob.Transfer` and `Blob.Transfer.Plan`.
 - Standalone sequential file download and upload over `Std.Async` in
   `Blob.Transfer.Std` / `packages/transfer-std`.
-- Multi-worker LeanIn HTTP/1.1 streaming transport over `TransportLeanin.Client` with
-  `StreamOptions.retainBody := false` and optional shared `OriginPool`, and the
-  `BlobTransferLeanin` file-transfer foundation over `LeanIn.FS.File` in
-  `packages/transport-leanin` and `packages/transfer-leanin`; H2 is buffered-only until
-  upstream `sc-http-lean` issue #240 adds non-retaining H2 streaming.
+- Multi-worker LeanIn streaming transport over `TransportLeanin.Client` with defaulted
+  `Pooled.Config.protocol` (HTTP/1.1 default), defaulted `retainBody := false` (retaining
+  body streaming when `true`, permitting explicit HTTP/2 retaining streaming; explicit HTTP/2
+  non-retaining streaming remains upstream `sc-http-lean` issue #240), and optional shared
+  `OriginPool`, plus the `BlobTransferLeanin` file-transfer foundation over `LeanIn.FS.File` in
+  `packages/transport-leanin` and `packages/transfer-leanin`.
 - LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
   multipart upload from file (`BlobTransferLeanin.Upload`), each with loopback contract suites.
 - Reproducible transfer benchmark harness (loopback S3 default, opt-in GCS lane) under
@@ -57,8 +58,10 @@ batches and conditional delete are out of scope.
 - `lexpat` at commit `5f9a8fb9b622670c67392866a3089c26f16edf3c`; XML parsing and the multipart
   completion writer use that library.
 
-The current work DAG moves the transport stack to this v0.28.0 pin and adopts the multi-worker
-non-retaining `TransportLeanin.Client` streaming route that resolves `sc-http-lean` #237.
+The current work DAG moves the transport stack to this v0.28.0 pin, adopts the multi-worker
+non-retaining `TransportLeanin.Client` streaming route that resolves `sc-http-lean` #237, and
+adds configurable response retention and protocol benchmark lanes (`BENCHMARK_PROTOCOL` and
+`BENCHMARK_RETAIN`).
 
 ## Verification
 
@@ -72,10 +75,14 @@ evidence.
 
 This milestone upgrades the pin to `sc-http-lean` `v0.28.0` and replaces the worker-0-pinned
 `Http.Session.Pool` LeanIn transport with the multi-worker `TransportLeanin.Client` facade using
-HTTP/1.1 `.streaming` with `StreamOptions.retainBody := false`. The benchmark harness gains an
-explicit protocol lane so H1 non-retaining and the verified TLS H2 client route can be compared
-on the same workload; H2 non-retaining large-body streaming remains an upstream follow-up and is
-recorded rather than assumed. The version bump follows the accepted DAG work.
+`.streaming` with defaulted `StreamOptions.retainBody := false`. The benchmark harness accepts
+explicit protocol and retain settings (`BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`): H1
+non-retaining and retained rows are measured on loopback, explicit HTTP/2 retaining streaming is
+recorded where the server carries it, and HTTP/2 non-retaining large-body streaming remains an
+upstream follow-up (#240) recorded rather than assumed. The JSON item outcomes below are the
+original plan of record; E3's additive `Pooled.Config.retainBody` supersedes the E2
+"buffered-only" wording for explicit HTTP/2 retaining streaming. The version bump follows the
+accepted DAG work.
 
 Kickoff parameters: collector `dag/v028-client` from
 `67c02ec433ad941032fe2f8c21cd1fd4dc5d98f8` (v0.3.0); merge method `merge`; default delivery

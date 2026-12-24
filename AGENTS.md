@@ -88,9 +88,11 @@ transport's default pinned TCP client is owner-affine: callers open one
 through `LeanIn.Runtime.runOn` on the same executor. The blob adapters carry HTTP/1.1 by default;
 `TransportStd.Config` and `TransportLeanin.Config` carry a defaulted `protocol := .negotiate`
 preference for the exchange routes, while the pooled LeanIn `BlobTransportLeanin.Pooled.Config`
-selects the multi-worker `TransportLeanin.Client` protocol (`.http1` default; explicit `.http2`
-on `https` is buffered-only until upstream `sc-http-lean` issue #240 adds non-retaining H2
-streaming). `BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller
+selects the multi-worker `TransportLeanin.Client` protocol (`.http1` default) and response-body
+retention (`retainBody` defaults to `false`, non-retaining streaming; `true` retains the body,
+permitting explicit HTTP/2 retaining streaming; explicit `.http2` non-retaining streaming is
+refused typed until upstream `sc-http-lean` issue #240 adds non-retaining H2 streaming).
+`BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller
 request, `failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
 `protocol` class is an HTTP/1.1 engine failure. A tag or revision change requires re-running the
 build, the check executable, the axiom probe, and `tests/transport/manifest-pins.sh`; a result
