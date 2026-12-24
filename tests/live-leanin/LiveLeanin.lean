@@ -2,8 +2,9 @@
   Live provider interop over the LeanIn transport.
 
   The core object matrix the Std.Async harness drives, run through
-  `Blob.Transport.Leanin.LeaninM` and `LeanIn.Runtime.run`. Manual and gated; no credential or
-  signed URL text is printed.
+  `Blob.Transport.Leanin.LeaninM` on one caller-owned carrier loop via
+  `LeanIn.Runtime.withCarrierLoop` and `LeanIn.Runtime.runOn`. Manual and gated; no credential
+  or signed URL text is printed.
 
   Any row the harness emits as `FAIL` makes the process exit nonzero; an absent provider gate is
   skipped rather than failed. `LIVE_DIAGNOSTIC_SELFCHECK=1` runs only a local, synthetic
@@ -48,23 +49,26 @@ private def liveControls (stop : LeanIn.Task.Task Unit) : IO TransportLeanin.Con
          stop := stop
          readDeadline := none }
 
-private def runS3 (executor : Executor) (controls : TransportLeanin.Controls)
+private def runS3 (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (controls : TransportLeanin.Controls)
     (action : LeaninM (Except Blob.S3.Object.Failure α)) :
     IO (Except Blob.S3.Object.Failure α) := do
-  match ← LeanIn.Runtime.run executor (runLeanin config controls action) with
+  match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls action) with
   | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
   | .ok value => pure value
 
-private def runAzure (executor : Executor) (controls : TransportLeanin.Controls)
+private def runAzure (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (controls : TransportLeanin.Controls)
     (action : LeaninM (Except Blob.Azure.Client.Failure α)) :
     IO (Except Blob.Azure.Client.Failure α) := do
-  match ← LeanIn.Runtime.run executor (runLeanin config controls action) with
+  match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls action) with
   | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
   | .ok value => pure value
 
-private def runTransport (executor : Executor) (controls : TransportLeanin.Controls)
+private def runTransport (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (controls : TransportLeanin.Controls)
     (action : LeaninM (Except TransportError α)) : IO (Except TransportError α) := do
-  match ← LeanIn.Runtime.run executor (runLeanin config controls action) with
+  match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls action) with
   | .error error => pure (.error (Blob.Transport.Leanin.errorOf error))
   | .ok value => pure value
 
@@ -78,10 +82,11 @@ private def wallTs : IO Blob.SigV4.Timestamp := do
   | some value => pure value
   | none => pure { date := "19700101", time := "000000" }
 
-private def runS3List (executor : Executor) (controls : TransportLeanin.Controls)
+private def runS3List (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (controls : TransportLeanin.Controls)
     (action : LeaninM (Except Blob.S3.List.Error α)) :
     IO (Except Blob.S3.List.Error α) := do
-  match ← LeanIn.Runtime.run executor (runLeanin config controls action) with
+  match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls action) with
   | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
   | .ok value => pure value
 
@@ -231,26 +236,27 @@ private def diagnosticRegression : IO UInt32 := do
       "FAIL diagnostic.exit the synthetic failures left the exit status zero")
   pure status
 
-private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
+private def s3Run (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (controls : TransportLeanin.Controls)
     (failures : IO.Ref Nat) (provider host region access secret bucket : String) : IO Unit := do
   let endpoint : Blob.S3.Endpoint := { scheme := "https", host, region }
   let credentials : Blob.SigV4.Credentials := { accessKeyId := access, secretAccessKey := secret }
   let timestamp ← wallTs
   let client : Blob.Client LeaninM := { endpoint, credentials, clock := pure timestamp }
   let obj : Blob.S3.ObjectRef := { bucket, key := "live-leanin/probe.txt" }
-  match ← runS3 executor controls (Blob.S3.Object.putObject client obj (.bytes probeBody)) with
+  match ← runS3 lp executor controls (Blob.S3.Object.putObject client obj (.bytes probeBody)) with
   | .error error => emitRow failures s!"FAIL {provider} put: {repr error}"
   | .ok () => emitRow failures s!"PASS {provider} put"
-  match ← runS3 executor controls (Blob.S3.Object.headObject client obj) with
+  match ← runS3 lp executor controls (Blob.S3.Object.headObject client obj) with
   | .error error => emitRow failures s!"FAIL {provider} head: {repr error}"
   | .ok metadata => emitRow failures s!"PASS {provider} head ({metadata.etag})"
-  match ← runS3 executor controls (Blob.S3.Object.getObject client obj) with
+  match ← runS3 lp executor controls (Blob.S3.Object.getObject client obj) with
   | .error error => emitRow failures s!"FAIL {provider} get: {repr error}"
   | .ok result =>
-      match ← runTransport executor controls (drain result.stream) with
+      match ← runTransport lp executor controls (drain result.stream) with
       | .error error => emitRow failures s!"FAIL {provider} get body: {repr error}"
       | .ok body => emitRow failures s!"PASS {provider} get ({body.size} bytes)"
-  match ← runS3List executor controls (Blob.S3.List.listObjectsV2 client bucket
+  match ← runS3List lp executor controls (Blob.S3.List.listObjectsV2 client bucket
       { keyPrefix := some "live-leanin/" }) with
   | .error error => emitRow failures s!"FAIL {provider} list: {repr error}"
   | .ok page => emitRow failures s!"PASS {provider} list ({page.objects.size} objects)"
@@ -261,13 +267,13 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
   let conditionStamp ← wallSeconds
   let conditionObj : Blob.S3.ObjectRef :=
     { bucket, key := s!"live-leanin/conditions-{conditionStamp}.txt" }
-  match ← runS3 executor controls
+  match ← runS3 lp executor controls
       (Blob.S3.Object.putObject client conditionObj (.bytes probeBody)
         { contentMd5 := some "K9hb2mDlb5OptCX3L+kIKg=="
           ifNoneMatch := some "\"not-the-current-etag\"" }) with
   | .ok () => emitRow failures s!"PASS {provider} put content-md5/if-none-match"
   | .error error => emitRow failures s!"FAIL {provider} put content-md5/if-none-match: {repr error}"
-  match ← runS3 executor controls (Blob.S3.Object.deleteObject client conditionObj) with
+  match ← runS3 lp executor controls (Blob.S3.Object.deleteObject client conditionObj) with
   | .ok () => pure ()
   | .error error => emitRow failures s!"FAIL {provider} conditions cleanup: {repr error}"
 
@@ -278,13 +284,13 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
   let starMillis ← IO.monoMsNow
   let starObj : Blob.S3.ObjectRef :=
     { bucket, key := s!"live-leanin/if-none-match-star-{starEpoch}-{starMillis}.txt" }
-  match ← runS3 executor controls
+  match ← runS3 lp executor controls
       (Blob.S3.Object.putObject client starObj (.bytes probeBody)
         { contentMd5 := some "K9hb2mDlb5OptCX3L+kIKg=="
           ifNoneMatch := some "*" }) with
   | .ok () => emitRow failures s!"PASS {provider} put if-none-match star"
   | .error error => emitRow failures s!"FAIL {provider} put if-none-match star: {repr error}"
-  match ← runS3 executor controls (Blob.S3.Object.deleteObject client starObj) with
+  match ← runS3 lp executor controls (Blob.S3.Object.deleteObject client starObj) with
   | .ok () => pure ()
   | .error error => emitRow failures s!"FAIL {provider} if-none-match star cleanup: {repr error}"
 
@@ -307,7 +313,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
         { bucket, key := s!"live-leanin/conditional-write-{writeEpoch}-{writeMillis}.txt" }
       if provider == "gcs" then do
         let mut createdObject := false
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
               (.bytes probeBody) { precondition := some (.createOnly) }) with
         | .error error =>
@@ -320,7 +326,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
                 emitRow failures s!"FAIL {provider} conditional write create-only: the response carried no version token"
             | some token => do
                 emitRow failures s!"PASS {provider} conditional write create-only"
-                match ← runS3 executor controls
+                match ← runS3 lp executor controls
                     (Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
                       (.bytes "live-leanin conditional replacement\n".toUTF8)
                       { precondition := some (.matches token) }) with
@@ -335,7 +341,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
                         emitRow failures (if next != token
                           then s!"PASS {provider} conditional write token advances"
                           else s!"FAIL {provider} conditional write token advances: the token did not change")
-                    match ← runS3 executor controls
+                    match ← runS3 lp executor controls
                         (Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
                           (.bytes "live-leanin conditional stale\n".toUTF8)
                           { precondition := some (.matches token) }) with
@@ -350,13 +356,13 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
                         emitRow failures (failureRow s!"{provider} conditional write stale token"
                           (conditionalWriteDetail error))
         if createdObject then
-          match ← runS3 executor controls (Blob.S3.Object.deleteObject client writeObj) with
+          match ← runS3 lp executor controls (Blob.S3.Object.deleteObject client writeObj) with
           | .ok () => emitRow failures s!"PASS {provider} conditional write cleanup"
           | .error error =>
               emitRow failures (failureRow s!"{provider} conditional write cleanup"
                 (conditionalWriteDetail error))
       else
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.putObjectWithVersion client writeDescriptor writeObj
               (.bytes probeBody) { precondition := some (.createOnly) }) with
         | .error (.unsupported refusal) =>
@@ -384,7 +390,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
       emitRow failures s!"FAIL {provider} upload part copy descriptor: {repr refusal}"
   | .ok copyDescriptor =>
       let copyCreate ←
-        match ← LeanIn.Runtime.run executor (runLeanin config controls
+        match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls
             (Blob.S3.Multipart.createMultipartUpload client copyTarget)) with
         | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
         | .ok value => pure value
@@ -392,7 +398,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
       | .error error => emitRow failures s!"FAIL {provider} upload part copy create: {repr error}"
       | .ok uploadId => do
           let copyUpload ←
-            match ← LeanIn.Runtime.run executor (runLeanin config controls
+            match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls
                 (Blob.S3.Multipart.uploadPartCopy client copyDescriptor copyTarget uploadId 1
                   obj)) with
             | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
@@ -414,7 +420,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
                   else s!"FAIL {provider} upload part copy ETag: {repr etag}")
             | .error error => emitRow failures s!"FAIL {provider} upload part copy: {repr error}"
           let copyAbort ←
-            match ← LeanIn.Runtime.run executor (runLeanin config controls
+            match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls
                 (Blob.S3.Multipart.abortMultipartUpload client copyTarget uploadId)) with
             | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
             | .ok value => pure value
@@ -435,7 +441,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
       emitRow failures s!"FAIL {provider} list multipart uploads descriptor: {repr refusal}"
   | .ok uploadsDescriptor =>
       let uploadsCreate ←
-        match ← LeanIn.Runtime.run executor (runLeanin config controls
+        match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls
             (Blob.S3.Multipart.createMultipartUpload client uploadsObj)) with
         | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
         | .ok value => pure value
@@ -444,7 +450,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
           emitRow failures s!"FAIL {provider} list multipart uploads create: {repr error}"
       | .ok uploadId => do
           let uploadsListing ←
-            match ← LeanIn.Runtime.run executor (runLeanin config controls
+            match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls
                 (Blob.S3.Multipart.listMultipartUploads client uploadsDescriptor bucket)) with
             | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
             | .ok value => pure value
@@ -457,7 +463,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
           | .error error =>
               emitRow failures s!"FAIL {provider} list multipart uploads: {repr error}"
           let uploadsAbort ←
-            match ← LeanIn.Runtime.run executor (runLeanin config controls
+            match ← LeanIn.Runtime.runOn lp executor (runLeanin config controls
                 (Blob.S3.Multipart.abortMultipartUpload client uploadsObj uploadId)) with
             | .error error => pure (.error (.transport (Blob.Transport.Leanin.errorOf error)))
             | .ok value => pure value
@@ -484,7 +490,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
         -- `AccessControlPolicy`, write those exact bytes back. The read failure row stays
         -- strict; the write row is environment-conditional when no policy snapshot is obtained,
         -- so an unavailable ACL is never sent a fixed document.
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.getObjectAcl client descriptor obj) with
         | .ok body =>
             match Blob.Xml.parse body with
@@ -496,7 +502,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
                   then s!"PASS {provider} object ACL read"
                   else s!"FAIL {provider} object ACL read: unexpected document")
                 if root.name == "AccessControlPolicy" then do
-                  match ← runS3 executor controls
+                  match ← runS3 lp executor controls
                       (Blob.S3.Object.putObjectAcl client descriptor obj body) with
                   | .ok () => emitRow failures s!"PASS {provider} object ACL write"
                   | .error error => emitRow failures s!"FAIL {provider} object ACL write: {repr error}"
@@ -506,7 +512,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
             emitRow failures s!"FAIL {provider} object ACL read: {repr error}"
             emitRow failures s!"SKIP {provider} object ACL write (environment-conditional/unverified: no ACL snapshot)"
         -- The same read/write-back for the bucket ACL.
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.getBucketAcl client descriptor bucket) with
         | .ok body =>
             match Blob.Xml.parse body with
@@ -518,7 +524,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
                   then s!"PASS {provider} bucket ACL read"
                   else s!"FAIL {provider} bucket ACL read: unexpected document")
                 if root.name == "AccessControlPolicy" then do
-                  match ← runS3 executor controls
+                  match ← runS3 lp executor controls
                       (Blob.S3.Object.putBucketAcl client descriptor bucket body) with
                   | .ok () => emitRow failures s!"PASS {provider} bucket ACL write"
                   | .error error => emitRow failures s!"FAIL {provider} bucket ACL write: {repr error}"
@@ -528,7 +534,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
             emitRow failures s!"FAIL {provider} bucket ACL read: {repr error}"
             emitRow failures s!"SKIP {provider} bucket ACL write (environment-conditional/unverified: no ACL snapshot)"
       else do
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.getObjectAcl client descriptor obj) with
         | .error (.unsupported refusal) =>
             emitRow failures (if refusal == .operation .r2 .objectAcl .notImplemented
@@ -536,7 +542,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
               else s!"FAIL {provider} object ACL read: unexpected refusal {repr refusal}")
         | .error error => emitRow failures s!"FAIL {provider} object ACL read: {repr error}"
         | .ok _ => emitRow failures s!"FAIL {provider} object ACL read: expected the typed refusal"
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.getBucketAcl client descriptor bucket) with
         | .error (.unsupported refusal) =>
             emitRow failures (if refusal == .operation .r2 .bucketAcl .notImplemented
@@ -546,7 +552,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
         | .ok _ => emitRow failures s!"FAIL {provider} bucket ACL read: expected the typed refusal"
         -- The writes are refused by the same gate before a request is built, with the
         -- operation-specific exact typed refusal.
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.putObjectAcl client descriptor obj ByteArray.empty) with
         | .error (.unsupported refusal) =>
             emitRow failures (if refusal == .operation .r2 .objectAcl .notImplemented
@@ -554,7 +560,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
               else s!"FAIL {provider} object ACL write: unexpected refusal {repr refusal}")
         | .error error => emitRow failures s!"FAIL {provider} object ACL write: {repr error}"
         | .ok () => emitRow failures s!"FAIL {provider} object ACL write: expected the typed refusal"
-        match ← runS3 executor controls
+        match ← runS3 lp executor controls
             (Blob.S3.Object.putBucketAcl client descriptor bucket ByteArray.empty) with
         | .error (.unsupported refusal) =>
             emitRow failures (if refusal == .operation .r2 .bucketAcl .notImplemented
@@ -563,7 +569,7 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
         | .error error => emitRow failures s!"FAIL {provider} bucket ACL write: {repr error}"
         | .ok () => emitRow failures s!"FAIL {provider} bucket ACL write: expected the typed refusal"
 
-  match ← runS3 executor controls (Blob.S3.Object.deleteObject client obj) with
+  match ← runS3 lp executor controls (Blob.S3.Object.deleteObject client obj) with
   | .error error => emitRow failures s!"FAIL {provider} delete: {repr error}"
   | .ok () => emitRow failures s!"PASS {provider} delete"
 
@@ -575,10 +581,10 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
   let wrongClient : Blob.Client LeaninM :=
     { endpoint := wrongEndpoint, credentials, clock := pure timestamp }
   let wrongObj : Blob.S3.ObjectRef := { bucket, key := "live-leanin/wrong-region.txt" }
-  match ← runS3 executor controls (Blob.S3.Object.putObject wrongClient wrongObj (.bytes probeBody)) with
+  match ← runS3 lp executor controls (Blob.S3.Object.putObject wrongClient wrongObj (.bytes probeBody)) with
   | .ok () =>
       emitRow failures s!"PASS {provider} wrong region accepted"
-      match ← runS3 executor controls (Blob.S3.Object.deleteObject client wrongObj) with
+      match ← runS3 lp executor controls (Blob.S3.Object.deleteObject client wrongObj) with
       | .ok () => pure ()
       | .error (.service response) =>
           emitRow failures s!"FAIL {provider} wrong region cleanup: the provider refused with {response.code}"
@@ -597,7 +603,8 @@ private def s3Run (executor : Executor) (controls : TransportLeanin.Controls)
         | .service _ => "the provider answer was not classified"
       emitRow failures s!"FAIL {provider} wrong region: non-provider failure ({stage}); no provider refusal or redirect was observed"
 
-private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
+private def azRun (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : Executor)
+    (controls : TransportLeanin.Controls)
     (failures : IO.Ref Nat) (account key : String) : IO Unit := do
   let endpoint : Blob.Azure.Client.Endpoint :=
     { scheme := "https", host := account ++ ".blob.core.windows.net", port := none }
@@ -608,16 +615,16 @@ private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
   let client : Blob.Azure.Client.Client LeaninM :=
     { endpoint, auth := .sharedKey credentials, clock := pure seconds }
   let blob : Blob.Azure.Client.BlobRef := { container := "interop", blob := "live-leanin/probe.txt" }
-  match ← runAzure executor controls (Blob.Azure.Client.putBlob client blob probeBody) with
+  match ← runAzure lp executor controls (Blob.Azure.Client.putBlob client blob probeBody) with
   | .error error => emitRow failures s!"FAIL azure put: {repr error}"
   | .ok () => emitRow failures "PASS azure put"
-  match ← runAzure executor controls (Blob.Azure.Client.headBlob client blob) with
+  match ← runAzure lp executor controls (Blob.Azure.Client.headBlob client blob) with
   | .error error => emitRow failures s!"FAIL azure head: {repr error}"
   | .ok metadata => emitRow failures s!"PASS azure head ({metadata.etag})"
-  match ← runAzure executor controls (Blob.Azure.Client.getBlob client blob) with
+  match ← runAzure lp executor controls (Blob.Azure.Client.getBlob client blob) with
   | .error error => emitRow failures s!"FAIL azure get: {repr error}"
   | .ok result =>
-      match ← runTransport executor controls (drain result.stream) with
+      match ← runTransport lp executor controls (drain result.stream) with
       | .error error => emitRow failures s!"FAIL azure get body: {repr error}"
       | .ok body => emitRow failures s!"PASS azure get ({body.size} bytes)"
 
@@ -631,7 +638,7 @@ private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
     { container := "interop"
       blob := s!"live-leanin/conditional-write-{conditionalEpoch}-{conditionalMillis}.txt" }
   let mut conditionalCreated := false
-  match ← runAzure executor controls
+  match ← runAzure lp executor controls
       (Blob.Azure.Client.putBlobWithVersion client conditionalBlob
         ("live-leanin conditional create\n".toUTF8)
         { precondition := some (.createOnly) }) with
@@ -645,7 +652,7 @@ private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
           emitRow failures "FAIL azure conditional write create-only: the response carried no version token"
       | some token => do
           emitRow failures "PASS azure conditional write create-only"
-          match ← runAzure executor controls
+          match ← runAzure lp executor controls
               (Blob.Azure.Client.putBlobWithVersion client conditionalBlob
                 ("live-leanin conditional replacement\n".toUTF8)
                 { precondition := some (.matches token) }) with
@@ -660,7 +667,7 @@ private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
                   emitRow failures (if next != token
                     then "PASS azure conditional write token advances"
                     else "FAIL azure conditional write token advances: the token did not change")
-              match ← runAzure executor controls
+              match ← runAzure lp executor controls
                   (Blob.Azure.Client.putBlobWithVersion client conditionalBlob
                     ("live-leanin conditional stale\n".toUTF8)
                     { precondition := some (.matches token) }) with
@@ -675,13 +682,13 @@ private def azRun (executor : Executor) (controls : TransportLeanin.Controls)
                   emitRow failures (failureRow "azure conditional write stale token"
                     (azureConditionalWriteDetail error))
   if conditionalCreated then
-    match ← runAzure executor controls (Blob.Azure.Client.deleteBlob client conditionalBlob) with
+    match ← runAzure lp executor controls (Blob.Azure.Client.deleteBlob client conditionalBlob) with
     | .ok () => emitRow failures "PASS azure conditional write cleanup"
     | .error error =>
         emitRow failures (failureRow "azure conditional write cleanup"
           (azureConditionalWriteDetail error))
 
-  match ← runAzure executor controls (Blob.Azure.Client.deleteBlob client blob) with
+  match ← runAzure lp executor controls (Blob.Azure.Client.deleteBlob client blob) with
   | .error error => emitRow failures s!"FAIL azure delete: {repr error}"
   | .ok () => emitRow failures "PASS azure delete"
 
@@ -703,12 +710,15 @@ def run : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let stop ← newStop
   let controls ← liveControls stop
-  if !r2Bucket.isEmpty then
-    s3Run executor controls failures "r2" r2Host "auto" r2Access r2Secret r2Bucket
-  if !gcsBucket.isEmpty then
-    s3Run executor controls failures "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
-  if !azAccount.isEmpty && !azKey.isEmpty then
-    azRun executor controls failures azAccount azKey
+  -- One caller-owned carrier loop spans every provider call and stream lifecycle; the default
+  -- pinned TCP client is owner-affine, so each operation is dispatched on this same loop.
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    if !r2Bucket.isEmpty then
+      s3Run lp executor controls failures "r2" r2Host "auto" r2Access r2Secret r2Bucket
+    if !gcsBucket.isEmpty then
+      s3Run lp executor controls failures "gcs" "storage.googleapis.com" "auto" gcsAccess gcsSecret gcsBucket
+    if !azAccount.isEmpty && !azKey.isEmpty then
+      azRun lp executor controls failures azAccount azKey
   exitStatus failures
 
 end LiveLeanin

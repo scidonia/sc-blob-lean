@@ -75,17 +75,24 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.15.1`, whose manifest revision is
-`337aec8f443c59efdffd8f7e5a10880b7bb1b4aa`. The tag is lightweight, so that revision is the
-commit the tag names. It carries the #53 early-response exchange, the one-shot HTTP/2 and TLS
-post-handshake work, and the #85 fix that keeps typed close and deadline outcomes on the LeanIn
-transport carrier. The upstream LeanIn adapter pins LeanIn at tag `v0.9.2`, whose manifest
-revision is `10f532be87525381cd681fff1012ebaab7b8757b` (annotated tag object
-`eb3068d9430bae0eaeed1895a349a907ad7d57a0`); both adapters pin `sc_tls` at tag `v0.6.0`. The
-blob adapters still carry HTTP/1.1; `BlobTransportStd.errorOf` maps an H2 refusal by class
-(`unsupported` for a caller request, `failed` for carrier, peer-protocol, and header-compression
-refusals) because the seam's `protocol` class is an HTTP/1.1 engine failure. A tag or revision
-change requires re-running the build, the check executable, and the axiom probe; a result
+The package pins `sc-http-lean` at tag `v0.27.0`, whose annotated tag object is
+`764b61176ffdac2716a3bde2e5385ff54de85621` and whose manifest revision (the commit the tag
+names) is `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`. The upstream LeanIn adapter pins LeanIn
+at tag `v0.34.0` (lightweight tag), whose manifest revision is
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; both adapters pin `sc_tls` at tag `v0.8.0`, whose
+annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose commit is
+`766d720d0cc55416b634772b192f807265c2e6c2`. At these pins, on its fresh branch,
+`LeanIn.Runtime.run` creates a loop for that call and shuts it down on return, so the LeanIn
+transport's default pinned TCP client is owner-affine: callers open one
+`LeanIn.Runtime.withCarrierLoop` per connection or stream lifecycle and dispatch each operation
+through `LeanIn.Runtime.runOn` on the same executor. The blob adapters still carry HTTP/1.1;
+`TransportStd.Config` and `TransportLeanin.Config` add a defaulted `protocol := .negotiate`
+preference that is consulted only by `TransportStd.Negotiation` and
+`TransportLeanin.Negotiation` (the exchange routes ignore it), and
+`BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller request,
+`failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
+`protocol` class is an HTTP/1.1 engine failure. A tag or revision change requires re-running the
+build, the check executable, the axiom probe, and `tests/transport/manifest-pins.sh`; a result
 belongs to the pinned revision it observed. The sibling path checkout is no longer used.
 
 The package pins `scidonia/sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`, whose

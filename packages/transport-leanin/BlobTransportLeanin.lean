@@ -17,13 +17,22 @@
   before returning `none` at the terminal event. This describes response-body observation only; it
   makes no claim about early-response handling of a source-backed upload through `streaming`.
 
-  A LeanIn exchange is configured by both its `Config` (bounds, connect timeout, TLS trust and
-  ALPN, read geometry) and the caller's `Controls` (hooks, clock, stop token, relative per-read
-  bound), so the effect is `ReaderT (Config × Controls) EA`, where `EA` is the adapter's own
-  `Task.EAsync Error`. The class does not change: an adapter failure is caught at the class
-  boundary and returned as `Except TransportError` with the seam's error value. The stream's
-  `close` keeps the effect's error channel, because releasing the carrier is an adapter operation
-  rather than a response mapping.
+  A LeanIn exchange is configured by both its `Config` (bounds, connect timeout, client kind,
+  resolver, protocol preference, TLS trust and ALPN, read geometry) and the caller's `Controls`
+  (hooks, clock, stop token, relative per-read bound), so the effect is
+  `ReaderT (Config × Controls) EA`, where `EA` is the adapter's own `Task.EAsync Error`. The
+  class does not change: an adapter failure is caught at the class boundary and returned as
+  `Except TransportError` with the seam's error value. The stream's `close` keeps the effect's
+  error channel, because releasing the carrier is an adapter operation rather than a response
+  mapping.
+
+  Carrier-loop ownership belongs to the caller. With the default `Config.clientKind := .pinned`
+  the adapter's TCP client is owner-affine: the carrier must be opened and every operation on it
+  run on one caller-owned loop, so a caller opens `LeanIn.Runtime.withCarrierLoop` once per
+  stream or connection lifecycle and dispatches each action through `LeanIn.Runtime.runOn` on
+  the same executor. A fresh `LeanIn.Runtime.run` loop shuts down when that call returns and
+  cannot span an exchange's open, pull, and close. `Config.protocol` is consulted only by
+  `TransportLeanin.Negotiation`; the exchange routes used here ignore it and carry HTTP/1.1.
 
   The deadline and stop outcomes stay distinct: the adapter's `.protocolFailed .deadlineExpired`
   and `.protocolFailed .cancelled` become `TransportError.protocol` with those same engine
@@ -48,11 +57,14 @@ open Blob (TransportError)
 abbrev EA : Type → Type := TransportLeanin.EA
 
 /-- The configured transport effect: LeanIn's async with the adapter configuration and the
-caller's runtime seams supplied by `runLeanin`. -/
+caller's runtime seams supplied by `runLeanin`. It is a `Task.EAsync` computation, so the caller
+dispatches it through `LeanIn.Runtime.runOn` on its own carrier loop and executor. -/
 abbrev LeaninM : Type → Type :=
   ReaderT (TransportLeanin.Config × TransportLeanin.Controls) EA
 
-/-- Run one `LeaninM` action with its adapter configuration and caller controls. -/
+/-- Run one `LeaninM` action with its adapter configuration and caller controls. The action is
+dispatched on the caller's carrier loop through `LeanIn.Runtime.runOn`; a stream's `next` and
+`close` run on the loop that opened it. -/
 def runLeanin (config : TransportLeanin.Config) (controls : TransportLeanin.Controls)
     (action : LeaninM α) : EA α :=
   action (config, controls)

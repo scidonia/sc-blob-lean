@@ -22,11 +22,11 @@ package blob where
   fixedToolchain := true
 
 /-- The shared HTTP package: the exchange as data, the request renderer, the response codecs,
-and the clock-free UTC time spellings. The pin is the `v0.15.1` tag, which carries the
+and the clock-free UTC time spellings. The pin is the `v0.27.0` tag, which carries the
 early-response exchange, the one-shot HTTP/2 and TLS post-handshake work, and the LeanIn
 carrier's typed close and deadline outcomes; `lake-manifest.json` records the commit the tag
 resolves to. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.15.1"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.27.0"
 
 /-- SHA-256, HMAC-SHA256, lowercase hex, and base64. The FFI package supplies SHA-256 through
 OpenSSL; HMAC, hex, and base64 are Lean. Its pure sibling is not a dependency. Executables that

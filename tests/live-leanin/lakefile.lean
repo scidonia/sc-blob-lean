@@ -6,7 +6,8 @@ The LeanIn live interop package.
 
 This is a manual, gated exercise, not a CI target: it drives the blob operations against real
 provider endpoints with the same environment the Std.Async live harness uses, but through
-`BlobTransportLeanin` and `LeanIn.Runtime.run`.
+`BlobTransportLeanin` on one caller-owned carrier loop (`LeanIn.Runtime.withCarrierLoop` and
+`LeanIn.Runtime.runOn`).
 -/
 package «blob-live-leanin» where
   version := v!"0.1.0"
@@ -16,6 +17,11 @@ package «blob-live-leanin» where
 
 require blob from "../.."
 require «blob-transport-leanin» from "../../packages/transport-leanin"
+
+/-- LeanIn is the concurrency runtime the LeanIn adapter carries its exchange over, pinned to
+the `v0.34.0` release tag. This package declares it directly so its manifest resolves the
+inherited `leanin-core` package from its own LeanIn checkout in a clean tree. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
 
 @[default_target]
 lean_exe «live-leanin» where
