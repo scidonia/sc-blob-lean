@@ -34,7 +34,7 @@ As of the completed H1 streaming/file-transfer milestone (`v0.3.0`):
   `Blob.Transfer.Std` / `packages/transfer-std`.
 - Pooled LeanIn HTTP/1.1 streaming transport and the `BlobTransferLeanin` file-transfer
   foundation over `LeanIn.FS.File` in `packages/transport-leanin` and
-  `packages/transfer-leanin`; the current route is worker-0 pinned on the sc-http-lean v0.27.0
+  `packages/transfer-leanin`; the current route is worker-0 pinned on the sc-http-lean v0.28.0
   `Http.Session.Pool.sendStream` interface.
 - LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
   multipart upload from file (`BlobTransferLeanin.Upload`), each with loopback contract suites.
