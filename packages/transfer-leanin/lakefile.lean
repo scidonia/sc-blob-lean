@@ -20,6 +20,9 @@ package «blob-transfer-leanin» where
 /-- The root library: the transfer capability and failure model this package builds on. -/
 require blob from "../.."
 
+/-- The pooled LeanIn transport the Download module consumes (`Blob.Transport.Leanin.Pooled`). -/
+require «blob-transport-leanin» from "../transport-leanin"
+
 /-- The shared HTTP package, pinned by the same `v0.27.0` tag the root `blob` package pins. Naming
 it directly keeps this package's lock portable: a consumer inherits this git pin rather than a
 path into the root package's build directory. -/
