@@ -23,10 +23,10 @@ require blob from "../.."
 /-- The pooled LeanIn transport the Download module consumes (`Blob.Transport.Leanin.Pooled`). -/
 require «blob-transport-leanin» from "../transport-leanin"
 
-/-- The shared HTTP package, pinned by the same `v0.28.0` tag the root `blob` package pins. Naming
+/-- The shared HTTP package, pinned by the same `v0.29.0` tag the root `blob` package pins. Naming
 it directly keeps this package's lock portable: a consumer inherits this git pin rather than a
 path into the root package's build directory. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
 
 /-- LeanIn is the concurrency runtime carrying the file surface, pinned to the `v0.34.0` release
 tag. This package declares it directly so its manifest resolves the inherited `leanin-core`

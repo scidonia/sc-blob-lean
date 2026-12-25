@@ -75,13 +75,13 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.28.0`, whose annotated tag object is
-`d686161ad1564aa7f8488767d2a46011c7b78417` and whose manifest revision (the commit the tag
-names) is `bf55551a257b6e5f16b24fe1b19098efdf725bb9`. The upstream LeanIn adapter pins LeanIn
+The package pins `sc-http-lean` at tag `v0.29.0`, whose annotated tag object is
+`8d976b36ebe74de3d1b070fb1168aefa09baea40` and whose manifest revision (the commit the tag
+names) is `b3e08795ea06af0ec02ef3d3d0487270b57b829f`. The upstream LeanIn adapter pins LeanIn
 at tag `v0.34.0` (lightweight tag), whose manifest revision is
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; both adapters pin `sc_tls` at tag `v0.8.0`, whose
-annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose commit is
-`766d720d0cc55416b634772b192f807265c2e6c2`. At these pins, on its fresh branch,
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; both adapters pin `sc_tls` at tag `v0.9.0`, whose
+annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose commit is
+`d6496a88f9a08288b9fb418a40144095175deb86`. At these pins, on its fresh branch,
 `LeanIn.Runtime.run` creates a loop for that call and shuts it down on return, so the LeanIn
 transport's default pinned TCP client is owner-affine: callers open one
 `LeanIn.Runtime.withCarrierLoop` per connection or stream lifecycle and dispatch each operation
@@ -90,8 +90,10 @@ through `LeanIn.Runtime.runOn` on the same executor. The blob adapters carry HTT
 preference for the exchange routes, while the pooled LeanIn `BlobTransportLeanin.Pooled.Config`
 selects the multi-worker `TransportLeanin.Client` protocol (`.http1` default) and response-body
 retention (`retainBody` defaults to `false`, non-retaining streaming; `true` retains the body,
-permitting explicit HTTP/2 retaining streaming; explicit `.http2` non-retaining streaming is
-refused typed until upstream `sc-http-lean` issue #240 adds non-retaining H2 streaming).
+bounded by the configured stream bound). On that pooled client route, explicit `.http2` serves
+buffered responses and both retaining and non-retaining streaming; `.negotiate` selects h2c prior
+knowledge on cleartext and an adaptive verified TLS handshake offering `h2` and `http/1.1` on
+HTTPS.
 `BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller
 request, `failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
 `protocol` class is an HTTP/1.1 engine failure. A tag or revision change requires re-running the

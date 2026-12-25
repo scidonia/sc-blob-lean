@@ -23,8 +23,11 @@
     the peer records one accept carrying both requests (ordinals 1 and 2);
   * POOL6: streaming `/large` under a small buffered body bound delivers the whole deterministic
     65536-byte body as multiple non-empty pieces without a `.bodyTooLarge` refusal;
-  * POOL7: explicit `.http2` refuses non-retaining streaming typed before any request byte, and
-    the `.http1` control's `/fixed` exchange is the first accepted request on the same peer;
+  * POOL7: explicit `.http2` non-retaining streaming attempts the h2c route on the HTTP/1.1-only
+    peer and returns a typed `.failed` connection failure rather than the retired pre-request
+    `.unsupported` refusal; the peer records the h2c preface accept (`*`) and its close before
+    the `.http1` control's `/fixed` exchange on the next accept, and no accept records
+    `/streamed`;
   * POOL8: `Pooled.close` is idempotent, closes the idle carrier, and refuses later operations
     with a typed failure and no new accept or request;
   * POOL9: `Pooled.close` called from one of the pool executor's own worker lanes returns typed
@@ -658,33 +661,90 @@ private def checkPool6 (reporter : Reporter) (executable : String) : IO Unit := 
 private def checkPool7 (reporter : Reporter) (executable : String) : IO Unit := do
   let executor ← freshExecutor 1
   withScenario reporter executor executable fun peer => do
-    withPool reporter "POOL7 http2 pool" executor { protocol := .http2 } fun http2Pool => do
-      withPool reporter "POOL7 http1 pool" executor {} fun http1Pool => do
-        let streamedRequest := requestFor peer.port "/streamed"
-        match ← runPooled http2Pool (Blob.Transport.streaming streamedRequest) with
-        | .error (.unsupported detail) =>
-            reporter.checkEq
-              "POOL7 explicit http2 streaming refusal is the typed unsupported protocol detail"
-              "non-retaining streaming is not supported by the selected protocol" detail
-        | .error other =>
-            reporter.fail "POOL7 explicit http2 streaming refusal"
-              s!"expected .unsupported, got {reprStr other}"
-        | .ok stream => do
-            reporter.fail "POOL7 explicit http2 streaming refusal"
-              "expected .unsupported, got a live stream"
-            runPooled http2Pool stream.close
-        let fixedRequest := requestFor peer.port "/fixed"
-        match ← runPooled http1Pool (Blob.Transport.buffered fixedRequest) with
-        | .error error => reporter.fail "POOL7 http1 control exchange" (reprStr error)
-        | .ok response => do
-            reporter.checkEq "POOL7 http1 control status" 200 response.status.code
-            reporter.checkEq "POOL7 http1 control body" "hello" (textOf response.body)
-        match ← acceptAndRequest reporter "POOL7 control first event" peer with
-        | none => pure ()
-        | some (acceptId, request) => do
-            reporter.checkEq "POOL7 control request accept id" acceptId request.acceptId
-            reporter.checkEq "POOL7 control request ordinal" 1 request.ordinal
-            reporter.checkEq "POOL7 control request path" "/fixed" request.path
+    match ← createPool reporter "POOL7 http2 pool" executor { protocol := .http2 } with
+    | none => pure ()
+    | some http2Pool =>
+      match ← createPool reporter "POOL7 http1 pool" executor {} with
+      | none => closePool reporter "POOL7 http2 pool" http2Pool
+      | some http1Pool => do
+        try
+          let streamedRequest := requestFor peer.port "/streamed"
+          match ← runPooled http2Pool (Blob.Transport.streaming streamedRequest) with
+          | .error (.failed detail) =>
+              reporter.checkEq
+                "POOL7 explicit http2 streaming on an HTTP/1.1 peer returns typed failed"
+                "the connection was lost while carrying the request" detail
+          | .error (.unsupported _) =>
+              reporter.fail
+                "POOL7 explicit http2 streaming on an HTTP/1.1 peer returns typed failed"
+                "got the retired .unsupported non-retaining refusal"
+          | .error other =>
+              reporter.fail
+                "POOL7 explicit http2 streaming on an HTTP/1.1 peer returns typed failed"
+                s!"expected .failed, got {reprStr other}"
+          | .ok stream => do
+              reporter.fail
+                "POOL7 explicit http2 streaming on an HTTP/1.1 peer returns typed failed"
+                "expected a typed .failed, got a live stream"
+              runPooled http2Pool stream.close
+          let fixedRequest := requestFor peer.port "/fixed"
+          match ← runPooled http1Pool (Blob.Transport.buffered fixedRequest) with
+          | .error error => reporter.fail "POOL7 http1 control exchange" (reprStr error)
+          | .ok response => do
+              reporter.checkEq "POOL7 http1 control status" 200 response.status.code
+              reporter.checkEq "POOL7 http1 control body" "hello" (textOf response.body)
+        finally
+          closePool reporter "POOL7 http1 pool" http1Pool
+          closePool reporter "POOL7 http2 pool" http2Pool
+        let events ← stopAndDrainEvents reporter "POOL7 peer drain" peer
+        let eventList := events.toList
+        let eventAt (idx : Nat) : Option PeerEvent := eventList[idx]?
+        match eventAt 0 with
+        | some event =>
+            reporter.check "POOL7 h2 attempt first event is ACCEPT 1"
+              (event.kind == "ACCEPT" && event.acceptId == 1)
+        | none =>
+            reporter.fail "POOL7 h2 attempt first event is ACCEPT 1"
+              "the peer emitted no events"
+        match eventAt 1 with
+        | some event => do
+            reporter.check "POOL7 h2 attempt second event is REQUEST"
+              (event.kind == "REQUEST")
+            reporter.checkEq "POOL7 h2 attempt request accept id" 1 event.acceptId
+            reporter.checkEq "POOL7 h2 attempt request ordinal" 1 event.ordinal
+            reporter.checkEq "POOL7 h2 attempt request path is the h2c preface star" "*"
+              event.path
+        | none =>
+            reporter.fail "POOL7 h2 attempt second event is REQUEST"
+              "the peer emitted no second event"
+        match eventAt 2 with
+        | some event =>
+            reporter.check "POOL7 h2 attempt third event is CLOSED 1"
+              (event.kind == "CLOSED" && event.acceptId == 1)
+        | none =>
+            reporter.fail "POOL7 h2 attempt third event is CLOSED 1"
+              "the peer emitted no third event"
+        match eventAt 3 with
+        | some event =>
+            reporter.check "POOL7 http1 control fourth event is ACCEPT 2"
+              (event.kind == "ACCEPT" && event.acceptId == 2)
+        | none =>
+            reporter.fail "POOL7 http1 control fourth event is ACCEPT 2"
+              "the peer emitted no fourth event"
+        match eventAt 4 with
+        | some event => do
+            reporter.check "POOL7 http1 control fifth event is REQUEST"
+              (event.kind == "REQUEST")
+            reporter.checkEq "POOL7 http1 control request accept id" 2 event.acceptId
+            reporter.checkEq "POOL7 http1 control request ordinal" 1 event.ordinal
+            reporter.checkEq "POOL7 http1 control request path" "/fixed" event.path
+        | none =>
+            reporter.fail "POOL7 http1 control fifth event is REQUEST"
+              "the peer emitted no fifth event"
+        let streamedRequests := eventList.filter fun event =>
+          event.kind == "REQUEST" && event.path == "/streamed"
+        reporter.checkEq "POOL7 no accept records the /streamed path" 0
+          streamedRequests.length
 
 /-! ## POOL8 -/
 

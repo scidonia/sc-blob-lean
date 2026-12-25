@@ -116,7 +116,7 @@ share one failure classification.
 | `connectTimeout : Std.Time.Millisecond.Offset` | `10000 ms` | Total connect budget. |
 | `resolver : LeanIn.Net.Resolver` | `LeanIn.Net.Resolver.default` | Host resolver. |
 | `maxBodyBytes : Nat` | `Http.Wire.defaultMaxBodyBytes` | Whole-response body bound for buffered `Client.run` responses. |
-| `retainBody : Bool` | `false` | Whether a streamed response body is retained. `false` streams non-retaining; `true` retains the body, permitting the explicit HTTP/2 retaining streaming path and bounding the retained body by the configured stream bound. |
+| `retainBody : Bool` | `false` | Whether a streamed response body is retained. `false` streams non-retaining; `true` retains the body, bounded by the configured stream bound. |
 | `maxConnections : Nat` | `1` | Most HTTP/1.1 connections one worker opens per destination. |
 | `pendingLimit : Nat` | `64` | Bounded pending queue length per worker and destination. |
 | `drainDeadlineMs : Nat` | `5000` | Finite drain deadline for `Pooled.close`. |
@@ -151,8 +151,8 @@ assembled. `streaming` dispatches through `Client.openStream` with `.streaming` 
 `StreamOptions := { followRedirects := false, maxBodyBytes := some streamingBodyBound,
 retainBody := Pooled.Config.retainBody }`. With the default `retainBody := false` the stream is
 non-retaining;
-with `retainBody := true` the engine retains the response body, which permits the explicit HTTP/2
-retaining streaming path and bounds the retained body by the same configured stream bound. The
+with `retainBody := true` the engine retains the response body, bounded by the same configured
+stream bound. The
 response head arrives before any body piece, `next` yields non-empty data pieces and trailer
 sections in wire order and `none` at completion, and `close` cancels the open `StreamHandle` on
 its opening worker lane idempotently. Abandoning a partially read stream closes its carrier; a
@@ -167,17 +167,17 @@ body larger than that finite cap is refused typed as `.protocol (.wire (.bodyToo
 ### Protocol preference and HTTP/2
 
 `Pooled.Config.protocol` is passed to the client and defaults to `.http1`, so HTTP/1.1 is the
-default on cleartext and TLS. Explicit `.http2` serves buffered responses and retaining streaming
-(`retainBody := true`) and refuses non-retaining streaming typed as `.unsupported` (detail
-`non-retaining streaming is not supported by the selected protocol`) before any connection or
-request byte. Explicit `.negotiate` keeps the client's upstream selection and may therefore refuse
-non-retaining streaming; `.http1` is the default and supports both non-retaining and retaining
-streaming. H2 large-body non-retaining streaming remains pending upstream follow-up #240, with
-HTTP/1.1 as the large-body default. The transport package's own loopback checks have no TLS or
-cleartext HTTP/2 peer, so the adoption boundary here is the pinned upstream
-`TransportLeanin.Client` buffered H2 contracts; the benchmark harness separately observes
-cleartext `h2c` retaining streaming against the loopback RustFS fixture (see `docs/benchmark.md`),
-and TLS HTTP/2 is exercised only by an external HTTPS endpoint such as the opt-in GCS lane.
+default on cleartext and TLS. Explicit `.http2` serves buffered responses and both retaining and
+non-retaining streaming (`retainBody := false` and `true`). Explicit `.negotiate` selects
+cleartext h2c prior knowledge on `http`, and on `https` performs one verified TLS handshake
+offering `h2` and `http/1.1`, selecting an HTTP/2 connection for `h2` or the bounded HTTP/1.1 TLS
+pool for `http/1.1` or no ALPN; `.http3` is refused typed before any carrier work. `.http1` is
+the default and supports both non-retaining and retaining streaming. The transport package's own
+loopback checks have no TLS or cleartext HTTP/2 peer, so the adoption boundary here is the pinned
+upstream `TransportLeanin.Client` contracts; the benchmark harness separately observes cleartext
+`h2c` single-range downloads for both retention settings against the loopback RustFS fixture
+(`tests/benchmark/ProtocolLanes.contract.md`), and TLS HTTP/2 is exercised only by an external
+HTTPS endpoint such as the opt-in GCS lane.
 
 ### Typed error mapping
 
@@ -229,18 +229,19 @@ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
 That suite runs in the repository gate (`tests/gate/run.sh`). It covers head/data/trailers/end
 delivery with the default `retainBody := false`, close-on-abandon and carrier reuse, two-worker
 lane spread, shared-`OriginPool` reuse, non-retaining large-body streaming under a small buffered
-bound, explicit HTTP/2 non-retaining streaming refusal with an HTTP/1.1 control, `Pooled.close`
-idempotence and own-lane `.busy` refusal, and buffered over-bound refusal. Retaining streaming is
-covered by the benchmark harness's cleartext `h2c` observation (`docs/benchmark.md`), not by this
-loopback suite.
+bound, explicit HTTP/2 non-retaining streaming attempting the h2c connection with an HTTP/1.1
+control, `Pooled.close`
+idempotence and own-lane `.busy` refusal, and buffered over-bound refusal. Cleartext HTTP/2
+single-range downloads for both retention settings are covered by the benchmark harness's `h2c`
+lanes, not by this loopback suite.
 
 ## Limits
 
 - HTTP/1.1 over `http` and verified `https` (the pooled route defaults to `.http1`); explicit
-  HTTP/2 through `Pooled.Config.protocol` serves buffered responses and retaining streaming
-  (`Pooled.Config.retainBody := true`) and refuses non-retaining streaming, while H2 large-body
-  non-retaining streaming remains pending upstream follow-up #240. Proxies and compression
-  negotiation are out of scope.
+  HTTP/2 through `Pooled.Config.protocol` serves buffered responses and both retaining and
+  non-retaining streaming, and `.negotiate` selects h2c prior knowledge on cleartext or an
+  adaptive `h2`/`http/1.1` handshake on HTTPS. Proxies and compression negotiation are out of
+  scope.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
 - On the one-shot `LeaninM` route, `Blob.Stream.close` closes the early exchange handle and awaits

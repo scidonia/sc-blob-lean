@@ -476,7 +476,7 @@ status4=$?
 check_lane_scenario "PL4" "$out4" "$err4" "$status4" "http1" "true"
 
 # ---------------------------------------------------------------------------
-# PL5 — explicit HTTP/2 retain=0 single-range download is refused client-side
+# PL5 — explicit HTTP/2 retain=0 single-range download emits a verified h2c row
 # ---------------------------------------------------------------------------
 
 out5="$tmp_dir/pl5.out"
@@ -487,15 +487,29 @@ run_single_range_scenario "$out5" "$err5" \
   BENCHMARK_MODES=leanin \
   BENCHMARK_DIRECTIONS=download
 status5=$?
-check_refusal "PL5" "$status5" "$out5" "$err5" \
-  "FAIL benchmark: download failed: range 0 failure: object transport failure: unsupported: non-retaining streaming is not supported by the selected protocol"
 
-lane_failed=0
-if grep -Fxq -- "FAIL benchmark run.leanin.download reason=benchmark process failed" "$out5" "$err5"; then
-  lane_failed=1
+reset_rows
+record "PL5.run.exit_zero" "$(ok_if [ "$status5" -eq 0 ])" \
+  "exit=$status5; stderr tail: $(tail -n 5 "$err5" | tr '\n' ' ')"
+
+mapfile -t raw_rows < <(grep -E '^BENCHMARK' "$out5" || true)
+row_total5=${#raw_rows[@]}
+record "PL5.rows.count_one" "$(ok_if [ "$row_total5" -eq 1 ])" \
+  "observed $row_total5 BENCHMARK rows"
+
+if [ "$row_total5" -eq 1 ]; then
+  parse_row 0
 fi
-record "PL5.failure.names_benchmark_lane" "$lane_failed" \
-  "expected line 'FAIL benchmark run.leanin.download reason=benchmark process failed'; stderr: $(tr '\n' ' ' <"$err5")"
+check_row "PL5" "leanin/download" "$(if [ "$row_total5" -eq 1 ]; then printf '0'; fi)" "http2" "false"
+
+leaked5=""
+for decoy in decoy-aws-access-key decoy-aws-secret-key; do
+  if grep -Fq -- "$decoy" "$out5" "$err5"; then
+    leaked5+="$decoy "
+  fi
+done
+record "PL5.output.decoy_credentials_absent" "$(ok_if [ -z "$leaked5" ])" \
+  "present: ${leaked5:-none}"
 
 # ---------------------------------------------------------------------------
 # PL6 — explicit HTTP/2 retain=1 single-range download emits a verified h2c row

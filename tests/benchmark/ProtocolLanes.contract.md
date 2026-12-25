@@ -17,7 +17,7 @@ assertion, and exits nonzero on any mismatch. No scenario reaches a real cloud s
 public network, or fixed assertion on elapsed time; the controlled local fixture is the loopback
 RustFS service and timing fields are constrained only by structural and positive relations.
 
-## Base revision observation
+## Base revision observation (historical)
 
 The invocation boundary `tests/benchmark/run.sh` exists at the pre-slice base revision
 `0ef6e2e67f9b781c39cfaf623c8a79c2808f3140` (481 lines), so this is changed behavior at an existing
@@ -222,43 +222,60 @@ is a cleartext h2c observation, not a TLS HTTP/2 claim.
   default rows lacking the `retain` field, so the field-presence and `retain=true` binding
   assertions fail at the scenario's own assertion, not a vacuous pass.
 
-### PL5 — Explicit HTTP/2 non-retaining loopback download is refused client-side with a typed failure
+### PL5 — Explicit HTTP/2 non-retaining single-range download emits a verified h2c row
 
 - **Actor:** a repository operator running the loopback transfer benchmark from the repository
   root in the dev shell.
-- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell,
-  with explicit environment, and its exit status, stdout rows, and failure output (stdout or
-  stderr).
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, its exit status, its structured stdout `BENCHMARK` row parsed as
+  key=value fields, and its stdout/stderr for decoy-credential absence and failure lines.
 - **Given:** the common fixture plus the single-range overrides
   `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=262144
   BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=262144 BENCHMARK_MULTIPART_THRESHOLD=1048576`,
   and `BENCHMARK_PROTOCOL=http2`, `BENCHMARK_RETAIN=0`, `BENCHMARK_MODES=leanin`,
-  `BENCHMARK_DIRECTIONS=download`.
+  `BENCHMARK_DIRECTIONS=download`, with GCS variables unset and decoy AWS/GCS credentials
+  supplied.
 - **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
 - **Then:**
-  1. The process exits nonzero.
-  2. Stdout contains no `BENCHMARK` row.
-  3. The failure output (stdout or stderr) contains the exact line
-     `FAIL benchmark: download failed: range 0 failure: object transport failure: unsupported: non-retaining streaming is not supported by the selected protocol`.
-  4. The failure output (stdout or stderr) contains the exact line
-     `FAIL benchmark run.leanin.download reason=benchmark process failed`.
+  1. The process exits 0.
+  2. Stdout contains exactly one `BENCHMARK` row; every token after `BENCHMARK` has the form
+     `key=value` with no duplicate keys and no extra rows.
+  3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
+     `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
+     `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
+     `protocol`, and `retain`.
+  4. Parsed fields bind to the row identity and the invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2` (bound to the invoked protocol, not silently downgraded to
+     `http1` or `std`), and `retain` exactly `false` (bound to `BENCHMARK_RETAIN=0`).
+  5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  6. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  7. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted.
+     The reliances mirror PL6's structured row checks with `retain = false`.
 - **Why:** an explicit `.http2` preference with `BENCHMARK_RETAIN=0` must be forwarded to
-  `Pooled.Config.protocol` without silent downgrade or a fabricated row; the non-retaining
-  streaming download range open is refused client-side with the typed `unsupported` error before
-  request bytes, and the single-range fixture fixes range index 0 while the runner line binds the
-  failing lane `leanin.download`.
-- **Reachability:** `red` at base `0ef6e2e67f9b781c39cfaf623c8a79c2808f3140`. **Base
-  observation:** base `run.sh` has no matches for `BENCHMARK_PROTOCOL` or `BENCHMARK_RETAIN`
-  (base anchors `run.sh:126-127`, `run.sh:351-353`, `run.sh:438-439` show only mode/direction
-  forwarding and row fields without protocol/retain), ignores `http2`/`retain=0`, runs the default
-  HTTP/1.1 loopback path for `leanin/download`, exits 0, and emits one `BENCHMARK` row such as
-  base `TransferBenchmark.lean:613`'s row literal with no `protocol=` or `retain=` field and no
-  typed failure line. Assertions 1 (nonzero exit), 2 (no row), 3 and 4 (exact typed failure
-  lines) all fail at the scenario's own assertion; this is changed behavior at an existing
-  boundary, not vacuous and not a new surface.
+  `Pooled.Config.protocol` without silent downgrade or a fabricated row; with the non-retaining
+  HTTP/2 streaming refusal removed, the single-range download is carried over cleartext h2c to
+  loopback RustFS and the harness emits the real verified row bound to `protocol=http2` and
+  `retain=false` while verifying the downloaded bytes.
+- **Reachability:** `red` at `253f60b263b577b33ca3b541f73bec3eed98014f`. **Base observation:**
+  at the base revision v0.28.0 refuses the non-retaining HTTP/2 range open client-side: the
+  process exits nonzero with no `BENCHMARK` row and the failure output contains
+  `FAIL benchmark: download failed: range 0 failure: object transport failure: unsupported: non-retaining streaming is not supported by the selected protocol`
+  and `FAIL benchmark run.leanin.download reason=benchmark process failed`. The revised scenario's
+  own exit-zero and single-row assertions therefore fail. This is changed behavior at an existing
+  boundary, not `new surface`, not `boundary-hang`, and not vacuous.
+- **Expected failure at base:** nonzero exit with zero `BENCHMARK` rows; assertions
+  `PL5.run.exit_zero` and `PL5.rows.count_one` (and field/row assertions dependent on the missing
+  row) fail at their own assertions, while the old refusal lines are what the base prints instead
+  of the required verified row.
 - **Mock shape:** the common loopback RustFS fixture plus the single-range override; no separate
   fixture file; no real cloud service, public network, model, or fixed clock; no timing or memory
-  threshold asserted.
+  threshold asserted. This is a cleartext h2c observation, not a TLS HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL5`),
   `tests/benchmark/protocol-contract.sh` (`PL5` block).
 - **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.

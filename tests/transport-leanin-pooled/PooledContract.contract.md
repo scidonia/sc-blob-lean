@@ -310,41 +310,54 @@ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
   `tests/transport-leanin-pooled/peer.c`.
 - **Focused command:** same as POOL1.
 
-### POOL7 — explicit HTTP/2 refuses non-retaining streaming typed before request bytes
+### POOL7 — explicit HTTP/2 non-retaining streaming attempts h2c, with HTTP/1.1 control
 
 - **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor, a `Pooled`
-  configured `Pooled.Config{ protocol := .http2 }` (cleartext h2c prior knowledge), and an HTTP/1.1
-  control `Pooled` with default `.http1` against the same fresh peer.
-- **Boundary:** public `Pooled.Config.protocol`, `Blob.Transport.streaming` in `PooledM`, and
-  parsed peer records for the refusal and the affirmative control.
-- **Given:** one fresh scripted peer serving `/fixed` keep-alive and `/streamed`, plus the
-  `.http2` pool and the `.http1` control pool over the same executor and controls.
+  configured `Pooled.Config{ protocol := .http2 }` (default `retainBody := false`), and an HTTP/1.1
+  control `Pooled` with default `.http1`, against the same fresh scripted loopback peer.
+- **Boundary:** public `Pooled.Config.protocol`, `Blob.Transport.streaming` in `PooledM`, parsed
+  peer `ACCEPT`/`REQUEST`/`CLOSED` records (bound by accept id, ordinal, and path), and the
+  `.http1` control buffered exchange.
+- **Given:** one fresh scripted peer serving `/fixed` keep-alive and `/streamed`, the `.http2`
+  pool and the `.http1` control pool over the same executor and controls.
 - **When:** the caller issues a streaming GET `/streamed` through the `.http2` pool, then a
   buffered GET `/fixed` through the `.http1` control pool.
-- **Then:** the `.http2` streaming request returns typed `TransportError.unsupported` with the
-  exact detail `non-retaining streaming is not supported by the selected protocol`, without
-  opening a connection or writing request bytes; the peer emits no `ACCEPT`/`REQUEST` for
-  `/streamed`; the `.http1` control buffered GET `/fixed` returns `200` with body `hello`, and the
-  peer's first observable event sequence after the refusal is `ACCEPT` then `REQUEST` with path
-  `/fixed` and ordinal `1`. Both pools close before carriers stop and join.
-- **Why:** an explicit protocol preference is honoured before any request byte, refusing a
-  non-retaining stream the selected protocol cannot carry while the default HTTP/1.1 control keeps
-  working.
-- **Reachability:** `red`. Base observation: an isolated base-revision check over the old API used
-  `withCarrierLoop` and old `Pooled.create` with old
-  `TransportLeanin.Config{ protocol := .http2 }`; the old route ignored the protocol preference
-  and carried HTTP/1.1. Opening streaming `/streamed` succeeded with a live stream and the peer
-  recorded `ACCEPT` then `REQUEST` ordinal `1` path `/streamed`. The isolated check exited 1 with
-  its own assertion:
-  `FAIL POOL7 explicit http2 streaming refusal: expected .unsupported, got a live stream`.
-  Positive TLS or cleartext H2 buffered responses are not loopback-covered here
-  because this repository has no H2 loopback peer; the adoption boundary is the pinned upstream
-  `TransportLeanin.Client` buffered H2 contracts.
-- **Mock shape:** the existing `peer.c` `/streamed` and `/fixed`; no H2 peer is added. The
-  affirmative control uses the `.http1` pool in the same check; no model, clock, or public
-  network.
+- **Then:** the `.http2` streaming call returns a typed failure in the `.failed` class — on the
+  HTTP/1.1-only loopback peer, the observed value is
+  `TransportError.failed "the connection was lost while carrying the request"` — and does **not**
+  return the retired pre-request `.unsupported` refusal with detail `non-retaining streaming is
+  not supported by the selected protocol`; the peer's first observed event sequence for the h2
+  attempt is `ACCEPT` with accept id `1`, then `REQUEST` with the same accept id `1`, ordinal `1`,
+  and parsed path `*` (the peer's HTTP/1 head reader parses the h2c prior-knowledge preface
+  `PRI * HTTP/2.0`); the h2 attempt closes that accept (`CLOSED` for accept id `1`) before the
+  control exchange; the `.http1` control buffered GET `/fixed` returns status `200` with body
+  `hello` and the peer records `ACCEPT` for accept id `2` then `REQUEST` with that same accept id
+  `2`, ordinal `1`, and path `/fixed`; no accept ever records path `/streamed`; both pools close
+  before carriers stop and join. The assertion binds the result class (`.error` with `.failed`)
+  and each peer access id/ordinal/path to its typed record rather than matching tokens in
+  concatenated output.
+- **Why:** with the non-retaining HTTP/2 streaming refusal removed, an explicit `.http2`
+  preference carries a non-retaining stream to the h2c transport attempt instead of being refused
+  before any connection, while the default HTTP/1.1 control keeps working on the same peer.
+- **Reachability:** `red` at `253f60b263b577b33ca3b541f73bec3eed98014f`.
+- **Base observation:** at the base revision v0.28.0 returns the old pre-request
+  `.unsupported "non-retaining streaming is not supported by the selected protocol"` without
+  opening a connection; the base peer's first accept/request is the `.http1` control's `ACCEPT 1`
+  then `REQUEST 1 1 /fixed`, with no `*` path and accept id `1` not `2` for the control. The
+  revised scenario's own result-class assertion and peer-record assertions therefore fail; this is
+  changed behavior at an existing boundary, not `new surface`, not `boundary-hang`, and not
+  vacuous.
+- **Expected failure at base:** the revised check reports the `.http2` streaming result assertion
+  as failing (expected `.failed`, got `.unsupported` with the old detail), and its peer-event
+  assertions fail because the first request path is `/fixed` rather than `*` and the control is
+  accept id `1` rather than `2`; the remaining POOL1–POOL6 and POOL8–POOL10 rows stay unchanged.
+- **Mock shape:** the existing scripted loopback `peer.c` `/streamed` and `/fixed` fixture; no H2
+  peer is added and no model, clock, or public network is involved. The h2c *served* behavior is
+  covered by the PL5/PL6 benchmark h2c lane; this pooled loopback scenario covers the removal of
+  the pre-request refusal and the observable h2c connection attempt on an HTTP/1.1-only peer.
 - **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
-  `tests/transport-leanin-pooled/PooledContract.contract.md`.
+  `tests/transport-leanin-pooled/PooledContract.contract.md`; fixture
+  `tests/transport-leanin-pooled/peer.c` unchanged.
 - **Focused command:** same as POOL1.
 
 ### POOL8 — Pooled.close is idempotent, closes the carrier, and refuses later operations
