@@ -71,19 +71,20 @@ manual loopback exercise. Live provider rows are recorded only where the require
 and resources exist; unavailable providers are reported as gated rather than as passing
 evidence.
 
-## Work DAG: sc-http-lean v0.29.0 H2 streaming and adaptive negotiation
 
-This milestone upgrades the pin to `sc-http-lean` `v0.29.0` (annotated tag object
-`8d976b36ebe74de3d1b070fb1168aefa09baea40`, peeled commit
-`b3e08795ea06af0ec02ef3d3d0487270b57b829f`; LeanIn `v0.34.0` unchanged and `sc_tls` `v0.9.0`),
-bringing #240 H2 non-retaining streaming, #241 adaptive HTTPS `.negotiate`, and #238 server TLS.
-The follow-up benchmark work exercises the H2 `retainBody := false` multi-range and
-backpressure/credit lane and adaptive `.negotiate` against the H1 baseline, records the
-1024-frame retaining-response budget uncovered during the #240 scratch test, and keeps TLS
-`negotiate` observations honest where no TLS/HTTPS peer or credentials are available.
+## Work DAG: sc-http-lean v0.30.0 H2 DATA coalescing and batched file writes
 
-Kickoff parameters: collector `dag/v029-h2` from
-`253f60b263b577b33ca3b541f73bec3eed98014f` (v0.4.0); merge method `merge`; default delivery
+This milestone upgrades the pin to `sc-http-lean` `v0.30.0` (annotated tag object
+`01b9ff80`, peeled commit `03b56b41`; LeanIn `v0.34.1`, commit `8fd028ee`; `sc_tls` `v0.9.0`,
+commit `d6496a88`), bringing #246 opt-in H2 DATA coalescing
+(`StreamOptions.coalesceChunkSize : Option Nat := none`), #244 typed H2 retaining-budget refusal,
+and the earlier #240/#241/#238 work. The follow-up work exposes the coalescing setting through the
+pooled LeanIn transport, reduces the per-piece file-write handoff in the LeanIn download path, and
+measures the coalescing and batching changes against the H1 baseline and the RustFS loopback smoke
+where available.
+
+Kickoff parameters: collector `dag/v030-h2-coalesce` from
+`b11120f4ce7c23dff3613b3a6c5d1170b33409a9` (v0.5.0); merge method `merge`; default delivery
 `branch`; CI policy `advisory`; default profile `Standard`, workflow `build-first`; repository
 gate `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up
 front; the version bump and release follow accepted DAG work.
@@ -91,17 +92,17 @@ front; the version bump and release follow accepted DAG work.
 ```json
 {
   "version": 2,
-  "collector": "dag/v029-h2",
-  "base": "253f60b263b577b33ca3b541f73bec3eed98014f",
+  "collector": "dag/v030-h2-coalesce",
+  "base": "b11120f4ce7c23dff3613b3a6c5d1170b33409a9",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop path:$PWD -c tests/gate/run.sh",
   "items": [
     {
-      "id": "F1",
-      "title": "Upgrade the transport stack to sc-http-lean v0.29.0",
-      "outcome": "The root package, both transport adapters, transfer packages, examples, and every test package build and pass their existing checks against sc-http-lean v0.29.0 (LeanIn v0.34.0, sc_tls v0.9.0), with every manifest and lockfile resolved to those revisions; the new pin and sc_tls v0.9.0 are recorded in the pin contract and reader-facing pin statements.",
+      "id": "G1",
+      "title": "Upgrade the transport stack to sc-http-lean v0.30.0",
+      "outcome": "The root package, both transport adapters, transfer packages, examples, and every test package build and pass their existing checks against sc-http-lean v0.30.0 (LeanIn v0.34.1, sc_tls v0.9.0), with every manifest and lockfile resolved to those revisions; the new pin and sc_tls revision are recorded in the pin contract and reader-facing pin statements.",
       "dependsOn": [],
       "ownedPaths": [
         "lakefile.lean",
@@ -134,40 +135,95 @@ front; the version bump and release follow accepted DAG work.
         "tests/s3-smoke/lake-manifest.json"
       ],
       "overlap": "advisory",
-      "overlapNote": "tests/benchmark/ and README.md are shared with F2; F2 depends on F1 and edits after it lands.",
+      "overlapNote": "Manifests, tests/benchmark/, packages/transport-leanin/, packages/transfer-leanin/, and README.md are shared with G2-G4, all of which depend on G1 and land after it.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/f1-pin-v029",
+      "branch": "wi/g1-pin-v030",
       "evidence": [
         "nix develop path:$PWD -c tests/transport/manifest-pins.sh",
-        "lake-manifest.json and every package/test manifest resolve sc-http-lean v0.29.0 (b3e08795), LeanIn v0.34.0, sc_tls v0.9.0",
+        "lake-manifest.json and every package/test manifest resolve sc-http-lean v0.30.0 (03b56b41), LeanIn v0.34.1 (8fd028ee), sc_tls v0.9.0 (d6496a88)",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "deps: upgrade sc-http-lean to v0.29.0"
+      "commit": "deps: upgrade sc-http-lean to v0.30.0"
     },
     {
-      "id": "F2",
-      "title": "Add H2 non-retaining and adaptive negotiation benchmark lanes",
-      "outcome": "The transfer benchmark harness runs the H2 retain=false multi-range and backpressure/credit lane and adaptive `.negotiate` comparison against the H1 baseline where the loopback/TLS peer supports it, pins the observed H2 non-retaining behavior and retaining-budget limitation in contracts, records observed throughput/CPU/RSS and the 1024-frame retaining-response budget in docs/benchmark.md, and keeps the existing default/GCS lanes and gate green.",
-      "dependsOn": ["F1"],
+      "id": "G2",
+      "title": "Expose H2 DATA coalescing and add coalescing benchmark lanes",
+      "outcome": "Pooled.Config carries an opt-in H2 DATA coalescing setting defaulting to disabled, threads it into TransportLeanin.Client's StreamOptions.coalesceChunkSize, preserves byte totals/non-retaining/retaining/credit/cancel semantics, and the benchmark harness runs explicit H2 coalescing lanes over the public download path with pinned contracts and observed rows.",
+      "dependsOn": ["G1"],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/transport-leanin-pooled/",
+        "tests/benchmark/",
+        "docs/benchmark.md",
+        "README.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "packages/transport-leanin/, tests/benchmark/, docs/benchmark.md, and README.md are shared with G1 (which lands first) and tests/benchmark/docs/README with G4 (which depends on G2).",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/g2-h2-coalesce",
+      "evidence": [
+        "packages/transport-leanin/check",
+        "tests/transport-leanin-pooled/run.sh",
+        "tests/benchmark/protocol-contract.sh",
+        "H2 coalescing on/off loopback rows recorded in docs/benchmark.md",
+        "nix develop path:$PWD -c tests/gate/run.sh"
+      ],
+      "commit": "transport: expose H2 DATA coalescing and benchmark it"
+    },
+    {
+      "id": "G3",
+      "title": "Batch download file writes and amortize per-piece file handoff",
+      "outcome": "LeanIn download buffers received stream pieces per active range and writes them in bounded larger batches (rather than one write per DATA piece), reuses the file execution path without per-piece blocking handoff where possible, preserves exact range/byte accounting, cancellation, cleanup and failure semantics, and the transfer download/upload suites and check executable pass with measured write-count and throughput improvement on the loopback H2 path.",
+      "dependsOn": ["G1"],
+      "ownedPaths": [
+        "packages/transfer-leanin/",
+        "tests/transfer-leanin-download/",
+        "tests/transfer-leanin-upload/",
+        "docs/transfer-leanin-download.md",
+        "docs/transfer-leanin-upload.md",
+        "docs/transfer-leanin.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "packages/transfer-leanin/ is shared with G1 (which lands first); G3 and G2 edit disjoint package/test/doc paths and may land concurrently after G1.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/g3-write-batching",
+      "evidence": [
+        "packages/transfer-leanin/check",
+        "tests/transfer-leanin-download/run.sh",
+        "tests/transfer-leanin-upload/run.sh",
+        "pinned batching/write-count contracts and measured loopback H2/H1 rows",
+        "nix develop path:$PWD -c tests/gate/run.sh"
+      ],
+      "commit": "transfer: batch download writes and amortize file handoff"
+    },
+    {
+      "id": "G4",
+      "title": "Measure coalescing and write batching against H1 and document results",
+      "outcome": "The benchmark harness compares H1 baseline against H2 non-retaining with and without coalescing and with batched download writes in paired rows, records throughput, peak RSS, piece/write counts and limitations in docs/benchmark.md, keeps the GCS gate lane and existing contracts green, and updates reader-facing claims accordingly.",
+      "dependsOn": ["G2", "G3"],
       "ownedPaths": [
         "tests/benchmark/",
         "docs/benchmark.md",
         "README.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "tests/benchmark/ and README.md are shared with F1, which lands first; F2 edits the benchmark and docs after F1.",
+      "overlapNote": "tests/benchmark/, docs/benchmark.md, and README.md are shared with G1/G2, both of which land before G4.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/f2-h2-negotiate-lanes",
+      "branch": "wi/g4-h2-batching-bench",
       "evidence": [
-        "tests/benchmark/contract.sh, tests/benchmark/gcs-contract.sh, tests/benchmark/protocol-contract.sh",
-        "H2 retain=false multi-range loopback rows and adaptive negotiate/limitation observations in docs/benchmark.md",
+        "tests/benchmark/contract.sh, gcs-contract.sh, protocol-contract.sh",
+        "paired H1/H2 coalescing/batching rows recorded in docs/benchmark.md",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "tests: benchmark H2 non-retaining and adaptive negotiation"
+      "commit": "tests: benchmark H2 coalescing and batched writes"
     }
   ]
 }
