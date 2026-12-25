@@ -223,15 +223,28 @@ The default run is loopback-only and uses no cloud endpoint or ambient credentia
 variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes,
 directions, and the LeanIn protocol/body-retention settings (`BENCHMARK_PROTOCOL` default `http1`
 accepting `http1`, `http2`, or `negotiate`; `BENCHMARK_RETAIN` default `0` accepting `0` or `1`).
+`BENCHMARK_LANE` selects a named lane instead: `default` preserves the manual protocol/retain
+settings, while `h2-nonretaining` (`http2`, non-retaining), `h2-retaining` (`http2`, retaining),
+and `negotiate` (`negotiate`, non-retaining) set them themselves and require `BENCHMARK_PROTOCOL`
+and `BENCHMARK_RETAIN` to be unset; `h2-nonretaining` also requires
+`BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535` and `BENCHMARK_CONCURRENCY > 1`. Unknown lanes,
+conflicting settings, and invalid lane geometry are refused before build or server start.
 LeanIn rows bind `protocol=` and `retain=` to the invocation, while std rows carry
 `protocol=std retain=std`. `docs/benchmark.md` records the observed paired HTTP/1.1 non-retaining
-and retained loopback rows and the cleartext HTTP/2 loopback observations and limitations; those
-rows are report-only, not thresholds. The GCS lane is a manual, explicitly gated comparison
-exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`, `BENCHMARK_GCS_ACCESS_KEY`, and
-`BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`, default
-`https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` forwarded in
-the clean client environment. The default run and the repository gate never contact GCS, and no
-provider result is claimed unless an operator runs the lane and records the observed rows.
+and retained loopback rows, the paired 16 MiB H2 non-retaining and cleartext `negotiate` rows
+against the HTTP/1.1 baseline, the bounded credit-lane row, and the HTTP/2 retaining-response
+limitation: non-retaining DATA is exempt from the 1024-frame per-stream response budget with
+per-stream receive credit withheld against the 65535-octet default window, retaining responses
+count every frame against `maxFramesPerStreamResponse = 1024` so an over-budget retaining single
+range fails without a row, and the loopback `negotiate` lane is cleartext `h2c` prior knowledge
+with no TLS/ALPN observation (no local TLS peer exists and the GCS HTTPS lane is unrun without
+credentials). Those rows are report-only, not thresholds. The GCS lane is a manual, explicitly
+gated comparison exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`,
+`BENCHMARK_GCS_ACCESS_KEY`, and `BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`,
+default `https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` (or a
+named `BENCHMARK_LANE` resolved into them) forwarded in the clean client environment. The default
+run and the repository gate never contact GCS, and no provider result is claimed unless an
+operator runs the lane and records the observed rows.
 The repository gate runs a small loopback benchmark smoke. See `docs/benchmark.md` for the row
 schema, measurement method, configuration defaults, recorded results, GCS gating, limitations,
 and the optional comparison matrix for rclone, s5cmd, the AWS CLI, and gcloud storage.

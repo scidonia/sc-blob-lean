@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Behavior contract runner for the protocol and retain lanes of tests/benchmark/run.sh
-# (PL1-PL6).
+# Behavior contract runner for the protocol, retain, and lane selection of tests/benchmark/run.sh
+# (PL1-PL15).
 #
 # Invokes the loopback transfer benchmark from the repository root for each scenario, parses
 # BENCHMARK rows as structured key=value fields, prints one PASS/FAIL line per assertion, and exits
@@ -78,6 +78,7 @@ run_scenario() {
     -u BENCHMARK_GCS_ENDPOINT \
     -u BENCHMARK_PROTOCOL \
     -u BENCHMARK_RETAIN \
+    -u BENCHMARK_LANE \
     -u BENCHMARK_MODES \
     -u BENCHMARK_DIRECTIONS \
     AWS_ACCESS_KEY_ID=decoy-aws-access-key \
@@ -103,6 +104,7 @@ run_single_range_scenario() {
     -u BENCHMARK_GCS_ENDPOINT \
     -u BENCHMARK_PROTOCOL \
     -u BENCHMARK_RETAIN \
+    -u BENCHMARK_LANE \
     -u BENCHMARK_MODES \
     -u BENCHMARK_DIRECTIONS \
     AWS_ACCESS_KEY_ID=decoy-aws-access-key \
@@ -113,6 +115,32 @@ run_single_range_scenario() {
     "$@" \
     "${base_overrides[@]}" \
     "${single_range_overrides[@]}" \
+    tests/benchmark/run.sh >"$out" 2>"$err"
+}
+
+# Clean environment and decoy credentials for the lane scenarios; the bounded common overrides
+# are applied first so scenario overrides passed after them are effective.
+run_lane_scenario() {
+  local out=$1 err=$2
+  shift 2
+  env \
+    -u BENCHMARK_GCS \
+    -u BENCHMARK_GCS_BUCKET \
+    -u BENCHMARK_GCS_ACCESS_KEY \
+    -u BENCHMARK_GCS_SECRET_KEY \
+    -u BENCHMARK_GCS_ENDPOINT \
+    -u BENCHMARK_PROTOCOL \
+    -u BENCHMARK_RETAIN \
+    -u BENCHMARK_LANE \
+    -u BENCHMARK_MODES \
+    -u BENCHMARK_DIRECTIONS \
+    AWS_ACCESS_KEY_ID=decoy-aws-access-key \
+    AWS_SECRET_ACCESS_KEY=decoy-aws-secret-key \
+    AWS_ENDPOINT_URL=http://127.0.0.1:1 \
+    GCS_BUCKET=decoy-gcs-bucket \
+    GOOGLE_CLOUD_PROJECT=decoy-google-project \
+    "${base_overrides[@]}" \
+    "$@" \
     tests/benchmark/run.sh >"$out" 2>"$err"
 }
 
@@ -382,6 +410,36 @@ check_row() {
     "status='$status'"
 }
 
+check_single_row_scenario() {
+  local name=$1 out=$2 err=$3 status=$4 expected_protocol=$5 expected_retain=$6
+
+  reset_rows
+  record "$name.run.exit_zero" "$(ok_if [ "$status" -eq 0 ])" \
+    "exit=$status; stderr tail: $(tail -n 5 "$err" | tr '\n' ' ')"
+
+  mapfile -t raw_rows < <(grep -E '^BENCHMARK' "$out" || true)
+  local row_total=${#raw_rows[@]}
+  record "$name.rows.count_one" "$(ok_if [ "$row_total" -eq 1 ])" \
+    "observed $row_total BENCHMARK rows"
+
+  if [ "$row_total" -eq 1 ]; then
+    parse_row 0
+  fi
+  check_row "$name" "leanin/download" \
+    "$(if [ "$row_total" -eq 1 ]; then printf '0'; fi)" \
+    "$expected_protocol" "$expected_retain"
+
+  local leaked=""
+  local decoy
+  for decoy in decoy-aws-access-key decoy-aws-secret-key; do
+    if grep -Fq -- "$decoy" "$out" "$err"; then
+      leaked+="$decoy "
+    fi
+  done
+  record "$name.output.decoy_credentials_absent" "$(ok_if [ -z "$leaked" ])" \
+    "present: ${leaked:-none}"
+}
+
 check_lane_scenario() {
   local name=$1 out=$2 err=$3 status=$4 expected_protocol=$5 expected_retain=$6
 
@@ -546,6 +604,230 @@ for decoy in decoy-aws-access-key decoy-aws-secret-key; do
 done
 record "PL6.output.decoy_credentials_absent" "$(ok_if [ -z "$leaked6" ])" \
   "present: ${leaked6:-none}"
+
+# ---------------------------------------------------------------------------
+# PL7 — h2-nonretaining lane runs the bounded multi-range/credit download
+# ---------------------------------------------------------------------------
+
+out7="$tmp_dir/pl7.out"
+err7="$tmp_dir/pl7.err"
+run_lane_scenario "$out7" "$err7" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_CONCURRENCY=2
+status7=$?
+check_single_row_scenario "PL7" "$out7" "$err7" "$status7" "http2" "false"
+
+# ---------------------------------------------------------------------------
+# PL8 — unknown BENCHMARK_LANE is refused before build, server, or row
+# ---------------------------------------------------------------------------
+
+out8="$tmp_dir/pl8.out"
+err8="$tmp_dir/pl8.err"
+run_lane_scenario "$out8" "$err8" \
+  BENCHMARK_LANE=bogus \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status8=$?
+check_refusal "PL8" "$status8" "$out8" "$err8" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got 'bogus'"
+
+# ---------------------------------------------------------------------------
+# PL9 — non-default lane refuses explicit BENCHMARK_PROTOCOL/BENCHMARK_RETAIN
+# ---------------------------------------------------------------------------
+
+out9="$tmp_dir/pl9.out"
+err9="$tmp_dir/pl9.err"
+run_lane_scenario "$out9" "$err9" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_RETAIN=1 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_CONCURRENCY=2
+status9=$?
+check_refusal "PL9" "$status9" "$out9" "$err9" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_PROTOCOL and BENCHMARK_RETAIN must be unset when BENCHMARK_LANE is h2-nonretaining"
+
+# ---------------------------------------------------------------------------
+# PL10 — h2-nonretaining refuses a chunk size not above the 65535-octet window
+# ---------------------------------------------------------------------------
+
+out10="$tmp_dir/pl10.out"
+err10="$tmp_dir/pl10.err"
+run_lane_scenario "$out10" "$err10" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_CHUNK_SIZE=65535 \
+  BENCHMARK_CONCURRENCY=2 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status10=$?
+check_refusal "PL10" "$status10" "$out10" "$err10" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=65535 concurrency=2"
+
+# ---------------------------------------------------------------------------
+# PL11 — h2-nonretaining refuses concurrency 1
+# ---------------------------------------------------------------------------
+
+out11="$tmp_dir/pl11.out"
+err11="$tmp_dir/pl11.err"
+run_lane_scenario "$out11" "$err11" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_CONCURRENCY=1 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status11=$?
+check_refusal "PL11" "$status11" "$out11" "$err11" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=131072 concurrency=1"
+
+# ---------------------------------------------------------------------------
+# PL12 — h2-nonretaining refuses a stored size not above chunk size
+# ---------------------------------------------------------------------------
+
+out12="$tmp_dir/pl12.out"
+err12="$tmp_dir/pl12.err"
+run_lane_scenario "$out12" "$err12" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_BYTES=131072 \
+  BENCHMARK_CONCURRENCY=2 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status12=$?
+check_refusal "PL12" "$status12" "$out12" "$err12" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=131072 chunk=131072 concurrency=2"
+
+# ---------------------------------------------------------------------------
+# PL13 — h2-retaining lane small single-range download emits a verified h2c row
+# ---------------------------------------------------------------------------
+
+out13="$tmp_dir/pl13.out"
+err13="$tmp_dir/pl13.err"
+run_single_range_scenario "$out13" "$err13" \
+  BENCHMARK_LANE=h2-retaining \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status13=$?
+check_single_row_scenario "PL13" "$out13" "$err13" "$status13" "http2" "true"
+
+# ---------------------------------------------------------------------------
+# PL14 — h2-retaining single-range response over the 1024-frame budget fails
+# ---------------------------------------------------------------------------
+
+out14="$tmp_dir/pl14.out"
+err14="$tmp_dir/pl14.err"
+run_lane_scenario "$out14" "$err14" \
+  BENCHMARK_LANE=h2-retaining \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_BYTES=16777216 \
+  BENCHMARK_ITERATIONS=1 \
+  BENCHMARK_CHUNK_SIZE=16777216 \
+  BENCHMARK_CONCURRENCY=1 \
+  BENCHMARK_PART_SIZE=16777216 \
+  BENCHMARK_MULTIPART_THRESHOLD=1048576
+status14=$?
+
+record "PL14.run.exit_nonzero" "$(ok_if [ "$status14" -ne 0 ])" "exit=$status14"
+
+has_row14=0
+if grep -Eq '^BENCHMARK' "$out14"; then
+  has_row14=1
+fi
+record "PL14.stdout.no_benchmark_row" "$(ok_if [ "$has_row14" -eq 0 ])" \
+  "stdout: $(tr '\n' ' ' <"$out14")"
+
+download_failure14=0
+if grep -Fxq -- "FAIL benchmark: download failed: range 0 failure: transport failure: failed: the connection was lost while carrying the request" "$out14" "$err14"; then
+  download_failure14=1
+fi
+record "PL14.failure.names_download_failure" "$download_failure14" \
+  "stderr: $(tr '\n' ' ' <"$err14")"
+
+run_failure14=0
+if grep -Fxq -- "FAIL benchmark run.leanin.download reason=benchmark process failed" "$out14" "$err14"; then
+  run_failure14=1
+fi
+record "PL14.failure.names_run_failure" "$run_failure14" \
+  "stderr: $(tr '\n' ' ' <"$err14")"
+
+# ---------------------------------------------------------------------------
+# PL15 — negotiate lane cleartext loopback row compared with the HTTP/1.1 baseline
+# ---------------------------------------------------------------------------
+
+out15a="$tmp_dir/pl15-negotiate.out"
+err15a="$tmp_dir/pl15-negotiate.err"
+run_lane_scenario "$out15a" "$err15a" \
+  BENCHMARK_LANE=negotiate \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status15a=$?
+
+out15b="$tmp_dir/pl15-baseline.out"
+err15b="$tmp_dir/pl15-baseline.err"
+run_lane_scenario "$out15b" "$err15b" \
+  BENCHMARK_LANE=default \
+  BENCHMARK_PROTOCOL=http1 \
+  BENCHMARK_RETAIN=0 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status15b=$?
+
+reset_rows
+record "PL15.negotiate.run.exit_zero" "$(ok_if [ "$status15a" -eq 0 ])" \
+  "exit=$status15a; stderr tail: $(tail -n 5 "$err15a" | tr '\n' ' ')"
+record "PL15.baseline.run.exit_zero" "$(ok_if [ "$status15b" -eq 0 ])" \
+  "exit=$status15b; stderr tail: $(tail -n 5 "$err15b" | tr '\n' ' ')"
+
+mapfile -t rows15a < <(grep -E '^BENCHMARK' "$out15a" || true)
+mapfile -t rows15b < <(grep -E '^BENCHMARK' "$out15b" || true)
+count15a=${#rows15a[@]}
+count15b=${#rows15b[@]}
+record "PL15.negotiate.rows.count_one" "$(ok_if [ "$count15a" -eq 1 ])" \
+  "observed $count15a BENCHMARK rows"
+record "PL15.baseline.rows.count_one" "$(ok_if [ "$count15b" -eq 1 ])" \
+  "observed $count15b BENCHMARK rows"
+
+raw_rows=()
+if [ "$count15a" -eq 1 ]; then
+  raw_rows[0]="${rows15a[0]}"
+  parse_row 0
+fi
+if [ "$count15b" -eq 1 ]; then
+  raw_rows[1]="${rows15b[0]}"
+  parse_row 1
+fi
+
+check_row "PL15.negotiate" "leanin/download" \
+  "$(if [ "$count15a" -eq 1 ]; then printf '0'; fi)" "negotiate" "false"
+check_row "PL15.baseline" "leanin/download" \
+  "$(if [ "$count15b" -eq 1 ]; then printf '1'; fi)" "http1" "false"
+
+bytes15a=$(field 0 bytes)
+bytes15b=$(field 1 bytes)
+record "PL15.rows.match_bytes" \
+  "$(ok_if [ -n "$bytes15a" ] && [ "$bytes15a" = "$bytes15b" ])" \
+  "negotiate='$bytes15a' baseline='$bytes15b'"
+
+iterations15a=$(field 0 iterations)
+iterations15b=$(field 1 iterations)
+record "PL15.rows.match_iterations" \
+  "$(ok_if [ -n "$iterations15a" ] && [ "$iterations15a" = "$iterations15b" ])" \
+  "negotiate='$iterations15a' baseline='$iterations15b'"
+
+total15a=$(field 0 bytes_total)
+total15b=$(field 1 bytes_total)
+record "PL15.rows.match_bytes_total" \
+  "$(ok_if [ -n "$total15a" ] && [ "$total15a" = "$total15b" ])" \
+  "negotiate='$total15a' baseline='$total15b'"
+
+leaked15=""
+for decoy in decoy-aws-access-key decoy-aws-secret-key; do
+  if grep -Fq -- "$decoy" "$out15a" "$err15a" "$out15b" "$err15b"; then
+    leaked15+="$decoy "
+  fi
+done
+record "PL15.output.decoy_credentials_absent" "$(ok_if [ -z "$leaked15" ])" \
+  "present: ${leaked15:-none}"
 
 if [ "$failures" -ne 0 ]; then
   exit 1

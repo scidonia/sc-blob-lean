@@ -1,8 +1,8 @@
-# Transfer benchmark protocol and retain lane contracts (PL1–PL6)
+# Transfer benchmark protocol, retain, and lane selection contracts (PL1–PL15)
 
 These scenarios state what a repository operator observes at the public boundary of
 `tests/benchmark/run.sh`, invoked from the repository root in the dev shell, when selecting an
-explicit LeanIn protocol preference or body-retention setting. The script starts the locked
+explicit LeanIn protocol preference, body-retention setting, or named benchmark lane. The script starts the locked
 nixpkgs RustFS package on `127.0.0.1` in a temporary volume with explicit non-production
 credentials and region, builds `blob-transfer-benchmark`, and runs one benchmark process per
 requested `mode × direction` through the `rusage` wrapper. The benchmark process receives a clean
@@ -16,6 +16,14 @@ fields (rejecting malformed tokens and duplicate keys), prints one `PASS` or `FA
 assertion, and exits nonzero on any mismatch. No scenario reaches a real cloud service, model,
 public network, or fixed assertion on elapsed time; the controlled local fixture is the loopback
 RustFS service and timing fields are constrained only by structural and positive relations.
+
+The lane selector scenarios (`PL7`–`PL15`) invoke `tests/benchmark/run.sh` with
+`BENCHMARK_LANE` set to `h2-nonretaining`, `h2-retaining`, `negotiate`, an unknown value, or
+`default`, with `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset unless the scenario states
+otherwise. Each scenario uses the same common fixture and decoy credentials as `PL1`–`PL6`; the
+scenario-specific geometry overrides are applied after the common overrides so they are effective.
+No scenario claims a TLS or ALPN observation: the loopback RustFS peer is cleartext, and the
+`negotiate` row records the cleartext negotiation result without a TLS/ALPN claim.
 
 ## Base revision observation (historical)
 
@@ -64,13 +72,62 @@ Equivalent exposure: no other protocol or retain setting or row-field path exist
 script or benchmark program (the grep above and the base `TransferBenchmark.lean:613` row
 literal); this is not a vacuous pass and not a new surface.
 
+## Lane selector base revision observation
+
+The invocation boundary `tests/benchmark/run.sh` exists at base revision
+`b621add1890946a88ce5932404a923c1b5ad2404`, and that base already contains the subject
+implementation and inputs: `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, and the `protocol=`/`retain=`
+row fields exist in the base script and benchmark program. The base script has no named lane
+selector: `BENCHMARK_LANE` has no match in the base `tests/benchmark/run.sh`, and the base script
+considers no named lane under any other name, so every `PL7`–`PL15` scenario is changed behavior
+at this existing boundary, with reachability `red` at `b621add1890946a88ce5932404a923c1b5ad2404`.
+None is `new surface`, `boundary-hang`, or vacuous.
+
+Absence evidence for the lane selector at the base revision:
+
+```
+$ git show b621add1890946a88ce5932404a923c1b5ad2404:tests/benchmark/run.sh \
+    | grep -n BENCHMARK_LANE
+exit 1 (no matches)
+```
+
+Detector-validity controls on the same base blob and detector:
+
+```
+$ git show b621add1890946a88ce5932404a923c1b5ad2404:tests/benchmark/run.sh \
+    | grep -n -E 'BENCHMARK_PROTOCOL|BENCHMARK_RETAIN'
+29:#   BENCHMARK_PROTOCOL=http1|http2|negotiate  LeanIn protocol preference (default http1)
+30:#   BENCHMARK_RETAIN=0|1                 body retention (default 0; row retain=true|false)
+130:protocol=${BENCHMARK_PROTOCOL:-http1}
+131:retain=${BENCHMARK_RETAIN:-0}
+176:  *) fail "config.BENCHMARK_PROTOCOL reason=BENCHMARK_PROTOCOL must be http1, http2, or negotiate, got '$protocol'" ;;
+180:  *) fail "config.BENCHMARK_RETAIN reason=BENCHMARK_RETAIN must be 0 or 1, got '$retain'" ;;
+477:      "BENCHMARK_PROTOCOL=$protocol"
+478:      "BENCHMARK_RETAIN=$retain"
+exit 0
+```
+
+Equivalent-exposure check for another lane selector name in the base benchmark tree:
+
+```
+$ git grep -n BENCHMARK_LANE b621add1890946a88ce5932404a923c1b5ad2404 -- tests/benchmark
+exit 1 (no matches)
+```
+
+At base the script ignores `BENCHMARK_LANE` and defaults `protocol=http1`, `retain=0`. A bounded
+`leanin/download` invocation therefore exits 0 and prints one verified row with
+`protocol=http1 retain=false`; the refusal scenarios exit 0 with a row and print no
+`config.BENCHMARK_LANE` line; and the `h2-retaining` over-budget invocation runs HTTP/1.1 and
+emits a row instead of failing. Each new scenario's own `Then` assertions fail at base for those
+observed reasons. Existing `PL1`–`PL6` behavior at this base remains that recorded above.
+
 ## Mock/fixture shape
 
 No separate fixture file is used. The controlled local service is the locked nixpkgs RustFS package
 started by `tests/benchmark/run.sh` on `127.0.0.1` in a fresh temporary volume with explicit
 non-production credentials and region and clean server/client environments. Every invocation
-clears inherited `BENCHMARK_GCS*`, `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, `BENCHMARK_MODES`, and
-`BENCHMARK_DIRECTIONS` variables, sets decoy ambient AWS/GCS values
+clears inherited `BENCHMARK_GCS*`, `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, `BENCHMARK_LANE`,
+`BENCHMARK_MODES`, and `BENCHMARK_DIRECTIONS` variables, sets decoy ambient AWS/GCS values
 `AWS_ACCESS_KEY_ID=decoy-aws-access-key`, `AWS_SECRET_ACCESS_KEY=decoy-aws-secret-key`,
 `AWS_ENDPOINT_URL=http://127.0.0.1:1`, `GCS_BUCKET=decoy-gcs-bucket`,
 `GOOGLE_CLOUD_PROJECT=decoy-google-project`, and sets the bounded overrides
@@ -87,6 +144,19 @@ BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=262144 BENCHMARK_MULTIPART_THRESHOLD
 applied after the common overrides so `BENCHMARK_CHUNK_SIZE=262144` is effective and the run
 exercises one range (`range 0`). The fixture remains the cleartext loopback RustFS service; `PL6`
 is a cleartext h2c observation, not a TLS HTTP/2 claim.
+
+`PL7` uses the common fixture with `BENCHMARK_CONCURRENCY=2` applied after the common overrides so
+the validated multi-range/concurrent geometry is effective. `PL8`–`PL12` use the common fixture
+with the scenario's refusal inputs applied after the common overrides so the reported geometry in
+any refusal line is the scenario's geometry. `PL13` uses the single-range override above.
+`PL14` uses an over-budget single-range override
+`BENCHMARK_BYTES=16777216 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=16777216
+BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=16777216 BENCHMARK_MULTIPART_THRESHOLD=1048576`
+applied after the common overrides, producing one 16 MiB range. `PL15` uses the common fixture at
+its bounded settings (bytes 262144, iterations 1, chunk 131072, concurrency 1, part 131072,
+multipart threshold 1048576) for both invocations so their sizes and settings are identical. All
+lane scenarios remain loopback-only, with no real cloud service, public network, model, or fixed
+clock, and assert no timing or memory threshold.
 
 ## Paths and focused command
 
@@ -329,4 +399,345 @@ is a cleartext h2c observation, not a TLS HTTP/2 claim.
   threshold asserted. This is a cleartext h2c observation, not a TLS HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL6`),
   `tests/benchmark/protocol-contract.sh` (`PL6` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL7 — `h2-nonretaining` lane runs the bounded multi-range credit download and emits a verified h2c row
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, its exit status, its structured stdout `BENCHMARK` row parsed as
+  key=value fields, and its stdout/stderr for decoy-credential absence.
+- **Given:** the common fixture with `BENCHMARK_CONCURRENCY=2` applied after the common overrides
+  (so `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=131072
+  BENCHMARK_CONCURRENCY=2 BENCHMARK_PART_SIZE=131072 BENCHMARK_MULTIPART_THRESHOLD=1048576`)
+  plus `BENCHMARK_LANE=h2-nonretaining`, `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset,
+  `BENCHMARK_MODES=leanin`, `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits 0.
+  2. Stdout contains exactly one `BENCHMARK` row; every token after `BENCHMARK` has the form
+     `key=value` with no duplicate keys and no extra rows.
+  3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
+     `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
+     `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
+     `protocol`, and `retain`.
+  4. Parsed fields bind to the row identity and the invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2`, and `retain` exactly `false`.
+  5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  6. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  7. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted;
+     timing fields are constrained only by the structural and positive relations above.
+- **Why:** the explicit non-retaining lane must select HTTP/2 with `retain=false` and complete a
+  verified multi-range download whose ranges each exceed the default 65535-octet stream window
+  under concurrency 2.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores `BENCHMARK_LANE` (no match above), defaults protocol to
+  `http1` and retain to `false`, and the bounded run exits 0 with one verified row
+  `protocol=http1 retain=false`. The scenario's own parsed `protocol` binding assertion fails at
+  base because it expects `http2`.
+- **Expected failure at base:** `PL7.leanin/download.protocol_bind` fails with observed
+  `protocol='http1' expected='http2'`; other row checks may pass; exit is 0 and one row exists.
+- **Mock shape:** the common loopback RustFS fixture with the concurrency override; no separate
+  fixture file; loopback only; decoy credentials; no real cloud service, public network, model, or
+  fixed clock; no timing or memory threshold. This is a cleartext h2c observation, not a TLS
+  HTTP/2 claim.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL7`),
+  `tests/benchmark/protocol-contract.sh` (`PL7` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL8 — Unknown `BENCHMARK_LANE` is refused before build, server, or row
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, and its exit status, stdout rows, and failure output (stdout or
+  stderr).
+- **Given:** the common fixture plus `BENCHMARK_LANE=bogus`, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits nonzero.
+  2. Stdout contains no `BENCHMARK` row.
+  3. The failure output (stdout or stderr) contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got 'bogus'`.
+- **Why:** invalid lane selection must be refused as configuration before any compile/build,
+  RustFS resolution/start, or network contact.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores `BENCHMARK_LANE`, runs the bounded HTTP/1.1 download,
+  exits 0 with one `BENCHMARK` row, and prints no `config.BENCHMARK_LANE` line. The scenario's own
+  nonzero-exit, no-row, and exact-line assertions all fail at base.
+- **Expected failure at base:** `PL8.run.exit_nonzero`, `PL8.stdout.no_benchmark_row`, and
+  `PL8.failure.names_refused_config` fail; exit is 0 and one row is present.
+- **Mock shape:** refusal exits before any build, server, or network; bounded overrides protect
+  only the base fallback loopback run; decoy credentials supplied.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL8`),
+  `tests/benchmark/protocol-contract.sh` (`PL8` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL9 — Non-default lane refuses explicit `BENCHMARK_PROTOCOL` or `BENCHMARK_RETAIN`
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, and its exit status, stdout rows, and failure output.
+- **Given:** the common fixture plus `BENCHMARK_LANE=h2-nonretaining`,
+  `BENCHMARK_RETAIN=1` (explicit), `BENCHMARK_PROTOCOL` unset, `BENCHMARK_CONCURRENCY=2` applied
+  after the common overrides so the lane geometry is satisfied, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits nonzero.
+  2. Stdout contains no `BENCHMARK` row.
+  3. The failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_PROTOCOL and BENCHMARK_RETAIN must be unset when BENCHMARK_LANE is h2-nonretaining`.
+- **Why:** a non-default lane selects protocol and retention itself and must not silently ignore a
+  conflicting explicit protocol or retain flag.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores the lane, honors the bounded `BENCHMARK_RETAIN=1` as
+  HTTP/1.1 retain=true, exits 0 with one row, and prints no config line. The scenario's own
+  nonzero-exit, no-row, and exact-line assertions fail at base.
+- **Expected failure at base:** `PL9.run.exit_nonzero`, `PL9.stdout.no_benchmark_row`, and
+  `PL9.failure.names_refused_config` fail; exit is 0 and one row is present.
+- **Mock shape:** refusal exits before any build, server, or network; bounded overrides protect
+  only the base fallback loopback run; decoy credentials supplied.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL9`),
+  `tests/benchmark/protocol-contract.sh` (`PL9` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL10 — `h2-nonretaining` refuses a chunk size not above the 65535-octet window
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, and its exit status, stdout rows, and failure output.
+- **Given:** the common fixture plus `BENCHMARK_LANE=h2-nonretaining`,
+  `BENCHMARK_CHUNK_SIZE=65535` and `BENCHMARK_CONCURRENCY=2` applied after the common overrides
+  (`BENCHMARK_BYTES=262144`), `BENCHMARK_MODES=leanin`, `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits nonzero.
+  2. Stdout contains no `BENCHMARK` row.
+  3. The failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=65535 concurrency=2`.
+- **Why:** the lane must refuse geometry that does not exceed the default per-stream receive
+  window.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores the lane, runs the bounded HTTP/1.1 download, exits 0
+  with one row, and prints no config line. The scenario's own assertions fail at base.
+- **Expected failure at base:** `PL10.run.exit_nonzero`, `PL10.stdout.no_benchmark_row`, and
+  `PL10.failure.names_refused_config` fail; exit is 0 and one row is present.
+- **Mock shape:** refusal exits before any build, server, or network; bounded overrides protect
+  only the base fallback loopback run; decoy credentials supplied.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL10`),
+  `tests/benchmark/protocol-contract.sh` (`PL10` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL11 — `h2-nonretaining` refuses concurrency 1
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, and its exit status, stdout rows, and failure output.
+- **Given:** the common fixture plus `BENCHMARK_LANE=h2-nonretaining`,
+  `BENCHMARK_CONCURRENCY=1` applied after the common overrides
+  (`BENCHMARK_BYTES=262144 BENCHMARK_CHUNK_SIZE=131072`), `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits nonzero.
+  2. Stdout contains no `BENCHMARK` row.
+  3. The failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=131072 concurrency=1`.
+- **Why:** the credit/backpressure lane requires concurrent active ranges.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores the lane, runs the bounded HTTP/1.1 download, exits 0
+  with one row, and prints no config line. The scenario's own assertions fail at base.
+- **Expected failure at base:** `PL11.run.exit_nonzero`, `PL11.stdout.no_benchmark_row`, and
+  `PL11.failure.names_refused_config` fail; exit is 0 and one row is present.
+- **Mock shape:** refusal exits before any build, server, or network; bounded overrides protect
+  only the base fallback loopback run; decoy credentials supplied.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL11`),
+  `tests/benchmark/protocol-contract.sh` (`PL11` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL12 — `h2-nonretaining` refuses a stored size not above chunk size
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, and its exit status, stdout rows, and failure output.
+- **Given:** the common fixture plus `BENCHMARK_LANE=h2-nonretaining`,
+  `BENCHMARK_BYTES=131072` and `BENCHMARK_CONCURRENCY=2` applied after the common overrides
+  (`BENCHMARK_CHUNK_SIZE=131072`), `BENCHMARK_MODES=leanin`, `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits nonzero.
+  2. Stdout contains no `BENCHMARK` row.
+  3. The failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=131072 chunk=131072 concurrency=2`.
+- **Why:** the lane must have more than one range.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores the lane, runs the bounded HTTP/1.1 download, exits 0
+  with one row, and prints no config line. The scenario's own assertions fail at base.
+- **Expected failure at base:** `PL12.run.exit_nonzero`, `PL12.stdout.no_benchmark_row`, and
+  `PL12.failure.names_refused_config` fail; exit is 0 and one row is present.
+- **Mock shape:** refusal exits before any build, server, or network; bounded overrides protect
+  only the base fallback loopback run; decoy credentials supplied.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL12`),
+  `tests/benchmark/protocol-contract.sh` (`PL12` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL13 — `h2-retaining` lane small single-range download emits a verified h2c retaining row
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, its exit status, its structured stdout `BENCHMARK` row parsed as
+  key=value fields, and its stdout/stderr for decoy-credential absence.
+- **Given:** the common fixture plus the single-range overrides
+  `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=262144
+  BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=262144 BENCHMARK_MULTIPART_THRESHOLD=1048576`
+  applied after the common overrides, plus `BENCHMARK_LANE=h2-retaining`,
+  `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits 0.
+  2. Stdout contains exactly one `BENCHMARK` row; every token after `BENCHMARK` has the form
+     `key=value` with no duplicate keys and no extra rows.
+  3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
+     `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
+     `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
+     `protocol`, and `retain`.
+  4. Parsed fields bind to the row identity and the invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2`, and `retain` exactly `true`.
+  5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  6. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  7. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted.
+- **Why:** the retaining lane must map to explicit HTTP/2 with retained response bodies before
+  the over-budget scenario can rely on it.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores the lane, runs the bounded HTTP/1.1 retain=false
+  download, and emits `protocol=http1 retain=false`. The scenario's own parsed `protocol` and
+  `retain` binding assertions fail at base.
+- **Expected failure at base:** `PL13.leanin/download.protocol_bind` fails with observed
+  `protocol='http1' expected='http2'`, and `PL13.leanin/download.retain_bind` fails with observed
+  `retain='false' expected='true'`; exit is 0 and one row exists.
+- **Mock shape:** the common loopback RustFS fixture with single-range overrides; no separate
+  fixture file; loopback only; decoy credentials; no real cloud service, public network, model, or
+  fixed clock; no timing or memory threshold. This is a cleartext h2c observation, not a TLS
+  HTTP/2 claim.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL13`),
+  `tests/benchmark/protocol-contract.sh` (`PL13` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL14 — `h2-retaining` single-range response over the 1024-frame budget fails with no row
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell
+  with explicit environment, its exit status, its stdout for `BENCHMARK` rows, and its failure
+  output (stdout or stderr).
+- **Given:** the common fixture with the over-budget single-range overrides
+  `BENCHMARK_BYTES=16777216 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=16777216
+  BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=16777216 BENCHMARK_MULTIPART_THRESHOLD=1048576`
+  applied after the common overrides, plus `BENCHMARK_LANE=h2-retaining`,
+  `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`; the fixture is the locked loopback RustFS peer and the
+  scenario asserts the observed failure for that peer.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits nonzero.
+  2. Stdout contains no `BENCHMARK` row.
+  3. The failure output contains the exact line
+     `FAIL benchmark: download failed: range 0 failure: transport failure: failed: the connection was lost while carrying the request`.
+  4. The failure output contains the exact line
+     `FAIL benchmark run.leanin.download reason=benchmark process failed`.
+  The scenario asserts the observed failure rather than a typed `tooManyFrames` line because the
+  adapter flattens the protocol refusal before this boundary.
+- **Why:** a retaining response spanning more than the upstream 1024-frame per-stream response
+  budget must fail without printing a fabricated benchmark row, and the limitation is pinned
+  through the reproducible lane selector.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores `BENCHMARK_LANE=h2-retaining`, defaults to HTTP/1.1
+  retain=false, completes the bounded 16 MiB single-range download, exits 0, and emits one row
+  `protocol=http1 retain=false`. The scenario's own nonzero-exit and no-row assertions fail at
+  base.
+- **Expected failure at base:** `PL14.run.exit_nonzero` fails with observed exit 0,
+  `PL14.stdout.no_benchmark_row` fails with one row present, and the two failure-line assertions
+  fail because the base emits no failure lines; the bounded HTTP/1.1 download succeeds.
+- **Mock shape:** the locked loopback RustFS fixture with a temporary volume and decoy
+  credentials; a bounded 16 MiB single-range source/destination; no separate fixture file; no real
+  cloud service, public network, model, or fixed clock; no timing threshold.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL14`),
+  `tests/benchmark/protocol-contract.sh` (`PL14` block).
+- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL15 — `negotiate` lane cleartext loopback row compared with the HTTP/1.1 baseline
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** two invocations of `tests/benchmark/run.sh` from the repository root in the dev
+  shell with explicit environment, their exit statuses, their structured stdout `BENCHMARK` rows
+  parsed as key=value fields, and their stdout/stderr for decoy-credential absence.
+- **Given:** the common fixture at its bounded settings (`BENCHMARK_BYTES=262144
+  BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=131072 BENCHMARK_CONCURRENCY=1
+  BENCHMARK_PART_SIZE=131072 BENCHMARK_MULTIPART_THRESHOLD=1048576`), `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`; invocation (a) sets `BENCHMARK_LANE=negotiate` with
+  `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset; invocation (b) sets
+  `BENCHMARK_LANE=default` with `BENCHMARK_PROTOCOL=http1` and `BENCHMARK_RETAIN=0`.
+- **When:** the operator invokes `tests/benchmark/run.sh` for the negotiate lane and the baseline
+  lane at the identical bounded settings (one comparison pair).
+- **Then:**
+  1. Both invocations exit 0 and each emits exactly one `BENCHMARK` row; each row's tokens after
+     `BENCHMARK` have the form `key=value` with no duplicate keys and no extra rows.
+  2. Each row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
+     `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
+     `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
+     `protocol`, and `retain`.
+  3. Parsed fields of each row bind to its identity and invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `bytes=262144`, `iterations=1`, `bytes_total = bytes × iterations = 262144`; the negotiate
+     row has `protocol` exactly `negotiate` and `retain` exactly `false`; the baseline row has
+     `protocol` exactly `http1` and `retain` exactly `false`.
+  4. Both rows report `verified=PASS` and `status=PASS` and satisfy the structural numeric
+     relations: `wall_ns` is a positive integer; `wall_ms` and `throughput_mib_s` are positive
+     finite decimals; `latency_min_ms ≤ latency_median_ms ≤ latency_max_ms`, each a finite
+     nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite nonnegative decimals;
+     `peak_rss_kib` is a positive integer.
+  5. The two rows agree on parsed `bytes`, `iterations`, and `bytes_total`.
+  6. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in either invocation's stdout or stderr.
+  7. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted,
+     and no TLS or ALPN claim is made because the loopback peer is cleartext.
+- **Why:** the negotiation lane must select the negotiation preference and emit a verified row at
+  the same settings as the HTTP/1.1 baseline so an operator can compare cleartext h2c prior
+  knowledge against HTTP/1.1 without silent downgrade.
+- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
+  observation:** the base script ignores `BENCHMARK_LANE=negotiate`, defaults to HTTP/1.1, so the
+  negotiate invocation emits `protocol=http1` and fails its own `protocol=negotiate` binding
+  assertion; the baseline invocation matches `http1`. This is changed behavior at the existing
+  run.sh boundary, not a vacuous pass.
+- **Expected failure at base:** `PL15.negotiate.leanin/download.protocol_bind` fails with
+  observed `protocol='http1' expected='negotiate'`; the baseline row checks and the row-agreement
+  checks pass.
+- **Mock shape:** the common loopback RustFS fixture at bounded settings; no separate fixture
+  file; loopback only; decoy credentials; no real cloud service, public network, model, or fixed
+  clock; no timing or memory threshold. This is a cleartext h2c negotiation observation, not a
+  TLS/ALPN observation.
+- **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL15`),
+  `tests/benchmark/protocol-contract.sh` (`PL15` block).
 - **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.

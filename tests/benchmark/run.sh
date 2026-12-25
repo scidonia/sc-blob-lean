@@ -28,6 +28,8 @@
 #   BENCHMARK_DIRECTIONS=download,upload  comma-separated directions
 #   BENCHMARK_PROTOCOL=http1|http2|negotiate  LeanIn protocol preference (default http1)
 #   BENCHMARK_RETAIN=0|1                 body retention (default 0; row retain=true|false)
+#   BENCHMARK_LANE=default|h2-nonretaining|h2-retaining|negotiate
+#                                       named lane selector (default: manual protocol/retain)
 # GCS lane only (the default lane ignores these):
 #   BENCHMARK_GCS=1                     select the GCS lane
 #   BENCHMARK_GCS_BUCKET=<bucket>       required with BENCHMARK_GCS=1
@@ -170,6 +172,38 @@ require_uint BENCHMARK_CONCURRENCY "$concurrency" positive
 require_uint BENCHMARK_PART_SIZE "$part_size" positive
 require_uint BENCHMARK_MAX_ATTEMPTS "$max_attempts" positive
 require_uint BENCHMARK_MULTIPART_THRESHOLD "$multipart_threshold" nonnegative
+
+lane=${BENCHMARK_LANE:-}
+if [ -z "$lane" ]; then
+  lane=default
+fi
+case "$lane" in
+  default) ;;
+  h2-nonretaining | h2-retaining | negotiate) ;;
+  *) fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got '$lane'" ;;
+esac
+if [ "$lane" != "default" ]; then
+  if [ -n "${BENCHMARK_PROTOCOL:-}" ] || [ -n "${BENCHMARK_RETAIN:-}" ]; then
+    fail "config.BENCHMARK_LANE reason=BENCHMARK_PROTOCOL and BENCHMARK_RETAIN must be unset when BENCHMARK_LANE is $lane"
+  fi
+  case "$lane" in
+    h2-nonretaining)
+      protocol=http2
+      retain=0
+      if ! decimal_gt "$bytes" "$chunk_size" || ! decimal_gt "$chunk_size" 65535 || ! decimal_gt "$concurrency" 1; then
+        fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=$bytes chunk=$chunk_size concurrency=$concurrency"
+      fi
+      ;;
+    h2-retaining)
+      protocol=http2
+      retain=1
+      ;;
+    negotiate)
+      protocol=negotiate
+      retain=0
+      ;;
+  esac
+fi
 
 case "$protocol" in
   http1 | http2 | negotiate) ;;

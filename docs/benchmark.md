@@ -20,15 +20,17 @@ no production code or provider path.
 | --- | --- | --- | --- |
 | `std` | `download` | `Blob.Transfer.Std.downloadObjectToFile` | One `HEAD` to read `Content-Length`, range planning with `DownloadOptions.chunkSize`, sequential ranged `GET` requests in ascending order, streaming to `<destination><temporarySuffix>`, then rename on commit. `DownloadOptions.concurrency` is validated but the Std mode stays sequential. |
 | `std` | `upload` | `Blob.Transfer.Std.uploadFileToObject` | One streaming `PUT` with the file's exact `Content-Length`, file-backed `Http.BodySource` reading 64 KiB pieces, and `UNSIGNED-PAYLOAD` signing. `UploadOptions` is validated but part size, concurrency, attempts, and multipart threshold do not change the single `PUT`. |
-| `leanin` | `download` | `Blob.Transfer.Leanin.download` | Parallel ranged `GET` requests over the pooled multi-worker LeanIn transport (HTTP/1.1 by default; `BENCHMARK_PROTOCOL` selects the `Pooled.Config.protocol` preference and `BENCHMARK_RETAIN` selects `Pooled.Config.retainBody`), writing each piece at its range offset through `LeanIn.FS.File`, closing, and renaming the temporary destination on commit. `DownloadOptions.concurrency` bounds ranges in flight. |
+| `leanin` | `download` | `Blob.Transfer.Leanin.download` | Parallel ranged `GET` requests over the pooled multi-worker LeanIn transport (HTTP/1.1 by default; `BENCHMARK_PROTOCOL` selects the `Pooled.Config.protocol` preference, `BENCHMARK_RETAIN` selects `Pooled.Config.retainBody`, and `BENCHMARK_LANE` selects a named lane that resolves those two settings), writing each piece at its range offset through `LeanIn.FS.File`, closing, and renaming the temporary destination on commit. `DownloadOptions.concurrency` bounds ranges in flight. |
 | `leanin` | `upload` | `Blob.Transfer.Leanin.uploadFile` | `planUpload` chooses a single streaming `PUT` when the file length is at or below `UploadOptions.multipartThreshold`, otherwise a concurrent multipart upload with parts bounded by `partSize`, `concurrency`, and `maxAttempts` (retries for retryable part failures, `CompleteMultipartUpload` in part order, abort on failure). The multipart route runs over the pooled multi-worker LeanIn transport: operations choose a worker lane round-robin and upload part workers are unpinned tasks that call `runPooled`, so no owner-thread driver or particular worker is required. Uploads are buffered, so `Pooled.Config.retainBody` affects download streaming only. |
 
 Each benchmark invocation runs exactly one `mode × direction` combination in one process, so the
 process CPU and peak RSS values belong to that row. The default selection runs all four
 combinations (`std` and `leanin` × `download` and `upload`). For LeanIn rows the harness selects
 `Pooled.Config.protocol` from `BENCHMARK_PROTOCOL` (HTTP/1.1 by default) and
-`Pooled.Config.retainBody` from `BENCHMARK_RETAIN` (non-retaining by default); HTTP/1.1 is the
-default protocol and the harness does not change the Std routes.
+`Pooled.Config.retainBody` from `BENCHMARK_RETAIN` (non-retaining by default), or resolves both
+from a named `BENCHMARK_LANE` (`h2-nonretaining`, `h2-retaining`, or `negotiate`; `default`
+preserves the manual `BENCHMARK_PROTOCOL`/`BENCHMARK_RETAIN` behavior). HTTP/1.1 is the default
+protocol and the harness does not change the Std routes.
 
 Before timing, the program:
 
@@ -112,19 +114,28 @@ are listed below.
 | `BENCHMARK_DIRECTIONS` | `download,upload` | Comma-separated directions to run (`download`, `upload`). |
 | `BENCHMARK_PROTOCOL` | `http1` | LeanIn protocol preference passed to `Pooled.Config.protocol`. Accepts exactly `http1`, `http2`, or `negotiate`; any other value is refused before build, server start, or network contact. |
 | `BENCHMARK_RETAIN` | `0` | LeanIn body-retention setting passed to `Pooled.Config.retainBody`. Accepts exactly `0` (row `retain=false`) or `1` (row `retain=true`); any other value is refused before build, server start, or network contact. |
+| `BENCHMARK_LANE` | `default` | Named lane selector. Accepts exactly `default`, `h2-nonretaining`, `h2-retaining`, or `negotiate`; any other value is refused before build, server start, or network contact. `default` preserves the manual `BENCHMARK_PROTOCOL`/`BENCHMARK_RETAIN` behavior. Non-default lanes require both `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` to be unset and map to `protocol`/`retain`: `h2-nonretaining` → `http2`/`0`, `h2-retaining` → `http2`/`1`, `negotiate` → `negotiate`/`0`. `h2-nonretaining` additionally requires `BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535` and `BENCHMARK_CONCURRENCY > 1`. |
 | `BENCHMARK_GCS` | unset | Set exactly to `1` to select the GCS lane; any other value keeps the loopback lane and ignores GCS-related variables. |
 | `BENCHMARK_GCS_BUCKET` | required with GCS lane | Bucket name for the GCS lane. |
 | `BENCHMARK_GCS_ACCESS_KEY` | required with GCS lane | Access key for the GCS lane; never printed. |
 | `BENCHMARK_GCS_SECRET_KEY` | required with GCS lane | Secret key for the GCS lane; never printed. |
 | `BENCHMARK_GCS_ENDPOINT` | `https://storage.googleapis.com` | Optional GCS endpoint, expected as `http(s)://host[:port]`. |
 
-Invalid protocol or retain values are refused with these exact lines before any compile, build,
-server start, or network contact:
+Invalid protocol, retain, or lane values and conflicting lane settings are refused with these
+exact lines before any compile, build, server start, or network contact:
 
 ```text
 FAIL benchmark config.BENCHMARK_PROTOCOL reason=BENCHMARK_PROTOCOL must be http1, http2, or negotiate, got '<value>'
 FAIL benchmark config.BENCHMARK_RETAIN reason=BENCHMARK_RETAIN must be 0 or 1, got '<value>'
+FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got '<value>'
+FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_PROTOCOL and BENCHMARK_RETAIN must be unset when BENCHMARK_LANE is <lane>
+FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=<bytes> chunk=<chunk> concurrency=<concurrency>
 ```
+
+A non-default lane selects its own protocol and body retention, so setting either
+`BENCHMARK_PROTOCOL` or `BENCHMARK_RETAIN` alongside a non-default lane is refused rather than
+silently ignored. The `h2-nonretaining` geometry ensures each full range exceeds the default
+65535-octet per-stream receive window and at least two ranges are in flight.
 
 `run.sh` passes the resolved endpoint, bucket, credentials, mode, direction, working directory,
 protocol and retain settings, and size settings to `blob-transfer-benchmark` through explicit
@@ -137,7 +148,8 @@ those explicit inputs itself.
 
 ## Loopback default
 
-The default lane resolves the locked nixpkgs RustFS package
+The default lane (and any named lane, which resolves to a protocol and retain setting before the
+same setup) resolves the locked nixpkgs RustFS package
 (`nix shell --inputs-from path:$PWD nixpkgs#rustfs`), compiles `rusage.c`, builds the benchmark
 package, starts RustFS on a free loopback port (`127.0.0.1`) in a temporary volume under
 `.lake/build` with explicit non-production credentials and region, waits for
@@ -158,6 +170,11 @@ BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=131072
 BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=131072 BENCHMARK_MULTIPART_THRESHOLD=1048576
 tests/benchmark/run.sh
 ```
+
+The default lane (or `BENCHMARK_LANE=default`) is unchanged and uses the manual
+`BENCHMARK_PROTOCOL`/`BENCHMARK_RETAIN` settings. Selecting `BENCHMARK_LANE=h2-nonretaining`,
+`h2-retaining`, or `negotiate` requires `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` to be unset;
+the lane then sets them itself and the same loopback setup and row assertions apply.
 
 `run.sh` asserts structural and positive invariants on every row: exactly one row per requested
 `mode × direction`, all fields present and nonduplicated, route/mode/direction binding,
@@ -202,22 +219,18 @@ download row (91676 KiB) with comparable throughput and latency, consistent with
 response bodies. The upload rows are buffered controls and show comparable peak RSS under both
 settings because `retainBody` affects download streaming only.
 
-### HTTP/2 loopback observations
+### HTTP/2 loopback observations on v0.28 (historical, superseded)
 
-The loopback RustFS fixture is cleartext; the observations below are cleartext `h2c` observations
-against it and make no TLS HTTP/2 claim.
+The observations in this subsection were recorded on `sc-http-lean` v0.28 against the cleartext
+loopback RustFS fixture, make no TLS HTTP/2 claim, and are superseded by the v0.29.0 rows below.
 
-- With `BENCHMARK_PROTOCOL=http2` and a single-range fixture (`bytes=262144 iterations=1
-  chunk=262144 concurrency=1 part=262144 threshold=1048576`, `modes=leanin`,
-  `directions=download`), `BENCHMARK_RETAIN=0` exits nonzero with no `BENCHMARK` row and prints:
-
-```text
-FAIL benchmark: download failed: range 0 failure: object transport failure: unsupported: non-retaining streaming is not supported by the selected protocol
-FAIL benchmark run.leanin.download reason=benchmark process failed
-```
-
-- Under the same single-range fixture with `BENCHMARK_RETAIN=1`, the download succeeds and
-  prints one verified row bound `protocol=http2 retain=true`; one observed row was:
+- On v0.28, non-retaining HTTP/2 streaming was refused: with `BENCHMARK_PROTOCOL=http2` and a
+  single-range fixture (`bytes=262144 iterations=1 chunk=262144 concurrency=1 part=262144
+  threshold=1048576`, `modes=leanin`, `directions=download`), `BENCHMARK_RETAIN=0` exited nonzero
+  with no `BENCHMARK` row and printed the unsupported-protocol refusal. Non-retaining HTTP/2
+  single-range and multi-range downloads now succeed on v0.29.0; see the section below.
+- Under the same single-range fixture with `BENCHMARK_RETAIN=1`, the v0.28 download succeeded and
+  printed one verified row bound `protocol=http2 retain=true`:
 
 ```text
 BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=262144 iterations=1 bytes_total=262144 wall_ns=145607948 wall_ms=145.607 throughput_mib_s=1.716 latency_min_ms=145.607 latency_median_ms=145.607 latency_max_ms=145.607 cpu_user_ms=43.216 cpu_sys_ms=9.760 peak_rss_kib=91464 verified=PASS status=PASS protocol=http2 retain=true
@@ -226,22 +239,95 @@ BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download byt
   A second run of the same single-range retaining download also succeeded
   (`wall_ns=150898798 wall_ms=150.898 throughput_mib_s=1.656 latency 150.898 ms
   cpu_user_ms=37.687 cpu_sys_ms=15.664 peak_rss_kib=88884`).
+- On v0.28, the default multi-range download with `BENCHMARK_PROTOCOL=http2 BENCHMARK_RETAIN=1`
+  failed twice at range 1 with exit nonzero and no row. That observation is superseded: on v0.29.0
+  retaining H2 works within the 1024-frame per-stream response budget and fails beyond it, as the
+  v0.29.0 section below records. A v0.28 single-range retaining upload with `protocol=http2
+  retain=true` succeeded once with a verified row (`wall_ns=12554963 wall_ms=12.554
+  throughput_mib_s=19.912 peak_rss_kib=88684`); this is an observation only.
 
-- The default multi-range download with `BENCHMARK_PROTOCOL=http2 BENCHMARK_RETAIN=1` failed twice
-  at range 1 with exit nonzero and no row:
+### HTTP/2 non-retaining, negotiate, and retaining-budget observations (sc-http-lean v0.29.0)
+
+The rows below are report-only observations and no timing or memory threshold uses them. They were
+recorded in one session on the same host and setup as the HTTP/1.1 rows above, with
+`sc-http-lean` `v0.29.0` (commit `b3e08795ea06af0ec02ef3d3d0487270b57b829f`), on the worktree at
+base revision `b621add1890946a88ce5932404a923c1b5ad2404` with the named lane selector changes.
+
+- **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
+- **Paired settings:** `BENCHMARK_BYTES=16777216 BENCHMARK_CHUNK_SIZE=8388608
+  BENCHMARK_CONCURRENCY=4 BENCHMARK_PART_SIZE=8388608 BENCHMARK_MULTIPART_THRESHOLD=4194304
+  BENCHMARK_ITERATIONS=1 BENCHMARK_MODES=leanin BENCHMARK_DIRECTIONS=download` (one iteration to
+  bound measurement time).
+- **Paired invocations:** `BENCHMARK_LANE=h2-nonretaining`, `BENCHMARK_LANE=negotiate` (both with
+  `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset), and `BENCHMARK_LANE=default` with
+  `BENCHMARK_PROTOCOL=http1 BENCHMARK_RETAIN=0`; each exited 0 with one verified row:
 
 ```text
-FAIL benchmark: download failed: range 1 failure: transport failure: failed: the connection was lost while carrying the request
+BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=16777216 iterations=1 bytes_total=16777216 wall_ns=11292733849 wall_ms=11292.733 throughput_mib_s=1.416 latency_min_ms=11292.733 latency_median_ms=11292.733 latency_max_ms=11292.733 cpu_user_ms=525.090 cpu_sys_ms=164.161 peak_rss_kib=89000 verified=PASS status=PASS protocol=http2 retain=false
+BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=16777216 iterations=1 bytes_total=16777216 wall_ns=11314974665 wall_ms=11314.974 throughput_mib_s=1.414 latency_min_ms=11314.974 latency_median_ms=11314.974 latency_max_ms=11314.974 cpu_user_ms=535.931 cpu_sys_ms=197.337 peak_rss_kib=92152 verified=PASS status=PASS protocol=negotiate retain=false
+BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=16777216 iterations=1 bytes_total=16777216 wall_ns=1366725880 wall_ms=1366.725 throughput_mib_s=11.706 latency_min_ms=1366.725 latency_median_ms=1366.725 latency_max_ms=1366.725 cpu_user_ms=180.048 cpu_sys_ms=76.821 peak_rss_kib=89768 verified=PASS status=PASS protocol=http1 retain=false
 ```
 
-  This is a recorded loopback limitation of multi-range `h2c` streaming, not a claim of TLS HTTP/2
-  support or failure. A single-range retaining upload with `protocol=http2 retain=true` succeeded
-  once with a verified row (`wall_ns=12554963 wall_ms=12.554 throughput_mib_s=19.912
-  peak_rss_kib=88684`); this is an observation only.
+- **Bounded credit-lane row:** `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1
+  BENCHMARK_CHUNK_SIZE=131072 BENCHMARK_CONCURRENCY=2 BENCHMARK_PART_SIZE=131072
+  BENCHMARK_MULTIPART_THRESHOLD=1048576 BENCHMARK_MODES=leanin BENCHMARK_DIRECTIONS=download
+  BENCHMARK_LANE=h2-nonretaining` exited 0 with one verified row (two 131072-octet ranges, each
+  beyond the 65535-octet stream window, with concurrency 2):
 
-- Non-retaining HTTP/2 streaming remains refused pending upstream `sc-http-lean` follow-up #240.
-  TLS HTTP/2 is exercised only through the opt-in GCS HTTPS lane when credentials are supplied;
-  that lane is unrun here and no GCS row is claimed.
+```text
+BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=262144 iterations=1 bytes_total=262144 wall_ns=157055238 wall_ms=157.055 throughput_mib_s=1.591 latency_min_ms=157.055 latency_median_ms=157.055 latency_max_ms=157.055 cpu_user_ms=45.007 cpu_sys_ms=12.568 peak_rss_kib=87488 verified=PASS status=PASS protocol=http2 retain=false
+```
+
+- **Bounded retaining control row:** `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1
+  BENCHMARK_CHUNK_SIZE=262144 BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=262144
+  BENCHMARK_MULTIPART_THRESHOLD=1048576 BENCHMARK_MODES=leanin BENCHMARK_DIRECTIONS=download
+  BENCHMARK_LANE=h2-retaining` exited 0 with one verified row:
+
+```text
+BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=262144 iterations=1 bytes_total=262144 wall_ns=156901826 wall_ms=156.901 throughput_mib_s=1.593 latency_min_ms=156.901 latency_median_ms=156.901 latency_max_ms=156.901 cpu_user_ms=40.557 cpu_sys_ms=12.769 peak_rss_kib=92080 verified=PASS status=PASS protocol=http2 retain=true
+```
+
+- **Over-budget retaining single-range row:** `BENCHMARK_BYTES=16777216 BENCHMARK_ITERATIONS=1
+  BENCHMARK_CHUNK_SIZE=16777216 BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=16777216
+  BENCHMARK_MULTIPART_THRESHOLD=1048576 BENCHMARK_MODES=leanin BENCHMARK_DIRECTIONS=download
+  BENCHMARK_LANE=h2-retaining` exited 1 with no `BENCHMARK` row and printed:
+
+```text
+FAIL benchmark: download failed: range 0 failure: transport failure: failed: the connection was lost while carrying the request
+FAIL benchmark run.leanin.download reason=benchmark process failed
+```
+
+The loopback RustFS peer is cleartext. On a cleartext endpoint `negotiate` selects `h2c` prior
+knowledge without a TLS handshake or ALPN, so the negotiate row above is a cleartext `h2c` result
+and claims no TLS or ALPN observation. No local TLS/HTTPS S3 peer exists in `tests/benchmark`;
+TLS HTTP/2 is reachable only through the opt-in GCS HTTPS lane when credentials are supplied, and
+that lane is unrun here, so no TLS HTTP/2 row is claimed.
+
+Under `sc-http-lean` v0.29.0 non-retaining response DATA is exempt from the 1024-frame per-stream
+response budget (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` counts only header-block
+frames for a non-retaining response, while retaining responses charge every received frame —
+HEADERS, DATA, and trailing HEADERS). Non-retaining mode withholds per-stream receive credit
+against the default 65535-octet initial stream window and returns that credit as each piece is
+consumed (`ackResponseData`), restoring connection credit as it goes. The 16 MiB H2 non-retaining
+and negotiate rows above are much slower than the HTTP/1.1 baseline (about 11.3 s versus about
+1.37 s), consistent with those per-stream credit round trips; this is a report-only observation,
+not a gate.
+
+Retaining H2 works within the 1024-frame response budget, as the bounded single-range retaining
+control row shows, but a 16 MiB single-range retaining download exceeds
+`maxFramesPerStreamResponse = 1024` and fails nonzero with no `BENCHMARK` row and the generic
+connection-lost lines above. The upstream protocol refusal is flattened by the client adapter
+(`Pooled.clientErrorOf .connectionLost`) to that generic failed class, so a typed
+too-many-frames line is not observable at this boundary; that reporting gap is upstream in
+`sc-http-lean` and the transport adapter and is not changed here.
+
+Under `sc-http-lean` v0.29.0 non-retaining HTTP/2 single-range and multi-range downloads succeed
+(verified `protocol=http2 retain=false` rows above). Earlier observations on v0.28, where
+non-retaining HTTP/2 streaming was refused, single-range retaining HTTP/2 succeeded, and
+multi-range retaining HTTP/2 failed at range 1, are historical and superseded by these rows.
+
+TLS HTTP/2 is exercised only through the opt-in GCS HTTPS lane when credentials are supplied;
+that lane is unrun here and no GCS row is claimed.
 
 ## GCS opt-in lane
 
@@ -260,11 +346,12 @@ form `http(s)://host[:port]`, and its scheme, host, and port become the client e
 sets the SigV4 region to `auto`, skips RustFS resolution/startup and any loopback server contact,
 and runs the same modes, directions, and row assertions as the loopback lane, using only the
 supplied GCS credentials in a clean client environment. `BENCHMARK_PROTOCOL` and
-`BENCHMARK_RETAIN` are forwarded in the clean GCS client environment too, so an HTTPS endpoint
-can be exercised with `http2` and retaining downloads. TLS trust settings (`SSL_CERT_FILE`,
-`SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`) are forwarded when set so an HTTPS endpoint verifies; no
-ambient AWS or GCS credential, endpoint, profile, or project variable is passed, and credential
-values are never printed.
+`BENCHMARK_RETAIN` (or a named `BENCHMARK_LANE` resolved into them) are forwarded in the clean
+GCS client environment too, so an HTTPS endpoint can be exercised with `http2` and retaining
+downloads within the 1024-frame per-stream response budget described above. TLS trust settings
+(`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`) are forwarded when set so an HTTPS
+endpoint verifies; no ambient AWS or GCS credential, endpoint, profile, or project variable is
+passed, and credential values are never printed.
 
 If any required GCS variable is absent, `run.sh` prints a `FAIL benchmark config.<VARIABLE> ...`
 line naming the missing variable and exits nonzero before compiling, building, resolving RustFS,
@@ -294,7 +381,9 @@ Run it from the repository root in the dev shell
 (`nix develop path:$PWD -c bash -c '...'` or with the variables exported inside the shell).
 The GCS lane is a manual exercise; it is not a repository-gate step and an unrun lane provides no
 provider evidence: no GCS result is claimed unless an operator runs the lane and records the
-exact rows. Non-retaining HTTP/2 range streaming remains refused pending upstream follow-up #240.
+exact rows. On `sc-http-lean` v0.29.0 non-retaining HTTP/2 range streaming is supported on the
+cleartext loopback peer; the GCS HTTPS lane remains unrun here and no provider or TLS HTTP/2 row
+is claimed.
 
 ## Comparison matrix
 
@@ -336,10 +425,13 @@ version and arguments used. The repository asserts no result for these external 
 ## Checks
 
 The loopback row schema and refusal behavior are checked by `tests/benchmark/contract.sh`, the
-GCS opt-in refusal path by `tests/benchmark/gcs-contract.sh`, and the protocol/retain lane
-contracts (`PL1`–`PL6`, pinned red at the base revision and green on the worktree) by
-`tests/benchmark/protocol-contract.sh`; none of these contacts a real cloud service. The
-repository gate runs a small loopback benchmark smoke together with the transfer package check
-and suites. See `tests/benchmark/Benchmark.contract.md`, `tests/benchmark/GcsLane.contract.md`,
-`tests/benchmark/ProtocolLanes.contract.md`, and `tests/benchmark/GateIntegration.contract.md`
-for the scenario descriptions.
+GCS opt-in refusal path by `tests/benchmark/gcs-contract.sh`, and the protocol/retain and named
+lane selector contracts (`PL1`–`PL15`, each pinned red at its own pre-slice revision and green on
+the worktree) by `tests/benchmark/protocol-contract.sh`; the lane scenarios cover unknown-lane
+and conflicting-setting refusals, `h2-nonretaining` geometry refusals and the verified credit-lane
+row, the bounded `h2-retaining` control row and the over-budget 16 MiB single-range retaining
+failure, and the cleartext `negotiate` lane against the HTTP/1.1 baseline. None of these contacts
+a real cloud service. The repository gate runs a small loopback benchmark smoke together with
+the transfer package check and suites. See `tests/benchmark/Benchmark.contract.md`,
+`tests/benchmark/GcsLane.contract.md`, `tests/benchmark/ProtocolLanes.contract.md`, and
+`tests/benchmark/GateIntegration.contract.md` for the scenario descriptions.
