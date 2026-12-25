@@ -18,7 +18,7 @@ precondition pair is refused rather than silently ignored.
 
 ## Current surface
 
-As of the completed sc-http-lean v0.28.0 client-adoption milestone (`v0.4.0`):
+As of the completed sc-http-lean v0.29.0 H2 and negotiation milestone (`v0.5.0`):
 
 - Bucket listing, object listing with prefix and continuation, object get/head/put/delete.
 - Multipart uploads with a contiguous part plan.
