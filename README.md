@@ -66,11 +66,10 @@ runtime.
   Retention is a feature fact, not an operation this client issues.
 - The blob transport routes default to HTTP/1.1. The pooled LeanIn route passes an explicit
   `Pooled.Config.protocol` to `TransportLeanin.Client`: `.http2` serves buffered responses and
-  retaining streaming, and refuses non-retaining streaming typed before any request byte.
-  `Pooled.Config.retainBody` defaults to `false`; `true` retains the response body, permits the
-  explicit HTTP/2 retaining streaming path, and bounds the retained body by the stream bound. H2
-  large-body non-retaining streaming remains pending upstream follow-up #240, so HTTP/1.1 is the
-  large-body default. TLS post-handshake authentication is not used yet.
+  both retaining and non-retaining streaming, and `.negotiate` selects cleartext h2c prior
+  knowledge or, over HTTPS, one adaptive verified handshake offering `h2` and `http/1.1`.
+  `Pooled.Config.retainBody` defaults to `false`; `true` retains the response body, bounded by
+  the stream bound. TLS post-handshake authentication is not used yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
   provider credentials.
 
@@ -152,12 +151,12 @@ backed by the multi-worker `TransportLeanin.Client`. The caller owns the executo
 carriers; operations choose a worker lane round-robin, buffered responses use `Client.run`,
 streaming uses `Client.openStream` with `.streaming` and `StreamOptions.retainBody :=
 Pooled.Config.retainBody` (default `false`, non-retaining; `true` retains the response body,
-permits explicit HTTP/2 retaining streaming, and is bounded by the stream bound), and
+bounded by the stream bound), and
 `Pooled.close` drains and closes the client from an unpinned caller with no idle-eviction sweep.
 `Pooled.Config.protocol` defaults to `.http1`; explicit `.http2` serves buffered responses and
-retaining streaming and refuses non-retaining streaming typed. H2 large-body non-retaining
-streaming remains pending upstream follow-up #240. See `packages/transport-leanin/README.md` for
-the pooled API, configuration, error mapping, stop limits, and checks.
+both retaining and non-retaining streaming, and `.negotiate` selects cleartext h2c prior
+knowledge or an adaptive HTTPS `h2`/`http/1.1` handshake. See `packages/transport-leanin/README.md`
+for the pooled API, configuration, error mapping, stop limits, and checks.
 
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
 the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,
@@ -313,18 +312,18 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.28.0`:
+The package pins `sc-http-lean` at tag `v0.29.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
 ```
 
-`lake-manifest.json` records the commit `bf55551a257b6e5f16b24fe1b19098efdf725bb9`; the tag is
-annotated (tag object `d686161ad1564aa7f8488767d2a46011c7b78417`), so the revision is the
+`lake-manifest.json` records the commit `b3e08795ea06af0ec02ef3d3d0487270b57b829f`; the tag is
+annotated (tag object `8d976b36ebe74de3d1b070fb1168aefa09baea40`), so the revision is the
 commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.0`,
 whose manifest revision is `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and `sc_tls` at tag
-`v0.8.0`, whose annotated tag object is `471e4248adc01cf087fbc3f1b77166dfad7f882b` and whose
-commit is `766d720d0cc55416b634772b192f807265c2e6c2`.
+`v0.9.0`, whose annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose
+commit is `d6496a88f9a08288b9fb418a40144095175deb86`.
 
 It also pins `sc-crypto-lean` package `sc-crypto-ffi` at tag `v0.1.0`:
 

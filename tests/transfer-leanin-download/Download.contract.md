@@ -19,10 +19,12 @@ range field is `-` when absent, otherwise the exact `Range` header value), `CLOS
 `QUIT` line on its standard input. The consumer binds parsed accept ids, ordinals, method, path,
 Range pairs, census counts, and file bytes by parsing these records rather than matching tokens in
 concatenated text. The peer's records are the mock; no model, clock, or public network is
-involved, and no assertion depends on elapsed time. The package pins `sc-http-lean` at `v0.28.0`
-(manifest revision `bf55551a257b6e5f16b24fe1b19098efdf725bb9`), LeanIn at `v0.34.0` (manifest
-revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at `v0.8.0` (manifest revision
-`766d720d0cc55416b634772b192f807265c2e6c2`).
+involved, and no assertion depends on elapsed time. The package pins `sc-http-lean` at `v0.29.0`
+(manifest revision `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated tag object
+`8d976b36ebe74de3d1b070fb1168aefa09baea40`), LeanIn at `v0.34.0` (manifest revision
+`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at `v0.9.0` (manifest revision
+`d6496a88f9a08288b9fb418a40144095175deb86`, annotated tag object
+`784ccd30a9c99d6d81b90dce89d148e4ee5d7503`).
 
 The check (`DownloadContract.lean`, built and executed by `run.sh`) prints one `PASS` or `FAIL`
 line per assertion and exits nonzero on any mismatch; a case that silently skips is a defect.

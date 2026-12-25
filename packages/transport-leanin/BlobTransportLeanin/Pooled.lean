@@ -23,8 +23,7 @@
   non-empty data pieces and trailer sections in wire order and `none` at completion, and `close`
   cancels the handle on the opening worker lane, which closes an abandoned carrier and lets a
   normally drained stream return its carrier to its pool for reuse. With `retainBody := true` the
-  engine retains the response body, which permits the explicit HTTP/2 retaining streaming path and
-  bounds the retained body by the configured stream bound.
+  engine retains the response body, and the configured stream bound bounds the retained body.
 
   The pooled transport honors the caller's `Controls.stop` task returned by the controls factory.
   An already-signalled stop (token set or join cell resolved) is refused typed as `.protocol
@@ -40,9 +39,8 @@
   `2^63 - 1`) rather than `Pooled.Config.maxBodyBytes`; a streamed body larger than that cap is
   refused typed as `.protocol (.wire (.bodyTooLarge limit))`. The buffered configuration still
   bounds `Client.run` responses. HTTP/1.1 is the default protocol preference; explicit HTTP/2
-  serves buffered responses and retaining streaming, while non-retaining streaming over HTTP/2 is
-  refused typed before any request byte. Header, URL, path, and credential material is never
-  interpolated into a mapped failure detail.
+  serves buffered responses and both retaining and non-retaining streaming. Header, URL, path,
+  and credential material is never interpolated into a mapped failure detail.
 
   There is no idle-eviction sweep: `TransportLeanin.Client` and its HTTP/1.1 pool expose no
   whole-pool idle-expiry pass, so no `sweep` operation exists and none is faked.
@@ -178,11 +176,10 @@ namespace Pooled
 /-- Connection, bounds, and client configuration for a pooled multi-worker LeanIn transport. The
 protocol preference defaults to HTTP/1.1. `maxBodyBytes` bounds buffered `Client.run` responses;
 streaming uses a separate practical counting cap because the non-retaining policy counts delivered
-octets. `retainBody` defaults to `false`, so streaming is non-retaining; `true` makes the engine
-retain the response body, permitting the explicit HTTP/2 retaining streaming path and bounding the
-retained body by the configured stream bound. `maxConnections` is the per-worker HTTP/1.1
-connection limit, `pendingLimit` bounds each worker and destination's pending queue, and
-`drainDeadlineMs` bounds `Pooled.close`'s drain. `pool` is an optional caller-owned shared
+  octets. `retainBody` defaults to `false`, so streaming is non-retaining; `true` makes the engine
+  retain the response body, bounded by the configured stream bound. `maxConnections` is the
+  per-worker HTTP/1.1 connection limit, `pendingLimit` bounds each worker and destination's pending
+  queue, and `drainDeadlineMs` bounds `Pooled.close`'s drain. `pool` is an optional caller-owned shared
 `OriginPool`; its executor and lifetime must match. -/
 structure Config where
   /-- Protocol preference consulted by the client. Defaults to HTTP/1.1. -/
@@ -201,8 +198,7 @@ structure Config where
   /-- Whole-response body bound for buffered `Client.run` responses. -/
   maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes
   /-- Whether the engine retains a streamed response body. `false` (the default) streams without
-  retaining; `true` retains the body, permitting the explicit HTTP/2 retaining streaming path and
-  bounding the retained body by the configured stream bound. -/
+  retaining; `true` retains the body, bounded by the configured stream bound. -/
   retainBody : Bool := false
   /-- The most HTTP/1.1 connections one worker opens per destination. -/
   maxConnections : Nat := 1

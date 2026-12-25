@@ -14,9 +14,9 @@ import Lean.Data.Json
   `«transport-std»`, `«transport-leanin»`, `sc_tls`, and `leanin` package object binds to its
   target `url`, `rev`, and `inputRev`; each `leanin` manifest carries a sibling `«leanin-core»`
   path object (type `path`, inherited, dir `.lake/packages/leanin/leanin-core`); each manifest
-  carries its required package objects; and no old pin revision, inputRev, or raw literal
-  remains, after an affirmative control shows the raw-text detector finds all eight literals in a
-  synthetic string carrying them.
+  carries its required package objects; and no retired pin revision, inputRev, or raw literal
+  remains, after an affirmative control shows the raw-text detector finds all twelve literals in
+  a synthetic string carrying them.
   Why: the materialized manifests are the resolution artifact every package and executable in
   the repository builds from; binding each package object's revision fields by name ensures
   every package in this repository resolves the target pins and carries no old pin.
@@ -36,26 +36,26 @@ private structure PinSpec where
 private def httpPin : PinSpec :=
   { name := "http",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
-    inputRev := "v0.28.0" }
+    rev := "b3e08795ea06af0ec02ef3d3d0487270b57b829f",
+    inputRev := "v0.29.0" }
 
 private def transportStdPin : PinSpec :=
   { name := "«transport-std»",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
-    inputRev := "v0.28.0" }
+    rev := "b3e08795ea06af0ec02ef3d3d0487270b57b829f",
+    inputRev := "v0.29.0" }
 
 private def transportLeaninPin : PinSpec :=
   { name := "«transport-leanin»",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
-    inputRev := "v0.28.0" }
+    rev := "b3e08795ea06af0ec02ef3d3d0487270b57b829f",
+    inputRev := "v0.29.0" }
 
 private def scTlsPin : PinSpec :=
   { name := "sc_tls",
     url := "https://github.com/scidonia/sc-tls-lean.git",
-    rev := "766d720d0cc55416b634772b192f807265c2e6c2",
-    inputRev := "v0.8.0" }
+    rev := "d6496a88f9a08288b9fb418a40144095175deb86",
+    inputRev := "v0.9.0" }
 
 private def leaninPin : PinSpec :=
   { name := "leanin",
@@ -69,10 +69,12 @@ private def oldRevs : List String :=
   [ "337aec8f443c59efdffd8f7e5a10880b7bb1b4aa",
     "10f532be87525381cd681fff1012ebaab7b8757b",
     "de0adf131e4ee262e2ec9777b2f5fe9084857970",
-    "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b" ]
+    "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b",
+    "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
+    "766d720d0cc55416b634772b192f807265c2e6c2" ]
 
 private def oldInputRevs : List String :=
-  [ "v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0" ]
+  [ "v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0" ]
 
 private def oldLiterals : List String := oldRevs ++ oldInputRevs
 
@@ -243,7 +245,7 @@ private def oldLiteralsFound (text : String) : List String :=
 def main : IO Unit := do
   let failures ← IO.mkRef (0 : Nat)
 
-  -- Affirmative control: the raw-text detector finds all eight literals in a synthetic string
+  -- Affirmative control: the raw-text detector finds all twelve literals in a synthetic string
   -- carrying them, before it scans the manifests.
   let synthetic := String.intercalate " " oldLiterals
   let controlFound := oldLiteralsFound synthetic

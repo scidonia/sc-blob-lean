@@ -21,11 +21,11 @@ package «blob-transfer-leanin-upload» where
 seam under test. -/
 require blob from "../.."
 
-/-- The shared HTTP package, pinned by the same `v0.28.0` tag the root `blob` package pins. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
+/-- The shared HTTP package, pinned by the same `v0.29.0` tag the root `blob` package pins. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
 
-/-- The pooled HTTP/1.1 adapter package, pinned by the same `v0.28.0` tag. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0" / "packages/transport-leanin"
+/-- The pooled HTTP/1.1 adapter package, pinned by the same `v0.29.0` tag. -/
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0" / "packages/transport-leanin"
 
 /-- The `Blob.Transport` instance over the pooled LeanIn HTTP/1.1 route. -/
 require «blob-transport-leanin» from "../../packages/transport-leanin"

@@ -48,13 +48,13 @@ The 7 additional manifests under check are `packages/transfer-leanin/lake-manife
   1. Each of the 16 files parses as a JSON object carrying a `packages` array.
   2. For every manifest, the package object named `"http"` is present with
      `url = "https://github.com/scidonia/sc-http-lean.git"`,
-     `rev = "bf55551a257b6e5f16b24fe1b19098efdf725bb9"`, and `inputRev = "v0.28.0"`.
+     `rev = "b3e08795ea06af0ec02ef3d3d0487270b57b829f"`, and `inputRev = "v0.29.0"`.
   3. Every package object named `"«transport-std»"` or `"«transport-leanin»"` in any manifest
      has `url = "https://github.com/scidonia/sc-http-lean.git"`,
-     `rev = "bf55551a257b6e5f16b24fe1b19098efdf725bb9"`, and `inputRev = "v0.28.0"`.
+     `rev = "b3e08795ea06af0ec02ef3d3d0487270b57b829f"`, and `inputRev = "v0.29.0"`.
   4. Every package object named `"sc_tls"` in any manifest has
      `url = "https://github.com/scidonia/sc-tls-lean.git"`,
-     `rev = "766d720d0cc55416b634772b192f807265c2e6c2"`, and `inputRev = "v0.8.0"`.
+     `rev = "d6496a88f9a08288b9fb418a40144095175deb86"`, and `inputRev = "v0.9.0"`.
   5. Every package object named `"leanin"` in any manifest has
      `url = "https://github.com/scidonia/leanin"`,
      `rev = "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"`, and `inputRev = "v0.34.0"`; the same
@@ -78,12 +78,15 @@ The 7 additional manifests under check are `packages/transfer-leanin/lake-manife
        `leanin`, `«leanin-core»`.
      - `tests/transport/lake-manifest.json`: `http`, `«transport-std»`, `«transport-leanin»`,
        `sc_tls`, `leanin`, `«leanin-core»`.
-  7. No old pin remains: no package object in any manifest has `rev` in
+  7. No retired pin remains: no package object in any manifest has `rev` in
      `{"337aec8f443c59efdffd8f7e5a10880b7bb1b4aa", "10f532be87525381cd681fff1012ebaab7b8757b",
-     "de0adf131e4ee262e2ec9777b2f5fe9084857970", "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b"}`
-     or `inputRev` in `{"v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0"}`; the same literals are absent
-     from each manifest's raw text, with an affirmative control showing the raw-text detector
-     finds all eight literals in a synthetic string carrying them before scanning the manifests.
+     "de0adf131e4ee262e2ec9777b2f5fe9084857970", "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b",
+     "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
+     "766d720d0cc55416b634772b192f807265c2e6c2"}`
+     or `inputRev` in `{"v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0"}`; the same
+     literals are absent from each manifest's raw text, with an affirmative control showing the
+     raw-text detector finds all twelve literals in a synthetic string carrying them before
+     scanning the manifests.
 
 Package name (looked up in the parsed `packages` array) binds to that object's own `url`,
 `rev`, and `inputRev` fields; `leanin` binds by per-manifest co-presence to the sibling
@@ -98,9 +101,11 @@ the repository builds from; binding each package object's revision fields by nam
 package resolves the three target pins and carries no old pin.
 
 ## Prior slice base observation (manifest coverage, 89d61065102beb3a70e4ee7825627315aae93e1d)
+(historical)
 
 This records the earlier manifest-coverage slice's base observation and does not describe the
-v0.28.0 pin expectations, whose base observation is under "E1 base revision observation" below.
+current v0.29.0 pin expectations, whose base observation is under "v0.29.0 base revision
+observation" below.
 
 The scenario invocation boundary `tests/transport/manifest-pins.sh` exists at the pre-slice base
 revision `89d61065102beb3a70e4ee7825627315aae93e1d`, so this is changed behavior at an existing
@@ -182,9 +187,9 @@ assertion.
      fields:
      - `http` and every present `«transport-std»` or `«transport-leanin»` object:
        `url = "https://github.com/scidonia/sc-http-lean.git"`,
-       `rev = "bf55551a257b6e5f16b24fe1b19098efdf725bb9"`, and `inputRev = "v0.28.0"`.
+       `rev = "b3e08795ea06af0ec02ef3d3d0487270b57b829f"`, and `inputRev = "v0.29.0"`.
      - `sc_tls`: `url = "https://github.com/scidonia/sc-tls-lean.git"`,
-       `rev = "766d720d0cc55416b634772b192f807265c2e6c2"`, and `inputRev = "v0.8.0"`.
+       `rev = "d6496a88f9a08288b9fb418a40144095175deb86"`, and `inputRev = "v0.9.0"`.
      - `leanin`: `url = "https://github.com/scidonia/leanin"`,
        `rev = "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"`, and `inputRev = "v0.34.0"`.
   5. Every additional manifest carrying `leanin` also emits
@@ -194,8 +199,10 @@ assertion.
   6. Each of the 7 additional manifests emits `PASS no old pin rev/inputRev <path>` (no package
      object's own `rev` or `inputRev` is in the old sets
      `{"337aec8f443c59efdffd8f7e5a10880b7bb1b4aa", "10f532be87525381cd681fff1012ebaab7b8757b",
-     "de0adf131e4ee262e2ec9777b2f5fe9084857970", "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b"}`
-     and `{"v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0"}`) and
+     "de0adf131e4ee262e2ec9777b2f5fe9084857970", "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b",
+     "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
+     "766d720d0cc55416b634772b192f807265c2e6c2"}`
+     and `{"v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0"}`) and
      `PASS no old literal in raw text <path>` (no old literal in the raw manifest text, using the
      affirmative-control-protected raw-text detector).
   7. The final line is
@@ -210,12 +217,14 @@ fails.
 - **Why:** the transfer and benchmark packages and suites build from materialized manifests that
   must resolve the same transport stack pins and carry no old pin as the original 16, while the
   original manifests' assertions remain intact.
-- **Reachability:** `red` at the E1 base `a85e1442a0b81c3c36ad81db4f75f07c27a51eaa` for the
-  v0.28.0 pin expectations; base observation under "E1 base revision observation". The earlier
-  manifest-coverage addition was `red` at `89d61065102beb3a70e4ee7825627315aae93e1d` under "Prior
-  slice base observation".
+- **Reachability:** `red` at `253f60b263b577b33ca3b541f73bec3eed98014f`; base observation under
+  "v0.29.0 base revision observation". Historical: the earlier v0.28.0 pin expectations were `red`
+  at the E1 base `a85e1442a0b81c3c36ad81db4f75f07c27a51eaa` under "E1 base revision observation
+  (historical)", and the manifest-coverage addition was `red` at
+  `89d61065102beb3a70e4ee7825627315aae93e1d` under "Prior slice base observation
+  (manifest coverage, 89d61065102beb3a70e4ee7825627315aae93e1d)" (historical).
 
-## E1 base revision observation
+## E1 base revision observation (historical)
 
 The scenario invocation boundary `tests/transport/manifest-pins.sh` exists at the E1 base
 revision `a85e1442a0b81c3c36ad81db4f75f07c27a51eaa`, and its 23 manifest inputs exist there. The
@@ -241,7 +250,10 @@ The reconstruction took the drafted `tests/transport/ManifestPins.lean` with unc
 nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive a85e1442a0b81c3c36ad81db4f75f07c27a51eaa | tar -x -C "$tmp"; cp tests/transport/ManifestPins.lean "$tmp/tests/transport/ManifestPins.lean"; (cd "$tmp" && lean --run tests/transport/ManifestPins.lean); s=$?; rm -rf "$tmp"; exit $s'
 ```
 
-### PIN1 — Materialized manifests resolve the upgraded transport stack (v0.28.0)
+### PIN1 — Materialized manifests resolve the upgraded transport stack (v0.28.0, superseded)
+
+This prior scenario records the v0.28.0 pin expectations and their base observation; the current
+expectations are under "v0.29.0 base revision observation" and `PIN2` below.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -289,3 +301,94 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive a85e1442a0b81c3c
   in the repository builds from; binding each package object's revision fields by name ensures
   every package resolves the v0.28.0 transport stack pins and carries no old pin, including the
   retired v0.27.0 revision.
+
+## v0.29.0 base revision observation
+
+The scenario invocation boundary `tests/transport/manifest-pins.sh` exists at the base revision
+`253f60b263b577b33ca3b541f73bec3eed98014f`, and its 23 manifest inputs exist there. The base
+manifests resolve `http`, `«transport-std»`, and `«transport-leanin»` to
+`rev = bf55551a257b6e5f16b24fe1b19098efdf725bb9`, `inputRev = v0.28.0`, and `sc_tls` to
+`rev = 766d720d0cc55416b634772b192f807265c2e6c2`, `inputRev = v0.8.0`, which are retired-pin
+values under the v0.29.0 contract. Running the updated checker against an isolated copy of the
+base tree therefore fails its own pin assertions and its old-pin assertions. This is changed
+behavior at an existing boundary, not `new surface`, not `boundary-hang`, and not vacuous; the
+reachability is `red`.
+
+Expected failure at base: exit status nonzero; per-manifest `FAIL` rows for `http pin`,
+`«transport-std» pin`, and/or `«transport-leanin» pin` reporting observed
+`(url=..., rev=bf55551a..., inputRev=v0.28.0)` expected
+`(..., rev=b3e08795..., inputRev=v0.29.0)`; `FAIL sc_tls pin` rows reporting observed
+`(url=..., rev=766d720d..., inputRev=v0.8.0)` expected `(..., rev=d6496a88..., inputRev=v0.9.0)`;
+`FAIL no old pin rev/inputRev` rows naming the retired `bf55551a...`, `766d720d...`, `v0.28.0`,
+and `v0.8.0` hits; `FAIL no old literal in raw text` rows naming the retired literals; the
+affirmative-control row passes; and the final line reports assertion failures rather than the
+all-23 PASS line.
+
+The reconstruction takes the updated `tests/transport/ManifestPins.lean` with unchanged
+`tests/transport/manifest-pins.sh` into an isolated throwaway copy extracted from the base
+revision and runs the checker through its dev shell:
+
+```bash
+nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 253f60b263b577b33ca3b541f73bec3eed98014f | tar -x -C "$tmp"; cp tests/transport/ManifestPins.lean "$tmp/tests/transport/ManifestPins.lean"; (cd "$tmp" && lean --run tests/transport/ManifestPins.lean); s=$?; rm -rf "$tmp"; exit $s'
+```
+
+### PIN2 — Materialized manifests resolve the upgraded transport stack (v0.29.0)
+
+- **Actor:** a repository operator or downstream consumer of the materialized Lake package
+  graph, reading the 23 manifests a checkout ships.
+- **Boundary:** the 23 `lake-manifest.json` files in this repository, read as structured JSON by
+  `tests/transport/manifest-pins.sh` (`lean --run tests/transport/ManifestPins.lean`). No Lake
+  resolution, build, network, model, clock, or external service is involved.
+- **Given:** the checkout contains all 23 manifests listed above.
+- **When:** the actor runs `nix develop path:$PWD -c tests/transport/manifest-pins.sh`, which
+  parses each manifest as JSON and binds its package objects by `name`.
+- **Then:** the command exits 0; each of the 23 manifests parses as a JSON object with a
+  `packages` array; every required package object is present per manifest; every package object
+  whose own `name` is `http`, `«transport-std»`, or `«transport-leanin»` binds
+  `url = "https://github.com/scidonia/sc-http-lean.git"`,
+  `rev = "b3e08795ea06af0ec02ef3d3d0487270b57b829f"`, and `inputRev = "v0.29.0"`; every package
+  object named `sc_tls` binds `url = "https://github.com/scidonia/sc-tls-lean.git"`,
+  `rev = "d6496a88f9a08288b9fb418a40144095175deb86"`, and `inputRev = "v0.9.0"`; every package
+  object named `leanin` binds `url = "https://github.com/scidonia/leanin"`,
+  `rev = "49e73fd50da0d53ab2f9dbf07b659b24ef84397d"`, `inputRev = "v0.34.0"`, and has the
+  sibling `«leanin-core»` object in the same `packages` array with `type = "path"`,
+  `inherited = true`, `dir = ".lake/packages/leanin/leanin-core"`; each package object's own
+  `rev` and `inputRev` are absent from the retired rev set
+  `{"337aec8f443c59efdffd8f7e5a10880b7bb1b4aa", "10f532be87525381cd681fff1012ebaab7b8757b",
+  "de0adf131e4ee262e2ec9777b2f5fe9084857970", "fba6003f499a8cd7fc6deeeb9bb158f2c369b27b",
+  "bf55551a257b6e5f16b24fe1b19098efdf725bb9", "766d720d0cc55416b634772b192f807265c2e6c2"}`
+  and the retired inputRev set
+  `{"v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0"}`; no manifest's raw text
+  contains any of those 12 literals, with the affirmative control showing the raw-text detector
+  finds all 12 literals in a synthetic string carrying them before scanning the manifests; the
+  final line is
+  `PASS manifest pins: all 23 materialized manifests resolve the transport stack`. Each value is
+  read from the named package object, so a token-preserving near-miss under another name fails.
+- **Reachability:** `red` at `253f60b263b577b33ca3b541f73bec3eed98014f`.
+- **Base observation:** the boundary exists at the base (`tests/transport/manifest-pins.sh` and
+  `tests/transport/ManifestPins.lean` exist, all 23 manifests exist), and the base manifests
+  carry the retired pins: `http`, `«transport-std»`, and `«transport-leanin»` objects bind
+  `rev = "bf55551a257b6e5f16b24fe1b19098efdf725bb9"`, `inputRev = "v0.28.0"`, and `sc_tls`
+  objects bind `rev = "766d720d0cc55416b634772b192f807265c2e6c2"`, `inputRev = "v0.8.0"`. The
+  updated checker copied into an isolated base archive therefore fails its own pin assertions
+  and its own old-pin assertions. This is changed behavior at an existing boundary, not
+  `new surface`, not `boundary-hang`, and not vacuous.
+- **Expected failure at base:** nonzero exit; per-manifest `FAIL http pin <path>`,
+  `FAIL «transport-std» pin <path>`, and/or `FAIL «transport-leanin» pin <path>` rows reporting
+  observed `(url=https://github.com/scidonia/sc-http-lean.git, rev=bf55551a..., inputRev=v0.28.0)`
+  expected `(..., rev=b3e08795..., inputRev=v0.29.0)`; `FAIL sc_tls pin <path>` rows reporting
+  observed `(url=https://github.com/scidonia/sc-tls-lean.git, rev=766d720d..., inputRev=v0.8.0)`
+  expected `(..., rev=d6496a88..., inputRev=v0.9.0)`; `FAIL no old pin rev/inputRev <path>` rows
+  naming the observed retired `bf55551a...`, `766d720d...`, `v0.28.0`, and `v0.8.0` hits;
+  `FAIL no old literal in raw text <path>` rows naming the retired literals; the
+  affirmative-control row passes; and the final line reports assertion failures rather than the
+  all-23 PASS line.
+- **Mock shape:** none; pure file/JSON/Lean check with no external system. The synthetic string is
+  the raw-text detector's affirmative control, not a mock of an external system.
+- **Paths:** `tests/transport/ManifestPins.lean`, `tests/transport/pin-contract.md`,
+  `tests/transport/manifest-pins.sh` (unchanged invocation).
+- **Focused command:** `nix develop path:$PWD -c tests/transport/manifest-pins.sh`.
+- **Why:** the materialized manifests are the resolution artifact every package and executable
+  in the repository builds from; binding each package object's revision fields by name ensures
+  every package resolves the v0.29.0 transport stack and sc_tls v0.9.0 pins and carries no
+  retired pin.

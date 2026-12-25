@@ -23,13 +23,13 @@ package «blob-transfer-leanin-download» where
 client. -/
 require blob from "../.."
 
-/-- The shared HTTP package, pinned by the same `v0.28.0` tag the root `blob` package pins, so the
+/-- The shared HTTP package, pinned by the same `v0.29.0` tag the root `blob` package pins, so the
 manifest resolves the pooled pool route from its own pin in a clean tree. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
 
-/-- The shared LeanIn adapter, pinned by the same `v0.28.0` tag. Its own `require http from
+/-- The shared LeanIn adapter, pinned by the same `v0.29.0` tag. Its own `require http from
 "../.."` resolves to the `http` package pinned above. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.28.0" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0" / "packages/transport-leanin"
 
 /-- The LeanIn adapter library supplying `Blob.Transport.Leanin.Pooled`. Its import root is
 `BlobTransportLeanin`. -/
