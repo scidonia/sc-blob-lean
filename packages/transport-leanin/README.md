@@ -175,9 +175,9 @@ pool for `http/1.1` or no ALPN; `.http3` is refused typed before any carrier wor
 the default and supports both non-retaining and retaining streaming. The transport package's own
 loopback checks have no TLS or cleartext HTTP/2 peer, so the adoption boundary here is the pinned
 upstream `TransportLeanin.Client` contracts; the benchmark harness separately observes cleartext
-`h2c` single-range downloads for both retention settings against the loopback RustFS fixture
-(`tests/benchmark/ProtocolLanes.contract.md`), and TLS HTTP/2 is exercised only by an external
-HTTPS endpoint such as the opt-in GCS lane.
+`h2c` multi-range non-retaining and `.negotiate` comparison rows plus single-range retaining
+controls against the loopback RustFS fixture (`tests/benchmark/ProtocolLanes.contract.md`), and
+TLS HTTP/2 is exercised only by an external HTTPS endpoint such as the opt-in GCS lane.
 
 ### Typed error mapping
 

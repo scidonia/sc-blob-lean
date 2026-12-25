@@ -33,10 +33,10 @@ As of the completed sc-http-lean v0.28.0 client-adoption milestone (`v0.4.0`):
 - Standalone sequential file download and upload over `Std.Async` in
   `Blob.Transfer.Std` / `packages/transfer-std`.
 - Multi-worker LeanIn streaming transport over `TransportLeanin.Client` with defaulted
-  `Pooled.Config.protocol` (HTTP/1.1 default), defaulted `retainBody := false` (retaining
-  body streaming when `true`, permitting explicit HTTP/2 retaining streaming; explicit HTTP/2
-  non-retaining streaming remains upstream `sc-http-lean` issue #240), and optional shared
-  `OriginPool`, plus the `BlobTransferLeanin` file-transfer foundation over `LeanIn.FS.File` in
+  `Pooled.Config.protocol` (HTTP/1.1 default; explicit HTTP/2 serves both retaining and
+  non-retaining streaming; `.negotiate` selects cleartext h2c on `http` and TLS ALPN on
+  `https`), defaulted `retainBody := false`, and optional shared `OriginPool`, plus the
+  `BlobTransferLeanin` file-transfer foundation over `LeanIn.FS.File` in
   `packages/transport-leanin` and `packages/transfer-leanin`.
 - LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
   multipart upload from file (`BlobTransferLeanin.Upload`), each with loopback contract suites.
