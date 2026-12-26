@@ -27,7 +27,7 @@ The module exposes:
 | Name | Shape | Meaning |
 | --- | --- | --- |
 | `UploadPlan` | `inductive`: `single (length : Nat)` or `multipart (plan : Blob.S3.Multipart.Plan)` | The upload mode chosen from a declared byte length and the shared upload options. |
-| `planUpload` | `Nat → Blob.Transfer.UploadOptions → Except Blob.Transfer.Failure UploadPlan` | Pure planning: validate the options, then select single or multipart. |
+| `planUpload` | `Nat → Blob.Transfer.UploadOptions → Except Blob.Transfer.Failure UploadPlan` | Pure planning: validate the options, then select single or multipart; a multipart plan refusal returns `.uploadPlan`. |
 | `uploadFile` | `Blob.Client Blob.Transport.Leanin.PooledM → FileEnv → Blob.S3.ObjectRef → String → (options : Blob.Transfer.UploadOptions := {}) → PooledM (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)` | Upload the local file at the source path to the object through the pooled LeanIn transport (default protocol preference `.http1`). |
 
 `UploadPlan` derives `Repr`, `BEq`, and `DecidableEq`.
@@ -67,10 +67,12 @@ After validation, `planUpload length options` returns:
 - `.multipart plan` otherwise, built with `Blob.S3.Multipart.plan length options.partSize`. A
   zero threshold selects multipart for every positive length; a multipart plan's non-final parts
   must be at least 5 MiB, a part may be at most 5 GiB, and the object and part-count limits are
-  S3's (5 TiB, 10,000 parts). A plan refusal is returned as a typed `.options` failure with the
-  bounded detail `multipart plan refused: <condition>` followed by the numeric argument where
-  the condition has one (`partSizeTooSmall 4194304`, for example). See the failure limitations
-  below.
+  S3's (5 TiB, 10,000 parts). A plan refusal is returned as a typed
+  `.uploadPlan (UploadPlanError.<case>)` failure, mapping each of the six
+  `Blob.S3.Multipart.PlanError` cases one-to-one onto `Blob.Transfer.UploadPlanError`
+  (`emptyInput`, `partSizeZero`, `partSizeTooSmall partSize`, `partTooLarge largestPartSize`,
+  `inputTooLarge inputLength`, and `tooManyParts count`). Option validation failures remain
+  `.options`; a plan refusal never flattens into `.options`.
 
 `uploadFile` performs the same validation before opening the source, then opens the file once
 through `openUploadSource`, reads its length with `LeanIn.FS.File.size`, converts it to a `Nat`,
@@ -125,7 +127,9 @@ nothing. On success the result is `bytesRead = length`, `partCount = 1`, `etag =
    not followed by an abort, because completion may already have taken effect.
 4. On a part failure or cancellation, calls
    `Blob.S3.Multipart.abortMultipartUpload` once after in-flight attempts settle, then returns
-   the original typed failure.
+   the original typed failure wrapped once as
+   `.part { partNumber, offset, length, failure }` with the failing planned part's one-based
+   number and exact range.
 
 ## Concurrency, retry, and abort
 
@@ -146,9 +150,12 @@ Retry applies per part attempt, with `options.maxAttempts` total attempts includ
 - There is no backoff sleep or delay between attempts; retries are immediate, and the client's
   clock effect is used only for signing.
 
-A part failure returns the mapped failure without a part number. Abort is cleanup: its result
-is discarded, so an abort failure never replaces the original part failure. A completion failure
-does not trigger an abort.
+After retries are exhausted or a non-retryable failure occurs, a part attempt's final mapped
+failure is wrapped once as `.part { partNumber, offset, length, failure }`, preserving the
+failing planned part's one-based number, zero-based offset, and byte length alongside the
+underlying failure. The retry decision itself is made on the raw multipart failure before
+wrapping. Abort is cleanup: its result is discarded, so an abort failure never replaces the
+original part failure. A completion failure does not trigger an abort.
 
 ## Worker-lane pool precondition
 
@@ -169,18 +176,30 @@ request) is not preempted mid-exchange by caller stop.
 
 Every refusal is a typed `Blob.Transfer.Failure`:
 
-- Option refusals and multipart plan refusals are `.options`.
-- File open, size, read, and close failures map through `failureOfFs` to `.io`, or `.cancelled`
-  when the `LeanIn.FS.FsError` is `.cancelled`. A close failure surfaces as `.io` only when the
-  upload otherwise succeeded; an existing failure is kept. An unexpected exception during the
-  upload body is reported as `.io "upload failed"`.
-- Object and multipart `.transport cause` failures map to `.cancelled` when the cause is
+- Option refusals are `.options`. Multipart plan refusals map each
+  `Blob.S3.Multipart.PlanError` case to its matching `Blob.Transfer.UploadPlanError` and return
+  `.uploadPlan`; they are never flattened into `.options`.
+- File open, size, and close failures map through `failureOfFs` to `.io`, or `.cancelled` when
+  the `LeanIn.FS.FsError` is `.cancelled`. A single-PUT body read failure is returned at the top
+  level through the same `failureOfFs` mapping, so it is `.io` or `.cancelled`; a multipart part
+  read failure is wrapped inside `.part` as described below. A close failure surfaces through
+  `failureOfFs` only when the upload otherwise succeeded; an existing failure is kept. An
+  unexpected exception during the upload is reported as `.io "upload failed"`.
+- Single-PUT, create, and complete object/multipart failures are returned at the top level:
+  `.transport cause` maps to `.cancelled` when the cause is
   `Blob.TransportError.protocol .cancelled`, and to `.transport cause` otherwise.
   `.unsupported`, `.build`, `.sign`, `.decode`, and `.service` map to `.object` with the
   matching `Blob.S3.Object.Failure` constructor. An undecodable multipart response document
   maps to `.object (.build "multipart response document could not be decoded")`, and a
   multipart `.response` detail maps to `.object (.build detail)`; both are bounded static
   phrases.
+- Every failed multipart part attempt, after the retry decision and before it is returned,
+  wraps its mapped underlying failure once as
+  `.part { partNumber, offset, length, failure }` using the planned part's identity and range.
+  The underlying failure is the mapped value for that attempt: a local file read failure
+  becomes `.part { ..., failure := failureOfFs error }` (`.io` or `.cancelled`), a transport
+  cancellation becomes `.part { ..., failure := .cancelled }`, and service, object, transport,
+  build, and decode failures preserve their mapped value inside `.part`.
 
 No failure detail interpolates the source path, a URL, an upload identifier, a header value, an
 access key, secret key, session token, or signature. Service failures remain the shared
@@ -188,11 +207,6 @@ access key, secret key, session token, or signature. Service failures remain the
 
 ## Known limitations
 
-- `Blob.Transfer.Failure.plan` accepts only `Blob.Transfer.Plan.PlanError`, whose sole
-  constructor is `chunkSizeZero`; it cannot carry the multipart plan limits. Multipart
-  `Blob.S3.Multipart.PlanError` refusals are therefore mapped to bounded `.options` details
-  naming the condition and its numeric argument, and a returned upload failure carries no part
-  number or part-scoped wrapper.
 - An abort failure is discarded in favour of the original part failure; the shared failure type
   cannot carry both.
 - Retries are immediate, with no backoff or delay.
@@ -218,9 +232,9 @@ a mismatch. A silently skipped case is a defect. The suite drives the public `pl
 `uploadFile` boundary from unpinned callers over started-carrier pools built with `Pooled.create`
 (each scenario closes its pool with `Pooled.close` before stopping the carriers) and covers a single
 streaming `PUT` including a zero-length file, concurrent multipart upload with a retried part and
-completion, abort on part failure with the typed service error, and option/plan refusals before
-any request (plus an affirmative control), plus a two-worker unpinned multipart upload with
-concurrency two over `Pooled.Config{ maxConnections := 1 }`.
+completion, abort on part failure with the typed part-scoped service failure, and option/plan
+refusals before any request (plus an affirmative control), plus a two-worker unpinned multipart
+upload with concurrency two over `Pooled.Config{ maxConnections := 1 }`.
 
 The package builds with:
 

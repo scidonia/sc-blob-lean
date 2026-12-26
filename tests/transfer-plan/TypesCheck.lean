@@ -59,6 +59,12 @@ private def uploadResultTagged : Blob.Transfer.UploadResult :=
 private def rangeFailureValue : Blob.Transfer.RangeFailure :=
   { index := 2, range := rangeA, failure := .options "detail" }
 
+private def uploadPlanErrorValue : Blob.Transfer.UploadPlanError :=
+  .partSizeTooSmall 4194304
+
+private def partFailureValue : Blob.Transfer.PartFailure :=
+  { partNumber := 2, offset := 5242880, length := 1048576, failure := .cancelled }
+
 def main : IO Unit := do
   let failures ← IO.mkRef (0 : Nat)
 
@@ -133,6 +139,61 @@ def main : IO Unit := do
         | .options detail => detail == "detail"
         | _ => false) &&
       !(reprStr rangeFailureValue).isEmpty)
+
+  check failures "upload-plan-error-constructors"
+    (uploadPlanErrorValue == .partSizeTooSmall 4194304 &&
+      decide (uploadPlanErrorValue = .partSizeTooSmall 4194304) &&
+      uploadPlanErrorValue != .partSizeTooSmall 4194305 &&
+      (match (Blob.Transfer.UploadPlanError.emptyInput : Blob.Transfer.UploadPlanError) with
+        | .emptyInput => true
+        | _ => false) &&
+      (match (Blob.Transfer.UploadPlanError.partSizeZero : Blob.Transfer.UploadPlanError) with
+        | .partSizeZero => true
+        | _ => false) &&
+      (match uploadPlanErrorValue with
+        | .partSizeTooSmall partSize => partSize == 4194304
+        | _ => false) &&
+      (match (Blob.Transfer.UploadPlanError.partTooLarge 5368709120 :
+          Blob.Transfer.UploadPlanError) with
+        | .partTooLarge largestPartSize => largestPartSize == 5368709120
+        | _ => false) &&
+      (match (Blob.Transfer.UploadPlanError.inputTooLarge 5497558138880 :
+          Blob.Transfer.UploadPlanError) with
+        | .inputTooLarge inputLength => inputLength == 5497558138880
+        | _ => false) &&
+      (match (Blob.Transfer.UploadPlanError.tooManyParts 10001 :
+          Blob.Transfer.UploadPlanError) with
+        | .tooManyParts count => count == 10001
+        | _ => false) &&
+      (Blob.Transfer.UploadPlanError.emptyInput : Blob.Transfer.UploadPlanError) != .partSizeZero &&
+      (Blob.Transfer.UploadPlanError.tooManyParts 10001 : Blob.Transfer.UploadPlanError) !=
+        .tooManyParts 10002 &&
+      (Blob.Transfer.UploadPlanError.inputTooLarge 5497558138880 : Blob.Transfer.UploadPlanError)
+        != .inputTooLarge 5497558138881 &&
+      (Blob.Transfer.UploadPlanError.partTooLarge 5368709120 : Blob.Transfer.UploadPlanError) !=
+        .partTooLarge 5368709121 &&
+      !(reprStr uploadPlanErrorValue).isEmpty &&
+      !(reprStr (Blob.Transfer.UploadPlanError.emptyInput :
+        Blob.Transfer.UploadPlanError)).isEmpty)
+
+  let fUploadPlan : Blob.Transfer.Failure :=
+    .uploadPlan (.partSizeTooSmall 4194304)
+  let fPart : Blob.Transfer.Failure := .part partFailureValue
+  check failures "failure-upload-plan-and-part"
+    ((match fUploadPlan with
+        | .uploadPlan (.partSizeTooSmall partSize) => partSize == 4194304
+        | _ => false) &&
+      (match fPart with
+        | .part cause =>
+            cause.partNumber == 2 && cause.offset == 5242880 &&
+            cause.length == 1048576 &&
+            (match cause.failure with | .cancelled => true | _ => false)
+        | _ => false) &&
+      partFailureValue.partNumber == 2 &&
+      partFailureValue.offset == 5242880 &&
+      partFailureValue.length == 1048576 &&
+      !(reprStr partFailureValue).isEmpty &&
+      !(reprStr fUploadPlan).isEmpty && !(reprStr fPart).isEmpty)
 
   let failed ← failures.get
   if failed > 0 then

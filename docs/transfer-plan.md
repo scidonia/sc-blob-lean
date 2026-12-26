@@ -20,7 +20,8 @@ explicitly.
 `Std.Async`, `LeanIn`, or an adapter package (`BlobTransport*`, `TransportStd`,
 `TransportLeanin`), and neither defines a transport, socket, clock, file, process, or provider
 call. The values are pure data; a transfer implementation consumes them and supplies its effects
-itself.
+itself. `UploadPlanError` mirrors the S3 multipart plan limits and `PartFailure` carries the
+planned part identity and range without importing `Blob.S3.Multipart` into `Blob.Transfer`.
 
 `Blob.Transfer.Plan` holds the range planning values and functions:
 
@@ -109,17 +110,41 @@ Both result types derive `Repr`, `BEq`, and `DecidableEq`.
 
 ### Failures
 
+`UploadPlanError` is an inductive type naming why a multipart upload plan was refused; it
+derives `Repr`, `BEq`, and `DecidableEq`. It mirrors all six `Blob.S3.Multipart.PlanError` cases
+one-to-one without flattening them into an options detail:
+
+- `emptyInput` — a multipart upload must carry at least one input byte.
+- `partSizeZero` — a part size of zero cannot make progress.
+- `partSizeTooSmall (partSize : Nat)` — a multi-part plan would need a non-final part below the
+  5 MiB minimum.
+- `partTooLarge (largestPartSize : Nat)` — a part would exceed the 5 GiB per-part maximum.
+- `inputTooLarge (inputLength : Nat)` — the declared input exceeds the 5 TiB object maximum.
+- `tooManyParts (count : Nat)` — the split would need more than 10,000 parts.
+
 `Failure` is an inductive type whose constructors name the phase that refused or stopped an
 operation; it derives `Repr`:
 
 - `plan (error : Blob.Transfer.Plan.PlanError)` — the declared length and chunk size could not
   be planned.
+- `uploadPlan (error : UploadPlanError)` — the multipart upload plan was refused with its typed
+  plan error.
 - `options (detail : String)` — the options were refused, naming the field.
 - `io (detail : String)` — a local I/O operation failed.
 - `transport (cause : Blob.TransportError)` — the carrier did not complete the exchange.
 - `object (cause : Blob.S3.Object.Failure)` — an object operation failed with its own typed
   failure.
+- `part (cause : PartFailure)` — a multipart part failed with its identity, range, and
+  underlying cause.
 - `cancelled` — the caller cancelled the transfer.
+
+`PartFailure` is a structure scoping a failure to one planned multipart part; it derives `Repr`:
+
+- `partNumber : Nat` — the one-based part number carried by the upload request.
+- `offset : Nat` — the zero-based byte offset of the part's first input byte.
+- `length : Nat` — the number of input bytes the part carries.
+- `failure : Failure` — the underlying failure that stopped the part, which may itself be
+  `.io`, `.cancelled`, `.transport`, `.object`, or another `Failure` case.
 
 `RangeFailure` is a structure scoping a failure to one range of a plan; it derives `Repr`:
 

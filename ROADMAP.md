@@ -97,10 +97,16 @@ The live GCS lane currently calls `createBucket` without a GCS project id, which
 
 Kickoff parameters: collector `dag/gcs-live-benchmark` from `4b5c863ab0dc8e831193395866ea64a3e74cff46` (v0.6.0); merge method `merge`; default delivery `branch`; CI policy `advisory`; default profile `Standard`, workflow `build-first`; repository gate `nix develop path:$PWD -c tests/gate/run.sh`.
 
+## Work DAG: lossless upload failure and multipart plan error
+
+This milestone adds lossless multipart/upload plan error and part-scoped upload failure representation to `Blob.Transfer` and uses it in `Blob.Transfer.Leanin.uploadFile`, removing the lossy `.options` string flattening and dropped part number identified during the earlier upload work. Download, range failure, and single-PUT behavior remain unchanged.
+
+Kickoff parameters: collector `dag/upload-part-failure` from `4b5c863ab0dc8e831193395866ea64a3e74cff46` (v0.6.0); merge method `merge`; default delivery `branch`; CI policy `advisory`; default profile `Standard`, workflow `build-first`; repository gate `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up front.
+
 ```json
 {
   "version": 2,
-  "collector": "dag/gcs-live-benchmark",
+  "collector": "main",
   "base": "4b5c863ab0dc8e831193395866ea64a3e74cff46",
   "merge": "merge",
   "delivery": "branch",
@@ -131,6 +137,44 @@ Kickoff parameters: collector `dag/gcs-live-benchmark` from `4b5c863ab0dc8e83119
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
       "commit": "tests: make GCS benchmark lane use a pre-created bucket"
+    },
+    {
+      "id": "H1",
+      "title": "Represent upload plan and part failures losslessly",
+      "outcome": "Blob.Transfer exposes typed multipart/upload plan errors and a part-scoped upload failure carrying the failing part identity/range plus the underlying Failure, and LeanIn uploadFile maps S3 multipart plan errors and part failures into those types without lossy .options string flattening or dropped part numbers; existing download, range-failure, and single streaming PUT semantics and suites remain unchanged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Blob/Transfer.lean",
+        "Blob/Transfer/Plan.lean",
+        "packages/transfer-leanin/",
+        "packages/transfer-std/",
+        "tests/transfer-leanin-upload/",
+        "tests/transfer-leanin-download/",
+        "tests/transfer-plan/",
+        "tests/transfer-std/",
+        "docs/transfer-leanin-upload.md",
+        "docs/transfer-leanin-download.md",
+        "docs/transfer-leanin.md",
+        "docs/transfer-plan.md",
+        "docs/transfer-std.md",
+        "README.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Shared transfer/docs paths are owned by the single item; no sibling item is concurrent.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/h1-upload-part-failure",
+      "evidence": [
+        "tests/transfer-plan/run.sh",
+        "packages/transfer-leanin/check/run.sh",
+        "tests/transfer-leanin-upload/run.sh",
+        "tests/transfer-leanin-download/run.sh",
+        "tests/transfer-std/run.sh",
+        "pinned upload-plan and part-failure contracts red/green",
+        "nix develop path:$PWD -c tests/gate/run.sh"
+      ],
+      "commit": "transfer: represent upload plan and part failures losslessly"
     }
   ]
 }
