@@ -103,7 +103,7 @@ share one failure classification.
 | `Pooled.close : Pooled → IO (Option TransportLeanin.Client.Error)` | Drains and closes the client from an unpinned caller, releasing shared origin-pool references; returns its first typed close failure or `none` idempotently. |
 | `Pooled.workerCount : Pooled → Nat` | Number of worker lanes in the pool's executor. |
 | `Pooled.maxConnections : Pooled → Nat` | Configured per-worker HTTP/1.1 connection limit. |
-| `instance : Blob.Transport PooledM` | `buffered` runs `Client.run`; `streaming` opens a stream through `Client.openStream` with the configured protocol preference and body-retention setting. |
+| `instance : Blob.Transport PooledM` | `buffered` runs `Client.run`; `streaming` opens a stream through `Client.openStream` with the configured protocol preference, body-retention, and coalescing settings. |
 
 `Pooled.Config` carries the client's connection, bounds, and lifecycle settings:
 
@@ -117,6 +117,7 @@ share one failure classification.
 | `resolver : LeanIn.Net.Resolver` | `LeanIn.Net.Resolver.default` | Host resolver. |
 | `maxBodyBytes : Nat` | `Http.Wire.defaultMaxBodyBytes` | Whole-response body bound for buffered `Client.run` responses. |
 | `retainBody : Bool` | `false` | Whether a streamed response body is retained. `false` streams non-retaining; `true` retains the body, bounded by the configured stream bound. |
+| `coalesceChunkSize : Option Nat` | `none` | Optional HTTP/2 DATA coalescing target in payload octets, passed unchanged to `StreamOptions.coalesceChunkSize`. `none` (the default) and `some 0` are disabled; a positive value enables upstream coalescing of already-queued consecutive same-stream H2 DATA events. HTTP/1.1 streaming and buffered responses ignore it. |
 | `maxConnections : Nat` | `1` | Most HTTP/1.1 connections one worker opens per destination. |
 | `pendingLimit : Nat` | `64` | Bounded pending queue length per worker and destination. |
 | `drainDeadlineMs : Nat` | `5000` | Finite drain deadline for `Pooled.close`. |
@@ -149,10 +150,14 @@ typed failure rather than blocked.
 response; an over-limit response is refused with the wire's typed `bodyTooLarge limit` rather than
 assembled. `streaming` dispatches through `Client.openStream` with `.streaming` and
 `StreamOptions := { followRedirects := false, maxBodyBytes := some streamingBodyBound,
-retainBody := Pooled.Config.retainBody }`. With the default `retainBody := false` the stream is
-non-retaining;
+retainBody := Pooled.Config.retainBody,
+coalesceChunkSize := Pooled.Config.coalesceChunkSize }`. With the default `retainBody := false`
+the stream is non-retaining;
 with `retainBody := true` the engine retains the response body, bounded by the same configured
-stream bound. The
+stream bound. The configured `coalesceChunkSize` is threaded unchanged into both `retainBody`
+modes; its default `none` is disabled, and upstream treats `none` and `some 0` as disabled and a
+positive value as enabled. Coalescing applies only to HTTP/2 streaming; HTTP/1.1 streaming and
+buffered `Client.run` responses ignore it. The
 response head arrives before any body piece, `next` yields non-empty data pieces and trailer
 sections in wire order and `none` at completion, and `close` cancels the open `StreamHandle` on
 its opening worker lane idempotently. Abandoning a partially read stream closes its carrier; a
@@ -172,12 +177,17 @@ non-retaining streaming (`retainBody := false` and `true`). Explicit `.negotiate
 cleartext h2c prior knowledge on `http`, and on `https` performs one verified TLS handshake
 offering `h2` and `http/1.1`, selecting an HTTP/2 connection for `h2` or the bounded HTTP/1.1 TLS
 pool for `http/1.1` or no ALPN; `.http3` is refused typed before any carrier work. `.http1` is
-the default and supports both non-retaining and retaining streaming. The transport package's own
-loopback checks have no TLS or cleartext HTTP/2 peer, so the adoption boundary here is the pinned
+the default and supports both non-retaining and retaining streaming. `Pooled.Config.coalesceChunkSize`
+opts into upstream HTTP/2 DATA coalescing on streaming responses; it defaults to `none`
+(disabled), `none` and `some 0` remain disabled, and a positive value enables merging of
+already-queued consecutive same-stream H2 DATA events. The transport package's own loopback
+checks have no TLS or cleartext HTTP/2 peer, so the adoption boundary here is the pinned
 upstream `TransportLeanin.Client` contracts; the benchmark harness separately observes cleartext
-`h2c` multi-range non-retaining and `.negotiate` comparison rows plus single-range retaining
-controls against the loopback RustFS fixture (`tests/benchmark/ProtocolLanes.contract.md`), and
-TLS HTTP/2 is exercised only by an external HTTPS endpoint such as the opt-in GCS lane.
+`h2c` multi-range non-retaining, coalescing-on (`h2-nonretaining-coalesce`), and `.negotiate`
+comparison rows plus single-range retaining controls against the loopback RustFS fixture
+(`tests/benchmark/ProtocolLanes.contract.md`), and `docs/benchmark.md` records the paired
+coalescing-off, coalescing-on, and HTTP/1.1 baseline loopback rows (report-only). TLS HTTP/2 is
+exercised only by an external HTTPS endpoint such as the opt-in GCS lane.
 
 ### Typed error mapping
 
@@ -233,17 +243,23 @@ delivery with the default `retainBody := false`, close-on-abandon and carrier re
 lane spread, shared-`OriginPool` reuse, non-retaining large-body streaming under a small buffered
 bound, explicit HTTP/2 non-retaining streaming attempting the h2c connection with an HTTP/1.1
 control, `Pooled.close`
-idempotence and own-lane `.busy` refusal, and buffered over-bound refusal. Cleartext HTTP/2
-single-range downloads for both retention settings are covered by the benchmark harness's `h2c`
-lanes, not by this loopback suite.
+idempotence and own-lane `.busy` refusal, buffered over-bound refusal, and the coalescing-config
+rows (`POOL11`–`POOL16`): `Pooled.Config.coalesceChunkSize` defaults to `none` and accepts
+`some 0` and positive values, and configuring coalescing preserves streaming delivery in both
+`retainBody` modes, close-on-abandon, pre-signalled stop refusal, and explicit HTTP/2 error
+semantics on HTTP/1.1. Cleartext HTTP/2 single-range downloads for both retention settings and
+the actual H2 DATA coalescing on/off observation are covered by the benchmark harness's `h2c`
+lanes (`h2-nonretaining`, `h2-nonretaining-coalesce`, `h2-retaining`), not by this loopback
+suite.
 
 ## Limits
 
 - HTTP/1.1 over `http` and verified `https` (the pooled route defaults to `.http1`); explicit
   HTTP/2 through `Pooled.Config.protocol` serves buffered responses and both retaining and
   non-retaining streaming, and `.negotiate` selects h2c prior knowledge on cleartext or an
-  adaptive `h2`/`http/1.1` handshake on HTTPS. Proxies and compression negotiation are out of
-  scope.
+  adaptive `h2`/`http/1.1` handshake on HTTPS. `Pooled.Config.coalesceChunkSize` applies only to
+  HTTP/2 streaming responses and is ignored on HTTP/1.1 and buffered responses. Proxies and
+  compression negotiation are out of scope.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
 - On the one-shot `LeaninM` route, `Blob.Stream.close` closes the early exchange handle and awaits
