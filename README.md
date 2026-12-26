@@ -138,7 +138,10 @@ the pooled transport selects a worker lane per operation, so neither route needs
 driver or a particular worker. Download takes `(pooled, env, request)` and bounds active ranges to
 `min options.concurrency (max 1 (workerCount * maxConnections))`; multipart upload spawns
 `IO.asTask` part workers that each call `runPooled`. Download range streaming uses
-`Pooled.Config.retainBody` (default `false`); uploads are buffered, so `retainBody` does not
+`Pooled.Config.retainBody` (default `false`); download buffers each active range's stream pieces
+up to an internal 256 KiB bound and writes bounded batches at their range offsets through
+`LeanIn.FS.File`, flushing pending bytes at the threshold and range completion before the commit
+rename. Uploads are buffered, so `retainBody` does not
 affect upload bodies. The transfer checks are part of the repository gate and can also be run
 directly:
 
@@ -226,8 +229,23 @@ the locked loopback RustFS service by default:
 nix develop path:$PWD -c tests/benchmark/run.sh
 ```
 
-The default run is loopback-only and uses no cloud endpoint or ambient credential. `BENCHMARK_*`
-variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes,
+The default run is loopback-only and uses no cloud endpoint or ambient credential. The paired
+comparison compares H1 baseline against H2 non-retaining with coalescing off and on, and pairs
+those rows with pre-batching base-revision rows when `--base <revision>` is supplied:
+
+```bash
+nix develop path:$PWD -c tests/benchmark/paired.sh --base <revision>
+```
+
+Paired `PAIRED` rows report `wall_ms`, `throughput_mib_s`, `peak_rss_kib`, positional write
+counts observed with `strace`, and transport piece counts from an opt-in whole-object streaming
+probe for H1 baseline versus H2 non-retaining with and without coalescing on the current
+batched-download-write tree, plus H1 baseline and H2 non-retaining base rows when `--base` is
+given. They are report-only loopback observations with no threshold and make no TLS/ALPN or
+provider claim; see `docs/benchmark.md` for the paired method, row schema, recorded rows, and
+limitations.
+
+`BENCHMARK_*` variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes,
 directions, and the LeanIn protocol/body-retention/coalescing settings (`BENCHMARK_PROTOCOL`
 default `http1` accepting `http1`, `http2`, or `negotiate`; `BENCHMARK_RETAIN` default `0`
 accepting `0` or `1`; `BENCHMARK_COALESCE_CHUNK_SIZE` unset or `0` disabled, positive integer
