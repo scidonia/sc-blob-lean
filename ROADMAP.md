@@ -90,141 +90,60 @@ Kickoff parameters: collector `dag/v030-h2-coalesce` from
 gate `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up
 front; the version bump and release follow accepted DAG work.
 
+
+## Work DAG: lossless upload failure and multipart plan error
+
+This milestone adds lossless multipart/upload plan error and part-scoped upload failure representation to `Blob.Transfer` and uses it in `Blob.Transfer.Leanin.uploadFile`, removing the lossy `.options` string flattening and dropped part number identified during the earlier upload work. Download, range failure, and single-PUT behavior remain unchanged.
+
+Kickoff parameters: collector `dag/upload-part-failure` from `4b5c863ab0dc8e831193395866ea64a3e74cff46` (v0.6.0); merge method `merge`; default delivery `branch`; CI policy `advisory`; default profile `Standard`, workflow `build-first`; repository gate `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up front.
+
 ```json
 {
   "version": 2,
-  "collector": "dag/v030-h2-coalesce",
-  "base": "b11120f4ce7c23dff3613b3a6c5d1170b33409a9",
+  "collector": "dag/upload-part-failure",
+  "base": "4b5c863ab0dc8e831193395866ea64a3e74cff46",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop path:$PWD -c tests/gate/run.sh",
   "items": [
     {
-      "id": "G1",
-      "title": "Upgrade the transport stack to sc-http-lean v0.30.0",
-      "outcome": "The root package, both transport adapters, transfer packages, examples, and every test package build and pass their existing checks against sc-http-lean v0.30.0 (LeanIn v0.34.1, sc_tls v0.9.0), with every manifest and lockfile resolved to those revisions; the new pin and sc_tls revision are recorded in the pin contract and reader-facing pin statements.",
+      "id": "H1",
+      "title": "Represent upload plan and part failures losslessly",
+      "outcome": "Blob.Transfer exposes typed multipart/upload plan errors and a part-scoped upload failure carrying the failing part identity/range plus the underlying Failure, and LeanIn uploadFile maps S3 multipart plan errors and part failures into those types without lossy .options string flattening or dropped part numbers; existing download, range-failure, and single streaming PUT semantics and suites remain unchanged.",
       "dependsOn": [],
       "ownedPaths": [
-        "lakefile.lean",
-        "lake-manifest.json",
-        "flake.nix",
-        "AGENTS.md",
-        "README.md",
-        "SPIKE.md",
-        "packages/transport-leanin/",
-        "packages/transport-std/",
+        "Blob/Transfer.lean",
+        "Blob/Transfer/Plan.lean",
         "packages/transfer-leanin/",
         "packages/transfer-std/",
-        "examples/azure/lake-manifest.json",
-        "examples/s3/lake-manifest.json",
-        "tests/transport/",
-        "tests/transport-leanin-pooled/",
-        "tests/benchmark/",
-        "tests/transfer-leanin-download/",
         "tests/transfer-leanin-upload/",
+        "tests/transfer-leanin-download/",
+        "tests/transfer-plan/",
         "tests/transfer-std/",
-        "tests/live-leanin/",
-        "tests/live/lake-manifest.json",
-        "tests/azure-auth/lake-manifest.json",
-        "tests/azure/lake-manifest.json",
-        "tests/driver/lake-manifest.json",
-        "tests/provider/lake-manifest.json",
-        "tests/s3-list/lake-manifest.json",
-        "tests/s3-multipart/lake-manifest.json",
-        "tests/s3-object/lake-manifest.json",
-        "tests/s3-smoke/lake-manifest.json"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "Manifests, tests/benchmark/, packages/transport-leanin/, packages/transfer-leanin/, and README.md are shared with G2-G4, all of which depend on G1 and land after it.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/g1-pin-v030",
-      "evidence": [
-        "nix develop path:$PWD -c tests/transport/manifest-pins.sh",
-        "lake-manifest.json and every package/test manifest resolve sc-http-lean v0.30.0 (03b56b41), LeanIn v0.34.1 (8fd028ee), sc_tls v0.9.0 (d6496a88)",
-        "nix develop path:$PWD -c tests/gate/run.sh"
-      ],
-      "commit": "deps: upgrade sc-http-lean to v0.30.0"
-    },
-    {
-      "id": "G2",
-      "title": "Expose H2 DATA coalescing and add coalescing benchmark lanes",
-      "outcome": "Pooled.Config carries an opt-in H2 DATA coalescing setting defaulting to disabled, threads it into TransportLeanin.Client's StreamOptions.coalesceChunkSize, preserves byte totals/non-retaining/retaining/credit/cancel semantics, and the benchmark harness runs explicit H2 coalescing lanes over the public download path with pinned contracts and observed rows.",
-      "dependsOn": ["G1"],
-      "ownedPaths": [
-        "packages/transport-leanin/",
-        "tests/transport-leanin-pooled/",
-        "tests/benchmark/",
-        "docs/benchmark.md",
-        "README.md"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/, tests/benchmark/, docs/benchmark.md, and README.md are shared with G1 (which lands first) and tests/benchmark/docs/README with G4 (which depends on G2).",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/g2-h2-coalesce",
-      "evidence": [
-        "packages/transport-leanin/check",
-        "tests/transport-leanin-pooled/run.sh",
-        "tests/benchmark/protocol-contract.sh",
-        "H2 coalescing on/off loopback rows recorded in docs/benchmark.md",
-        "nix develop path:$PWD -c tests/gate/run.sh"
-      ],
-      "commit": "transport: expose H2 DATA coalescing and benchmark it"
-    },
-    {
-      "id": "G3",
-      "title": "Batch download file writes and amortize per-piece file handoff",
-      "outcome": "LeanIn download buffers received stream pieces per active range and writes them in bounded larger batches (rather than one write per DATA piece), reuses the file execution path without per-piece blocking handoff where possible, preserves exact range/byte accounting, cancellation, cleanup and failure semantics, and the transfer download/upload suites and check executable pass with measured write-count and throughput improvement on the loopback H2 path.",
-      "dependsOn": ["G1"],
-      "ownedPaths": [
-        "packages/transfer-leanin/",
-        "tests/transfer-leanin-download/",
-        "tests/transfer-leanin-upload/",
-        "docs/transfer-leanin-download.md",
         "docs/transfer-leanin-upload.md",
-        "docs/transfer-leanin.md"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "packages/transfer-leanin/ is shared with G1 (which lands first); G3 and G2 edit disjoint package/test/doc paths and may land concurrently after G1.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/g3-write-batching",
-      "evidence": [
-        "packages/transfer-leanin/check",
-        "tests/transfer-leanin-download/run.sh",
-        "tests/transfer-leanin-upload/run.sh",
-        "pinned batching/write-count contracts and measured loopback H2/H1 rows",
-        "nix develop path:$PWD -c tests/gate/run.sh"
-      ],
-      "commit": "transfer: batch download writes and amortize file handoff"
-    },
-    {
-      "id": "G4",
-      "title": "Measure coalescing and write batching against H1 and document results",
-      "outcome": "The benchmark harness compares H1 baseline against H2 non-retaining with and without coalescing and with batched download writes in paired rows, records throughput, peak RSS, piece/write counts and limitations in docs/benchmark.md, keeps the GCS gate lane and existing contracts green, and updates reader-facing claims accordingly.",
-      "dependsOn": ["G2", "G3"],
-      "ownedPaths": [
-        "tests/benchmark/",
-        "docs/benchmark.md",
+        "docs/transfer-leanin-download.md",
+        "docs/transfer-leanin.md",
+        "docs/transfer-plan.md",
+        "docs/transfer-std.md",
         "README.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "tests/benchmark/, docs/benchmark.md, and README.md are shared with G1/G2, both of which land before G4.",
+      "overlapNote": "Shared transfer/docs paths are owned by the single item; no sibling item is concurrent.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/g4-h2-batching-bench",
+      "branch": "wi/h1-upload-part-failure",
       "evidence": [
-        "tests/benchmark/contract.sh, gcs-contract.sh, protocol-contract.sh",
-        "paired H1/H2 coalescing/batching rows recorded in docs/benchmark.md",
+        "tests/transfer-plan/run.sh",
+        "packages/transfer-leanin/check/run.sh",
+        "tests/transfer-leanin-upload/run.sh",
+        "tests/transfer-leanin-download/run.sh",
+        "tests/transfer-std/run.sh",
+        "pinned upload-plan and part-failure contracts red/green",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "tests: benchmark H2 coalescing and batched writes"
+      "commit": "transfer: represent upload plan and part failures losslessly"
     }
   ]
 }
