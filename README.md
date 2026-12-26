@@ -276,7 +276,11 @@ gated comparison exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`,
 `BENCHMARK_GCS_ACCESS_KEY`, and `BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`,
 default `https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, and
 `BENCHMARK_COALESCE_CHUNK_SIZE` (or a named `BENCHMARK_LANE` resolved into protocol, retention,
-and coalescing) forwarded in the clean client environment. The default
+and coalescing) forwarded in the clean client environment. The GCS lane requires
+`BENCHMARK_GCS_BUCKET` to name a pre-existing bucket and never creates it: it checks the bucket
+with a `HEAD` request before timing and fails loudly with a typed
+`bucket preflight failed: bucket '<bucket>' must pre-exist: <reason>` line (and the existing
+typed object-preparation failure for download rows) rather than creating a bucket. The default
 run and the repository gate never contact GCS, and no provider result is claimed unless an
 operator runs the lane and records the observed rows.
 The repository gate runs a small loopback benchmark smoke. See `docs/benchmark.md` for the row
