@@ -162,8 +162,8 @@ those explicit inputs itself.
 
 ## Loopback default
 
-The default lane (and any named lane, which resolves to a protocol and retain setting before the
-same setup) resolves the locked nixpkgs RustFS package
+The default lane (and any named lane, which resolves a protocol, retention, and coalescing
+setting before the same setup) resolves the locked nixpkgs RustFS package
 (`nix shell --inputs-from path:$PWD nixpkgs#rustfs`), compiles `rusage.c`, builds the benchmark
 package, starts RustFS on a free loopback port (`127.0.0.1`) in a temporary volume under
 `.lake/build` with explicit non-production credentials and region, waits for
@@ -491,8 +491,11 @@ version and arguments used. The repository asserts no result for these external 
 The loopback row schema and refusal behavior are checked by `tests/benchmark/contract.sh` (including
 the D7B1 row-schema revision that requires the `coalesce` field and binds `std`/`none`), the GCS
 opt-in refusal path by `tests/benchmark/gcs-contract.sh`, and the protocol/retain/coalescing and
-named lane selector contracts (`PL1`–`PL22`, each pinned red at its own pre-slice revision and
-green on the worktree) by `tests/benchmark/protocol-contract.sh`; the lane scenarios cover
+named lane selector contracts (`PL1`–`PL22`: `PL1`–`PL6` pinned red at
+`0ef6e2e67f9b781c39cfaf623c8a79c2808f3140`, `PL7`–`PL15` at
+`b621add1890946a88ce5932404a923c1b5ad2404`, and `PL16`–`PL22` at
+`08510d76746e532b13625c4868c6be724410ea70`; all green on the worktree) by
+`tests/benchmark/protocol-contract.sh`; the lane scenarios cover
 unknown-lane and conflicting-setting refusals, `h2-nonretaining` geometry refusals and the
 verified credit-lane row, the bounded `h2-retaining` control row and the over-budget 16 MiB
 single-range retaining failure, the cleartext `negotiate` lane against the HTTP/1.1 baseline, and
