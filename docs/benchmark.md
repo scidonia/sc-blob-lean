@@ -40,7 +40,9 @@ and a positive value as enabled, and HTTP/1.1 ignores it.
 Before timing, the program:
 
 - creates the bucket when it is absent, accepting the already-owned/already-exists answers as
-  satisfying the postcondition;
+  satisfying the postcondition, in the default loopback lane and any named loopback lane; the
+  GCS lane instead requires `BENCHMARK_GCS_BUCKET` to name a pre-existing bucket, checks it with a
+  `HEAD` request, and never creates it;
 - writes a deterministic source file (byte at index `i` is `i mod 251`) into the working
   directory and verifies it in fixed 64 KiB chunks;
 - for a `download` row, uploads that source as `benchmark-object.bin` before the timed window so
@@ -87,10 +89,10 @@ BENCHMARK route=<route> mode=<std|leanin> direction=<download|upload> bytes=<n> 
 ## Measurement method
 
 - **Wall time and latency:** `TransferBenchmark.lean` wraps only the transfer call of each
-  iteration in `IO.monoNanosNow`. Bucket creation, source preparation, the pre-upload for a
-  download row, result-field checks, byte verification, and runtime setup stay outside the timed
-  window. `wall_ns` is the sum of the per-iteration durations; latency statistics are computed
-  from those per-iteration durations.
+  iteration in `IO.monoNanosNow`. Bucket creation or the pre-existing-bucket `HEAD` check, source
+  preparation, the pre-upload for a download row, result-field checks, byte verification, and
+  runtime setup stay outside the timed window. `wall_ns` is the sum of the per-iteration
+  durations; latency statistics are computed from those per-iteration durations.
 - **Throughput:** derived from `bytes_total` (configured `bytes × iterations`) over `wall_ns`, in
   MiB/s. It is not measured with an external timer.
 - **CPU and memory:** `tests/benchmark/rusage.c`, compiled by `run.sh` with `cc`, forks and
@@ -123,7 +125,7 @@ are listed below.
 | `BENCHMARK_COALESCE_CHUNK_SIZE` | unset (`none`) | LeanIn HTTP/2 DATA coalescing target passed to `Pooled.Config.coalesceChunkSize`. Unset, empty, or `0` disables coalescing (row `coalesce=none`); a positive integer maps to `some n` (row `coalesce=<n>`); any malformed or negative value is refused before build, server start, or network contact. Ignored by HTTP/1.1 streaming and buffered responses. |
 | `BENCHMARK_LANE` | `default` | Named lane selector. Accepts exactly `default`, `h2-nonretaining`, `h2-nonretaining-coalesce`, `h2-retaining`, or `negotiate`; any other value is refused before build, server start, or network contact. `default` preserves the manual `BENCHMARK_PROTOCOL`/`BENCHMARK_RETAIN`/`BENCHMARK_COALESCE_CHUNK_SIZE` behavior. Non-default lanes require both `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` to be unset and map to `protocol`/`retain`/coalescing: `h2-nonretaining` → `http2`/`0`/none, `h2-nonretaining-coalesce` → `http2`/`0`/positive (`BENCHMARK_COALESCE_CHUNK_SIZE` when positive, else the `65536`-octet default), `h2-retaining` → `http2`/`1`/none, `negotiate` → `negotiate`/`0`/none. The non-coalescing named lanes (`h2-nonretaining`, `h2-retaining`, `negotiate`) refuse a positive `BENCHMARK_COALESCE_CHUNK_SIZE` (unset or `0` is allowed). Both `h2-nonretaining` and `h2-nonretaining-coalesce` require `BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535` and `BENCHMARK_CONCURRENCY > 1`. |
 | `BENCHMARK_GCS` | unset | Set exactly to `1` to select the GCS lane; any other value keeps the loopback lane and ignores GCS-related variables. |
-| `BENCHMARK_GCS_BUCKET` | required with GCS lane | Bucket name for the GCS lane. |
+| `BENCHMARK_GCS_BUCKET` | required with GCS lane | Name of a pre-existing bucket for the GCS lane; the lane never creates it. |
 | `BENCHMARK_GCS_ACCESS_KEY` | required with GCS lane | Access key for the GCS lane; never printed. |
 | `BENCHMARK_GCS_SECRET_KEY` | required with GCS lane | Secret key for the GCS lane; never printed. |
 | `BENCHMARK_GCS_ENDPOINT` | `https://storage.googleapis.com` | Optional GCS endpoint, expected as `http(s)://host[:port]`. |
@@ -156,9 +158,10 @@ explicit `BENCHMARK_*` environment variables (`BENCHMARK_SCHEME`, `BENCHMARK_HOS
 `BENCHMARK_PORT`, `BENCHMARK_REGION`, `BENCHMARK_BUCKET`, `BENCHMARK_ACCESS_KEY`,
 `BENCHMARK_SECRET_KEY`, `BENCHMARK_MODE`, `BENCHMARK_DIRECTION`, `BENCHMARK_PROTOCOL`,
 `BENCHMARK_RETAIN`, `BENCHMARK_COALESCE_CHUNK_SIZE` (normalized to `0` or the positive value),
-`BENCHMARK_WORK_DIR`, and the size variables above). The process reads no ambient AWS or GCS
-endpoint, credential, profile, or project setting; a direct executable invocation must supply
-those explicit inputs itself.
+`BENCHMARK_WORK_DIR`, and the size variables above). The GCS lane additionally passes
+`BENCHMARK_PREEXISTING_BUCKET=1`; other lanes and direct invocations omit it and default to `0`.
+The process reads no ambient AWS or GCS endpoint, credential, profile, or project setting; a
+direct executable invocation must supply those explicit inputs itself.
 
 ## Loopback default
 
@@ -574,11 +577,13 @@ Limitations of these paired rows:
 
 The GCS lane is a manual comparison exercise for a real Google Cloud Storage bucket through its
 S3-compatible XML endpoint; it is never run by the default invocation or the repository gate, and
-this document claims no GCS result unless an operator runs it and records the observed rows.
+this document claims no GCS result unless an operator runs it and records the observed rows. The
+GCS lane does not create the bucket: `BENCHMARK_GCS_BUCKET` must name a bucket that already
+exists.
 
 Select it only with `BENCHMARK_GCS=1` and supply all three required inputs:
 
-- `BENCHMARK_GCS_BUCKET` — target bucket;
+- `BENCHMARK_GCS_BUCKET` — name of a pre-existing target bucket; the lane never creates it;
 - `BENCHMARK_GCS_ACCESS_KEY` — interoperability access key;
 - `BENCHMARK_GCS_SECRET_KEY` — matching secret key.
 
@@ -599,6 +604,15 @@ line naming the missing variable and exits nonzero before compiling, building, r
 starting a server, or making any network contact. A malformed endpoint is refused the same way
 before any build or server step. Values of `BENCHMARK_GCS` other than exactly `1` leave the
 default loopback lane in effect and ignore the GCS variables.
+
+In the GCS lane, `run.sh` passes `BENCHMARK_PREEXISTING_BUCKET=1` to the benchmark process;
+before timing, the process checks the configured bucket with a `HEAD` request and sends no
+create-bucket request (`PUT /<bucket>`). When the bucket is absent or the preflight fails, the
+process exits nonzero with no `BENCHMARK` row and prints a typed failure line
+`FAIL benchmark: bucket preflight failed: bucket '<bucket>' must pre-exist: <reason>` to stderr.
+An object-preparation failure for a download row fails the same way with the typed line
+`FAIL benchmark: preparing download object failed: <reason>`. The loopback lane keeps its
+create-when-absent behavior.
 
 Example invocation shape with explicit operator-provided values (not committed; set values in
 your own environment):
@@ -672,7 +686,10 @@ version and arguments used. The repository asserts no result for these external 
 
 The loopback row schema and refusal behavior are checked by `tests/benchmark/contract.sh` (including
 the D7B1 row-schema revision that requires the `coalesce` field and binds `std`/`none`), the GCS
-opt-in refusal path by `tests/benchmark/gcs-contract.sh`, and the protocol/retain/coalescing and
+opt-in refusal path and pre-created-bucket behavior by `tests/benchmark/gcs-contract.sh` (GCS1–GCS4
+refusals, plus GCS5: a pre-created bucket succeeds with a `HEAD /<bucket>` and no create-bucket
+`PUT /<bucket>`, and GCS6: a missing bucket exits nonzero with the typed pre-existence line and no
+create-bucket request, against a scripted loopback peer), and the protocol/retain/coalescing and
 named lane selector contracts (`PL1`–`PL22`: `PL1`–`PL6` pinned red at
 `0ef6e2e67f9b781c39cfaf623c8a79c2808f3140`, `PL7`–`PL15` at
 `b621add1890946a88ce5932404a923c1b5ad2404`, and `PL16`–`PL22` at

@@ -8,9 +8,11 @@
   ambient AWS or GCS setting and opens no cloud endpoint unless the caller points it there.
 
   Before timing, the program creates its bucket when absent (tolerating an already-owned bucket),
-  writes a deterministic source file into the working directory, and — for a download — uploads
-  that source as the object to read. The timed window wraps only the transfer iteration through
-  the public `Blob.Transfer.Std` or `Blob.Transfer.Leanin` route. Result fields and the transferred
+  or, when `BENCHMARK_PREEXISTING_BUCKET=1` is set, checks that the configured bucket already exists
+  without creating it; it then writes a deterministic source file into the working directory, and —
+  for a download — uploads that source as the object to read. The timed window wraps only the
+  transfer iteration through the public `Blob.Transfer.Std` or `Blob.Transfer.Leanin` route.
+  Result fields and the transferred
   bytes are verified outside the timed window: a download's destination is compared byte-for-byte
   with the source, and an upload's object is read back and compared with the source pattern.
 
@@ -59,6 +61,7 @@ structure BenchmarkConfig where
   direction : String
   protocol : String
   retain : Bool
+  preexistingBucket : Bool
   probePieces : Bool
   coalesceChunkSize : Option Nat
   bytes : Nat
@@ -127,6 +130,11 @@ private def loadConfig : IO BenchmarkConfig := do
   if probeRaw != "0" && probeRaw != "1" then
     throw (IO.userError s!"BENCHMARK_PROBE_PIECES must be 0 or 1, got {reprStr probeRaw}")
   let probePieces := probeRaw == "1"
+  let preexistingRaw ← optionalEnv "BENCHMARK_PREEXISTING_BUCKET" "0"
+  if preexistingRaw != "0" && preexistingRaw != "1" then
+    throw (IO.userError
+      s!"BENCHMARK_PREEXISTING_BUCKET must be 0 or 1, got {reprStr preexistingRaw}")
+  let preexistingBucket := preexistingRaw == "1"
   let coalesceRaw ← optionalNatEnv "BENCHMARK_COALESCE_CHUNK_SIZE"
   let coalesceChunkSize ←
     match coalesceRaw with
@@ -168,8 +176,8 @@ private def loadConfig : IO BenchmarkConfig := do
     throw (IO.userError "BENCHMARK_MAX_ATTEMPTS must be positive")
   pure
     { scheme, host, port, region, bucket, accessKey, secretKey, mode, direction, protocol,
-      retain, probePieces, coalesceChunkSize, bytes, iterations, chunkSize, concurrency, partSize,
-      maxAttempts, multipartThreshold, workDir := System.FilePath.mk workDir }
+      retain, preexistingBucket, probePieces, coalesceChunkSize, bytes, iterations, chunkSize,
+      concurrency, partSize, maxAttempts, multipartThreshold, workDir := System.FilePath.mk workDir }
 
 private def BenchmarkConfig.endpoint (config : BenchmarkConfig) : Blob.S3.Endpoint :=
   { scheme := config.scheme
@@ -502,6 +510,20 @@ private def ensureBucket (config : BenchmarkConfig)
   | .error failure =>
       throw (IO.userError s!"bucket creation failed: {objectFailureText failure}")
 
+/-- Prepare the bucket before any transfer: when the bucket is not pre-existing, create it if
+absent; when it is pre-existing, verify it with a HEAD request and never create it. -/
+private def prepareBucket (config : BenchmarkConfig)
+    (client : Blob.Client Blob.Transport.Std.StdM) : IO Unit := do
+  if config.preexistingBucket then
+    match ← Blob.Transport.Std.runStd {}
+        (Blob.S3.Object.headBucket client config.bucket) with
+    | .ok () => pure ()
+    | .error failure =>
+        throw (IO.userError
+          s!"bucket preflight failed: bucket '{config.bucket}' must pre-exist: {objectFailureText failure}")
+  else
+    ensureBucket config client
+
 private def preuploadForDownload (config : BenchmarkConfig)
     (client : Blob.Client Blob.Transport.Std.StdM) (source : System.FilePath) : IO Unit := do
   match ← Blob.Transport.Std.runStd {}
@@ -643,7 +665,7 @@ private def runPieceProbe (config : BenchmarkConfig) : IO Nat := do
   let source := config.workDir / "source.bin"
   prepareSource config source
   let client := stdClient config
-  ensureBucket config client
+  prepareBucket config client
   preuploadForDownload config client source
   withLeaninRuntime fun _env executor => do
     let pooled ←
@@ -813,7 +835,7 @@ private def runBenchmark (config : BenchmarkConfig) : IO (Array Nat) := do
   prepareSource config source
   let expectedRanges ← expectedDownloadRanges config
   let client := stdClient config
-  ensureBucket config client
+  prepareBucket config client
   if config.direction == "download" then
     preuploadForDownload config client source
     if config.mode == "std" then

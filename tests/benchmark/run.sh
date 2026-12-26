@@ -10,8 +10,9 @@
 #
 # Setting BENCHMARK_GCS=1 selects the explicit GCS lane instead: no loopback server is resolved or
 # started, and the benchmark runs against BENCHMARK_GCS_ENDPOINT (default
-# https://storage.googleapis.com) with region `auto` and only the supplied GCS credentials. Any
-# other value of BENCHMARK_GCS leaves the default loopback lane and ignores GCS-related variables.
+# https://storage.googleapis.com) with region `auto` and only the supplied GCS credentials. The
+# configured bucket must already exist; the lane never creates it. Any other value of
+# BENCHMARK_GCS leaves the default loopback lane and ignores GCS-related variables.
 #
 # Run this from the repository root in the dev shell:
 #   nix develop path:$PWD -c tests/benchmark/run.sh
@@ -560,6 +561,8 @@ for mode in "${mode_list[@]}"; do
       client_env+=("LD_LIBRARY_PATH=$LD_LIBRARY_PATH")
     fi
     if [ "$gcs_lane" -eq 1 ]; then
+      # The GCS bucket is pre-created by the operator and is never created by the benchmark.
+      client_env+=("BENCHMARK_PREEXISTING_BUCKET=1")
       # TLS trust settings are not cloud credentials; forward them so an HTTPS endpoint verifies.
       if [ -n "${SSL_CERT_FILE:-}" ]; then
         client_env+=("SSL_CERT_FILE=$SSL_CERT_FILE")

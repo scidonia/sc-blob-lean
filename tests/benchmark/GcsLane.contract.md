@@ -1,4 +1,4 @@
-# Transfer benchmark GCS opt-in lane contracts (GCS1–GCS4)
+# Transfer benchmark GCS opt-in lane contracts (GCS1–GCS6)
 
 These scenarios state what a repository operator observes at the public boundary of
 `tests/benchmark/run.sh`, invoked from the repository root in the dev shell to select or configure
@@ -65,10 +65,16 @@ its loopback RustFS fixture (temporary volume, non-production credentials, loopb
 by those overrides; it never reaches GCS. Refusal paths exit before any build, server, client, or
 network action.
 
+GCS5 and GCS6 additionally use the scripted loopback HTTP peer `tests/benchmark/gcs-peer.c`,
+compiled by the runner into its temporary directory and started per scenario on `127.0.0.1` on an
+ephemeral port. It logs only `REQUEST <METHOD> <TARGET>` lines, never headers or credentials, and
+is stopped after each scenario. No scenario reaches a real GCS endpoint.
+
 ## Paths and focused command
 
 - Scenario text: `tests/benchmark/GcsLane.contract.md`
 - Scenario runner: `tests/benchmark/gcs-contract.sh`
+- Loopback peer fixture for GCS5/GCS6: `tests/benchmark/gcs-peer.c`
 - Focused command, from the repository root:
   `nix develop path:$PWD -c tests/benchmark/gcs-contract.sh`
 
@@ -155,3 +161,73 @@ network action.
   must not disclose the supplied credential material.
 - **Reachability:** `red` at pre-slice base `4078a900be69747c37c8984693e58117f4accc0b`; base
   observation under "Base revision observation".
+
+## GCS5 — GCS lane does not create the bucket and succeeds against a pre-created bucket
+
+- **Actor:** a repository operator running the transfer benchmark script from the repository root
+  in the dev shell with the GCS lane selected.
+- **Boundary:** `tests/benchmark/run.sh` invocation with `BENCHMARK_GCS=1`,
+  `BENCHMARK_GCS_BUCKET=decoy-bucket`, decoy credentials, and
+  `BENCHMARK_GCS_ENDPOINT=http://127.0.0.1:<port>` pointing at the scripted loopback peer; the
+  peer's request log; the process exit status, stdout rows, and stderr.
+- **Given:** loopback peer in `created` mode serves a pre-existing bucket: `HEAD /decoy-bucket`
+  → `200`, `PUT /decoy-bucket` (create bucket) → `400` with XML
+  `<Error><Code>InvalidArgument</Code><Message>Bucket creation requires a project id</Message></Error>`,
+  `PUT /decoy-bucket/benchmark-object.bin` stores the request body and returns `200`,
+  `GET /decoy-bucket/benchmark-object.bin` returns the stored body with exact `Content-Length`.
+  Bounded overrides
+  `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=131072
+  BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=131072 BENCHMARK_MULTIPART_THRESHOLD=1048576`,
+  `BENCHMARK_MODES=std BENCHMARK_DIRECTIONS=upload`. `BENCHMARK_PREEXISTING_BUCKET` is unset in
+  the runner's environment (run.sh must supply it for the GCS lane itself).
+- **When:** the operator invokes `tests/benchmark/run.sh` once.
+- **Then:**
+  1. exit status is 0;
+  2. stdout contains exactly one `BENCHMARK ` row, with `mode=std`, `direction=upload`,
+     `verified=PASS`, `status=PASS`;
+  3. the peer request log contains `REQUEST HEAD /decoy-bucket` and
+     `REQUEST PUT /decoy-bucket/benchmark-object.bin` (affirmative controls on the same log
+     detector);
+  4. the peer request log contains no line `REQUEST PUT /decoy-bucket` (no create-bucket request);
+  5. neither decoy credential string appears in stdout or stderr.
+- **Why:** the GCS lane must use the operator's pre-created bucket without attempting bucket
+  creation, and must still complete a verified transfer by observing the bucket with `HEAD`.
+- **Reachability:** `red` at pre-slice base `4b5c863ab0dc8e831193395866ea64a3e74cff46`.
+  **Base observation:** base `run.sh` has the GCS opt-in lane (GCS1–GCS4 exist at base) but the
+  base `TransferBenchmark.lean` calls `ensureBucket`/`createBucket` for both lanes and receives no
+  pre-existing-bucket input. Expected pre-fix failure: base sends `PUT /decoy-bucket`, the peer
+  refuses it with `400 InvalidArgument`, the benchmark exits nonzero with
+  `FAIL benchmark: bucket creation failed: service InvalidArgument: Bucket creation requires a project id`,
+  emits no `BENCHMARK` row, and its log contains `REQUEST PUT /decoy-bucket` — assertions 1, 2, 3,
+  and 4 fail at base.
+
+## GCS6 — GCS lane fails loudly with a typed message when the bucket is missing
+
+- **Actor:** a repository operator running the transfer benchmark script from the repository root
+  in the dev shell with the GCS lane selected.
+- **Boundary:** the same `tests/benchmark/run.sh` invocation plus loopback peer request log, exit
+  status, stdout, and stderr.
+- **Given:** loopback peer in `missing` mode: `HEAD /decoy-bucket` → bodyless `404` Not Found
+  (`Content-Length: 0`, no body bytes after the head; a `HEAD` response carries no body);
+  every other request (`PUT /decoy-bucket`, object `PUT`/`GET`) → `200` with an empty body (so a
+  base implementation that creates the bucket proceeds past creation). Same bounded overrides,
+  `BENCHMARK_MODES=std BENCHMARK_DIRECTIONS=upload`, `BENCHMARK_GCS_ENDPOINT=http://127.0.0.1:<port>`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once.
+- **Then:**
+  1. exit status is nonzero;
+  2. stdout contains no `BENCHMARK` row;
+  3. stderr contains the exact line
+     `FAIL benchmark: bucket preflight failed: bucket 'decoy-bucket' must pre-exist: object response decode failure`
+     — the typed pre-existence message derived from the bodyless 404 decode;
+  4. the peer request log contains `REQUEST HEAD /decoy-bucket` and contains no line
+     `REQUEST PUT /decoy-bucket`;
+  5. neither decoy credential string appears in stdout or stderr.
+- **Why:** a missing pre-created bucket must fail loudly with a typed message naming the
+  pre-existence requirement and must not fall back to creating the bucket.
+- **Reachability:** `red` at pre-slice base `4b5c863ab0dc8e831193395866ea64a3e74cff46`.
+  **Base observation:** the boundary exists at base; base sends `PUT /decoy-bucket` (accepted by
+  the peer as `200`), proceeds to object traffic, and never produces the typed pre-existence line.
+  Expected pre-fix failure: assertion 3 fails (typed line absent), and assertion 4 fails (base log
+  contains `REQUEST PUT /decoy-bucket`); base also exits nonzero with no row from object
+  verification failure (`uploaded object carries 0 bytes, expected 262144`), which does not carry
+  the typed line.
