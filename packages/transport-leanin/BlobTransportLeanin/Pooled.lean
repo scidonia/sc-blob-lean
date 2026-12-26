@@ -17,11 +17,13 @@
   never on a lane of the pooled executor, which is refused typed rather than blocked. `buffered`
   dispatches through `Client.run`, so the configured `Pooled.Config.maxBodyBytes` bounds the
   assembled response and the client sends one request with no automatic retry or redirect
-  following. `streaming` dispatches through `Client.openStream` with a `.streaming` request and
-  `StreamOptions.retainBody := Pooled.Config.retainBody`. With the default `retainBody := false`
-  the stream is non-retaining: the response head arrives before any body piece, `next` yields
-  non-empty data pieces and trailer sections in wire order and `none` at completion, and `close`
-  cancels the handle on the opening worker lane, which closes an abandoned carrier and lets a
+  following. `streaming` dispatches through `Client.openStream` with a `.streaming` request,
+  `StreamOptions.retainBody := Pooled.Config.retainBody`, and
+  `StreamOptions.coalesceChunkSize := Pooled.Config.coalesceChunkSize`. With the default
+  `retainBody := false` the stream is non-retaining: the response head arrives before any body
+  piece, `next` yields non-empty data pieces and trailer sections in wire order and `none` at
+  completion, and `close` cancels the handle on the opening worker lane, which closes an
+  abandoned carrier and lets a
   normally drained stream return its carrier to its pool for reuse. With `retainBody := true` the
   engine retains the response body, and the configured stream bound bounds the retained body.
 
@@ -179,7 +181,10 @@ namespace Pooled
 protocol preference defaults to HTTP/1.1. `maxBodyBytes` bounds buffered `Client.run` responses;
 streaming uses a separate practical counting cap because the non-retaining policy counts delivered
   octets. `retainBody` defaults to `false`, so streaming is non-retaining; `true` makes the engine
-  retain the response body, bounded by the configured stream bound. `maxConnections` is the
+  retain the response body, bounded by the configured stream bound. `coalesceChunkSize` opts into
+  HTTP/2 DATA coalescing and is passed unchanged to
+  `Http.Session.StreamOptions.coalesceChunkSize`; the default `none` is disabled, and upstream
+  treats `none` and `some 0` as disabled and a positive value as enabled. `maxConnections` is the
   per-worker HTTP/1.1 connection limit, `pendingLimit` bounds each worker and destination's pending
   queue, and `drainDeadlineMs` bounds `Pooled.close`'s drain. `pool` is an optional caller-owned shared
 `OriginPool`; its executor and lifetime must match. -/
@@ -202,6 +207,10 @@ structure Config where
   /-- Whether the engine retains a streamed response body. `false` (the default) streams without
   retaining; `true` retains the body, bounded by the configured stream bound. -/
   retainBody : Bool := false
+  /-- Optional HTTP/2 DATA coalescing target in payload octets, passed unchanged to
+  `Http.Session.StreamOptions.coalesceChunkSize`. The default `none` is disabled; upstream treats
+  `none` and `some 0` as disabled and a positive value as enabled. -/
+  coalesceChunkSize : Option Nat := none
   /-- The most HTTP/1.1 connections one worker opens per destination. -/
   maxConnections : Nat := 1
   /-- The bounded pending queue length per worker and destination. -/
@@ -492,7 +501,7 @@ a stop that fires after the handle exists cancels it on its owner lane and repor
 or non-head event the handle is cancelled best-effort. -/
 private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
     (client : TransportLeanin.Client.Client) (request : Http.Request)
-    (stop : LeanIn.Task.Task Unit) (retainBody : Bool) :
+    (stop : LeanIn.Task.Task Unit) (retainBody : Bool) (coalesceChunkSize : Option Nat) :
     LeanIn.Task.Async
       (Except TransportError
         (TransportLeanin.Client.StreamHandle × Http.StreamResponse)) := do
@@ -502,7 +511,8 @@ private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker 
     let options : Http.Session.StreamOptions :=
       { followRedirects := false
         maxBodyBytes := some streamingBodyBound
-        retainBody := retainBody }
+        retainBody := retainBody
+        coalesceChunkSize := coalesceChunkSize }
     match ← TransportLeanin.Client.Client.openStream client request .streaming options with
     | .error failure => pure (.error (streamPolicyErrorOf failure))
     | .ok handle =>
@@ -629,7 +639,7 @@ private def streamingPooled (pooled : Pooled) (request : Http.Request) :
               let worker ← chooseWorker impl
               match ← runLaneIO e worker
                   (openStreaming e worker impl.client request controls.stop
-                    impl.config.retainBody) with
+                    impl.config.retainBody impl.config.coalesceChunkSize) with
               | .error _ =>
                   pure (.error
                     (.failed "the pooled transport worker lane refused or failed the stream open"))
