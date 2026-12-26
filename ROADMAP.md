@@ -41,6 +41,9 @@ As of the completed sc-http-lean v0.30.0 H2 coalescing and batched-write milesto
   `packages/transport-leanin` and `packages/transfer-leanin`.
 - LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
   multipart upload from file (`BlobTransferLeanin.Upload`), each with loopback contract suites.
+- Lossless upload plan and part failure representation (`Blob.Transfer.UploadPlanError`,
+  `Blob.Transfer.PartFailure`, `Failure.uploadPlan`, `Failure.part`) carried through
+  `BlobTransferLeanin.uploadFile`.
 - Reproducible transfer benchmark harness (loopback S3 default, opt-in GCS lane) under
   `tests/benchmark/` and comparison controls documented in `docs/benchmark.md`.
 
