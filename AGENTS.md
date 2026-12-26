@@ -88,9 +88,10 @@ transport's default pinned TCP client is owner-affine: callers open one
 through `LeanIn.Runtime.runOn` on the same executor. The blob adapters carry HTTP/1.1 by default;
 `TransportStd.Config` and `TransportLeanin.Config` carry a defaulted `protocol := .negotiate`
 preference for the exchange routes, while the pooled LeanIn `BlobTransportLeanin.Pooled.Config`
-selects the multi-worker `TransportLeanin.Client` protocol (`.http1` default) and response-body
+selects the multi-worker `TransportLeanin.Client` protocol (`.http1` default), response-body
 retention (`retainBody` defaults to `false`, non-retaining streaming; `true` retains the body,
-bounded by the configured stream bound). On that pooled client route, explicit `.http2` serves
+bounded by the configured stream bound), and opt-in HTTP/2 DATA coalescing (`coalesceChunkSize`
+defaults to `none`, disabled). On that pooled client route, explicit `.http2` serves
 buffered responses and both retaining and non-retaining streaming; `.negotiate` selects h2c prior
 knowledge on cleartext and an adaptive verified TLS handshake offering `h2` and `http/1.1` on
 HTTPS.

@@ -259,10 +259,13 @@ Current limits:
   declared.
 - **HTTP/1.1 default and configurable retention.** Range bodies use the pooled LeanIn route's
   `.streaming` with `StreamOptions.retainBody := Pooled.Config.retainBody`, which defaults to
-  `false`, across the executor's worker lanes, capped by `Pooled.workerCount *
+  `false`, and `StreamOptions.coalesceChunkSize := Pooled.Config.coalesceChunkSize`, which
+  defaults to `none` (disabled), across the executor's worker lanes, capped by `Pooled.workerCount *
   Pooled.maxConnections`; the default `Pooled.Config.protocol` is `.http1`, so the default is
   non-retaining HTTP/1.1 streaming. Setting `Pooled.Config.retainBody := true` retains each range
-  response body; explicit `.http2` serves both retaining and non-retaining streaming.
+  response body; explicit `.http2` serves both retaining and non-retaining streaming. Setting
+  `Pooled.Config.coalesceChunkSize := some n` opts into HTTP/2 DATA coalescing up to `n` octets
+  before delivery; HTTP/1.1 streaming ignores it.
   `.negotiate` selects cleartext h2c on `http` and TLS ALPN negotiation on `https`; HTTP/1.1
   remains the default.
 - **Stop preemption limits.** Caller `Controls.stop` is honored before dispatch and for streaming

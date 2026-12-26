@@ -5,10 +5,11 @@ helpers over LeanIn's asynchronous filesystem surface (`LeanIn.FS.File` and
 `LeanIn.FS.Namespace`), plus the file-backed download and upload routes. The Common helpers reuse
 the root package's `Blob.Transfer` failure and options model and add no transport, pool, clock,
 thread, or orchestration of their own; the `Download` submodule adds parallel ranged download over
-the pooled LeanIn transport (whose default `Pooled.Config.protocol` preference is `.http1` and
-whose `Pooled.Config.retainBody` defaults to `false`), and the `Upload` submodule adds the
-file-backed upload route over the same transport. Uploads are buffered, so `retainBody` affects
-download range streaming only.
+the pooled LeanIn transport (whose default `Pooled.Config.protocol` preference is `.http1`,
+`Pooled.Config.retainBody` defaults to `false`, and `Pooled.Config.coalesceChunkSize` defaults to
+`none`, disabled), and the `Upload` submodule adds the file-backed upload route over the same
+transport. Uploads are buffered, so `retainBody` and `coalesceChunkSize` affect download range
+streaming only.
 
 ## Import and namespace
 

@@ -5,9 +5,10 @@ The shared file-transfer foundation over LeanIn's asynchronous filesystem surfac
 `Blob.Transfer` failure and options model and add no transport, pool, clock, or orchestration of
 their own; the `Download` submodule adds parallel ranged download over the pooled LeanIn transport
 (whose default protocol preference is HTTP/1.1) and the `Upload` submodule adds the file-backed
-upload route over the same transport. `Pooled.Config` configures the protocol preference and body
-retention; download range streaming uses `Pooled.Config.retainBody` (default `false`), while
-uploads are buffered and unaffected by `retainBody`.
+upload route over the same transport. `Pooled.Config` configures the protocol preference, body
+retention, and HTTP/2 DATA coalescing; download range streaming uses `Pooled.Config.retainBody`
+(default `false`) and `Pooled.Config.coalesceChunkSize` (default `none`, disabled), while uploads
+are buffered and unaffected by those options.
 
 ## Import
 

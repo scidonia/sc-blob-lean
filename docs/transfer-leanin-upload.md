@@ -5,8 +5,8 @@ package, in namespace `Blob.Transfer.Leanin`. It uploads a local file at a strin
 pooled LeanIn transport (`Blob.Transport.Leanin.PooledM`), whose default `Pooled.Config.protocol`
 preference is `.http1`, choosing between a single streaming `PUT` and a multipart upload from a
 declared plan, and streams each part's bytes positionally from one `LeanIn.FS.File` handle through
-a bounded-chunk `Http.BodySource`. Uploads are buffered, so `Pooled.Config.retainBody` does not
-affect upload bodies.
+a bounded-chunk `Http.BodySource`. Uploads are buffered, so `Pooled.Config.retainBody` and
+`Pooled.Config.coalesceChunkSize` do not affect upload bodies.
 
 ## Import and namespace
 

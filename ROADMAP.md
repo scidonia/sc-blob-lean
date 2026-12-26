@@ -18,7 +18,7 @@ precondition pair is refused rather than silently ignored.
 
 ## Current surface
 
-As of the completed sc-http-lean v0.29.0 H2 and negotiation milestone (`v0.5.0`):
+As of the completed sc-http-lean v0.30.0 H2 coalescing and batched-write milestone (`v0.6.0`):
 
 - Bucket listing, object listing with prefix and continuation, object get/head/put/delete.
 - Multipart uploads with a contiguous part plan.
@@ -35,7 +35,8 @@ As of the completed sc-http-lean v0.29.0 H2 and negotiation milestone (`v0.5.0`)
 - Multi-worker LeanIn streaming transport over `TransportLeanin.Client` with defaulted
   `Pooled.Config.protocol` (HTTP/1.1 default; explicit HTTP/2 serves both retaining and
   non-retaining streaming; `.negotiate` selects cleartext h2c on `http` and TLS ALPN on
-  `https`), defaulted `retainBody := false`, and optional shared `OriginPool`, plus the
+  `https`), defaulted `retainBody := false`, opt-in `coalesceChunkSize` for HTTP/2 DATA
+  coalescing (default `none`, disabled), and optional shared `OriginPool`, plus the
   `BlobTransferLeanin` file-transfer foundation over `LeanIn.FS.File` in
   `packages/transport-leanin` and `packages/transfer-leanin`.
 - LeanIn parallel range download to file (`BlobTransferLeanin.Download`) and concurrent
@@ -48,20 +49,20 @@ batches and conditional delete are out of scope.
 
 ## Dependency pins
 
-- `sc-http-lean` `v0.28.0`, annotated tag object
-  `d686161ad1564aa7f8488767d2a46011c7b78417`, peeled commit
-  `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, with LeanIn `v0.34.0` (commit
-  `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`) and `sc_tls` `v0.8.0` (commit
-  `766d720d0cc55416b634772b192f807265c2e6c2`).
+- `sc-http-lean` `v0.30.0`, annotated tag object
+  `01b9ff80e9dc85755c6ed035df37d6139c906bf0`, peeled commit
+  `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, with LeanIn `v0.34.1` (commit
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`) and `sc_tls` `v0.9.0` (annotated tag object
+  `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, commit
+  `d6496a88f9a08288b9fb418a40144095175deb86`).
 - `sc-crypto-ffi` `v0.1.0`, commit `1183ccc29997213aeccc631367b389e5e61ec031`; SHA-256 comes
   from OpenSSL through that package, while HMAC-SHA256, hex, and base64 are Lean.
 - `lexpat` at commit `5f9a8fb9b622670c67392866a3089c26f16edf3c`; XML parsing and the multipart
   completion writer use that library.
 
-The current work DAG moves the transport stack to this v0.28.0 pin, adopts the multi-worker
-non-retaining `TransportLeanin.Client` streaming route that resolves `sc-http-lean` #237, and
-adds configurable response retention and protocol benchmark lanes (`BENCHMARK_PROTOCOL` and
-`BENCHMARK_RETAIN`).
+The transport stack is at the `v0.30.0` pin, with multi-worker non-retaining `TransportLeanin.Client`
+streaming, configurable response retention and protocol selection, opt-in HTTP/2 DATA coalescing,
+batched LeanIn download writes, and paired H1/H2 coalescing and batching benchmark rows.
 
 ## Verification
 
