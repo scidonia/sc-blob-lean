@@ -21,6 +21,19 @@ timing fields are constrained only by structural and positive relations.
 The script boundary `tests/benchmark/run.sh` and any benchmark row producer are a new surface at
 base revision `9ddf794f4ba85c74042482132b5d76b9d3bf7a41`.
 
+At base revision `08510d76746e532b13625c4868c6be724410ea70` the boundary exists and already emits
+verified rows with `protocol=` and `retain=` fields, but has no `coalesce` row field and ignores
+`BENCHMARK_COALESCE_CHUNK_SIZE`: base `run.sh:402-405` requires no `coalesce` field, base
+`TransferBenchmark.lean:688` emits a row ending
+`verified=PASS status=PASS protocol={rowProtocol} retain={rowRetain}`, and
+`git grep -n -E 'COALESCE|coalesce' 08510d76746e532b13625c4868c6be724410ea70 -- tests/benchmark`
+exits 1 with no matches. Detector controls at the same revision:
+`git grep -n -E 'BENCHMARK_PROTOCOL|BENCHMARK_RETAIN|retain=' 08510d76746e532b13625c4868c6be724410ea70 -- tests/benchmark/run.sh`
+exits 0 with matches at `run.sh:29-30,132-133,433-436`. At that base `D7B1` exits 0 with four
+rows lacking `coalesce`; `fields_present` fails reporting `missing: coalesce` and
+`coalesce_bind` fails with observed empty expected `std` (std rows) or `none` (leanin rows), so
+this is changed behavior with an assertion red at the existing boundary, not a vacuous pass.
+
 Absence evidence on the repository tree and path detectors:
 
 ```
@@ -56,7 +69,9 @@ No separate fixture file is used. The controlled local service is the locked nix
 started by `tests/benchmark/run.sh` on `127.0.0.1` in a fresh temporary volume with explicit
 non-production credentials and region and clean server/client environments. The scenarios supply
 small `BENCHMARK_*` overrides through the invocation environment; source and destination files are
-real temporary files under the script's artifact directory.
+real temporary files under the script's artifact directory. `D7B1` and `D7B2` clear inherited
+`BENCHMARK_COALESCE_CHUNK_SIZE` with `env -u` before applying scenario-specific variables so the
+manual coalescing setting is unset for both.
 
 ## Paths and focused command
 
@@ -77,7 +92,8 @@ real temporary files under the script's artifact directory.
 - **Given:** the dev shell with decoy ambient AWS/GCS variables set to non-cloud values
   `AWS_ACCESS_KEY_ID=decoy-aws-access-key`, `AWS_SECRET_ACCESS_KEY=decoy-aws-secret-key`,
   `AWS_ENDPOINT_URL=http://127.0.0.1:1`, `GCS_BUCKET=decoy-gcs-bucket`,
-  `GOOGLE_CLOUD_PROJECT=decoy-google-project`, and small overrides
+  `GOOGLE_CLOUD_PROJECT=decoy-google-project`, with `BENCHMARK_COALESCE_CHUNK_SIZE` unset
+  (`env -u`), and small overrides
   `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=131072
   BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=131072 BENCHMARK_MULTIPART_THRESHOLD=1048576`;
   default modes and directions (`std,leanin` and `download,upload`).
@@ -91,13 +107,15 @@ real temporary files under the script's artifact directory.
      `BENCHMARK` marker has the form `key=value`, no field key repeats, and all of `route`, `mode`,
      `direction`, `bytes`, `iterations`, `bytes_total`, `wall_ns`, `wall_ms`, `throughput_mib_s`,
      `latency_min_ms`, `latency_median_ms`, `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`,
-     `peak_rss_kib`, `verified`, and `status` are present with nonempty values.
+     `peak_rss_kib`, `verified`, `status`, and `coalesce` are present with nonempty values.
   4. Each row's `mode` binds to the row key's mode and its `direction` binds to the row key's
      direction; its `route` binds to the expected public route for that pair:
      - `std/download` → `Blob.Transfer.Std.downloadObjectToFile`
      - `std/upload` → `Blob.Transfer.Std.uploadFileToObject`
      - `leanin/download` → `Blob.Transfer.Leanin.download`
      - `leanin/upload` → `Blob.Transfer.Leanin.uploadFile`
+     Each `std/*` row's `coalesce` field is exactly `std`; each `leanin/*` row's `coalesce`
+     field is exactly `none` (coalescing unset in the invocation).
   5. Each row's numeric fields satisfy the configured and structural relations: `bytes = 262144`,
      `iterations = 1`, and `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive
      integer; `wall_ms` and `throughput_mib_s` are positive finite decimals (plain decimal notation,
@@ -112,7 +130,10 @@ real temporary files under the script's artifact directory.
 - **Why:** the loopback default must produce one verified, correctly attributed structured row per
   public transfer route with complete metrics, while isolating the loopback run from ambient cloud
   settings.
-- **Reachability:** `new surface`; absent boundary recorded under "Base revision observation".
+- **Reachability:** `new surface` for the baseline row-schema boundary recorded under "Base
+  revision observation"; at base revision `08510d76746e532b13625c4868c6be724410ea70` the
+  boundary exists and the coalesce row field is changed behavior with the assertion red recorded
+  above.
 
 ### D7B2 — Invalid benchmark configuration is refused before any benchmark row
 
@@ -120,7 +141,8 @@ real temporary files under the script's artifact directory.
   root in the dev shell.
 - **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root in the dev shell,
   its exit status, stdout, and failure output.
-- **Given:** the dev shell and `BENCHMARK_MODES=bogus`.
+- **Given:** the dev shell, `BENCHMARK_MODES=bogus`, and `BENCHMARK_COALESCE_CHUNK_SIZE` unset
+  (`env -u`).
 - **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
 - **Then:**
   1. The process exits nonzero.

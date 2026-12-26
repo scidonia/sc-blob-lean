@@ -59,6 +59,7 @@ structure BenchmarkConfig where
   direction : String
   protocol : String
   retain : Bool
+  coalesceChunkSize : Option Nat
   bytes : Nat
   iterations : Nat
   chunkSize : Nat
@@ -102,6 +103,13 @@ private def optionalPort (name : String) : IO (Option Nat) := do
       else some <$> parseNat name value
   | none => pure none
 
+private def optionalNatEnv (name : String) : IO (Option Nat) := do
+  match ← IO.getEnv name with
+  | some value =>
+      if value.trimAscii.toString.isEmpty then pure none
+      else some <$> parseNat name value
+  | none => pure none
+
 private def loadConfig : IO BenchmarkConfig := do
   let scheme ← optionalEnv "BENCHMARK_SCHEME" "http"
   let host ← requiredEnv "BENCHMARK_HOST"
@@ -114,6 +122,12 @@ private def loadConfig : IO BenchmarkConfig := do
   let direction ← requiredEnv "BENCHMARK_DIRECTION"
   let protocol ← optionalEnv "BENCHMARK_PROTOCOL" "http1"
   let retainRaw ← optionalEnv "BENCHMARK_RETAIN" "0"
+  let coalesceRaw ← optionalNatEnv "BENCHMARK_COALESCE_CHUNK_SIZE"
+  let coalesceChunkSize ←
+    match coalesceRaw with
+    | some value =>
+        if value == 0 then pure none else pure (some value)
+    | none => pure none
   let bytes ← natEnv "BENCHMARK_BYTES" 16777216
   let iterations ← natEnv "BENCHMARK_ITERATIONS" 3
   let chunkSize ← natEnv "BENCHMARK_CHUNK_SIZE" 8388608
@@ -146,7 +160,7 @@ private def loadConfig : IO BenchmarkConfig := do
     throw (IO.userError "BENCHMARK_MAX_ATTEMPTS must be positive")
   pure
     { scheme, host, port, region, bucket, accessKey, secretKey, mode, direction, protocol,
-      retain, bytes, iterations, chunkSize, concurrency, partSize, maxAttempts,
+      retain, coalesceChunkSize, bytes, iterations, chunkSize, concurrency, partSize, maxAttempts,
       multipartThreshold, workDir := System.FilePath.mk workDir }
 
 private def BenchmarkConfig.endpoint (config : BenchmarkConfig) : Blob.S3.Endpoint :=
@@ -397,13 +411,14 @@ private def protocolPreference (protocol : String) : Http.Protocol.Preference :=
   | _ => .http1
 
 /-- The pooled LeanIn transport configuration for the benchmark: the selected protocol
-preference, the configured body-retention setting, and the benchmark's configured concurrency as
-the per-worker HTTP/1.1 connection limit, so download range capacity and multipart part
-concurrency keep their configured breadth under the per-worker connection cap. -/
+preference, the configured body-retention and HTTP/2 DATA coalescing settings, and the benchmark's
+configured concurrency as the per-worker HTTP/1.1 connection limit, so download range capacity and
+multipart part concurrency keep their configured breadth under the per-worker connection cap. -/
 private def leaninPoolConfig (config : BenchmarkConfig) :
     Blob.Transport.Leanin.Pooled.Config :=
   { protocol := protocolPreference config.protocol
     retainBody := config.retain
+    coalesceChunkSize := config.coalesceChunkSize
     connectTimeout := Std.Time.Millisecond.Offset.ofNat 5000
     maxConnections := config.concurrency }
 
@@ -684,8 +699,14 @@ private def buildRow (config : BenchmarkConfig) (times : Array Nat) : IO String 
     if config.mode == "std" then "std"
     else if config.retain then "true"
     else "false"
+  let rowCoalesce :=
+    if config.mode == "std" then "std"
+    else
+      match config.coalesceChunkSize with
+      | some size => toString size
+      | none => "none"
   pure
-    s!"BENCHMARK route={routeName config} mode={config.mode} direction={config.direction} bytes={config.bytes} iterations={config.iterations} bytes_total={bytesTotal} wall_ns={wallNs} wall_ms={msOfNs wallNs} throughput_mib_s={throughput} latency_min_ms={msOfNs minNs} latency_median_ms={msOfNs medianNs} latency_max_ms={msOfNs maxNs} cpu_user_ms=@CPU_USER_MS@ cpu_sys_ms=@CPU_SYS_MS@ peak_rss_kib=@PEAK_RSS_KIB@ verified=PASS status=PASS protocol={rowProtocol} retain={rowRetain}"
+    s!"BENCHMARK route={routeName config} mode={config.mode} direction={config.direction} bytes={config.bytes} iterations={config.iterations} bytes_total={bytesTotal} wall_ns={wallNs} wall_ms={msOfNs wallNs} throughput_mib_s={throughput} latency_min_ms={msOfNs minNs} latency_median_ms={msOfNs medianNs} latency_max_ms={msOfNs maxNs} cpu_user_ms=@CPU_USER_MS@ cpu_sys_ms=@CPU_SYS_MS@ peak_rss_kib=@PEAK_RSS_KIB@ verified=PASS status=PASS protocol={rowProtocol} retain={rowRetain} coalesce={rowCoalesce}"
 
 private def runBenchmark (config : BenchmarkConfig) : IO (Array Nat) := do
   IO.FS.createDirAll config.workDir
