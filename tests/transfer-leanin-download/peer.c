@@ -30,6 +30,8 @@
  *   dl5-head-404      HEAD 404 with Content-Length 0 and no body.
  *   dl5-head-gate     HEAD response head held until RELEASE <acceptId>, then 200 CL 8 ETag.
  *   dl5-gate          object "abcdefgh"; GET 206 head immediate, body held until RELEASE.
+ *   dl7-short         GET 206 chunked Content-Range bytes 0-7/8 with 4-byte chunk "abcd";
+ *                     body ends before the requested length.
  */
 
 #include <arpa/inet.h>
@@ -500,6 +502,10 @@ static int handle_request(int fd, const Head *head) {
   }
   if (strcmp(head->method, "GET") != 0) {
     return send_buffered(fd, 405, "Method Not Allowed", NULL, "0", NULL, NULL, 0);
+  }
+
+  if (strcmp(mode, "dl7-short") == 0) {
+    return send_chunked(fd, 206, "Partial Content", "bytes 0-7/8", "abcd", 4);
   }
 
   int start = 0;
