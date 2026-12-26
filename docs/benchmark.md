@@ -20,7 +20,7 @@ no production code or provider path.
 | --- | --- | --- | --- |
 | `std` | `download` | `Blob.Transfer.Std.downloadObjectToFile` | One `HEAD` to read `Content-Length`, range planning with `DownloadOptions.chunkSize`, sequential ranged `GET` requests in ascending order, streaming to `<destination><temporarySuffix>`, then rename on commit. `DownloadOptions.concurrency` is validated but the Std mode stays sequential. |
 | `std` | `upload` | `Blob.Transfer.Std.uploadFileToObject` | One streaming `PUT` with the file's exact `Content-Length`, file-backed `Http.BodySource` reading 64 KiB pieces, and `UNSIGNED-PAYLOAD` signing. `UploadOptions` is validated but part size, concurrency, attempts, and multipart threshold do not change the single `PUT`. |
-| `leanin` | `download` | `Blob.Transfer.Leanin.download` | Parallel ranged `GET` requests over the pooled multi-worker LeanIn transport (HTTP/1.1 by default; `BENCHMARK_PROTOCOL` selects the `Pooled.Config.protocol` preference, `BENCHMARK_RETAIN` selects `Pooled.Config.retainBody`, `BENCHMARK_COALESCE_CHUNK_SIZE` selects `Pooled.Config.coalesceChunkSize`, and `BENCHMARK_LANE` selects a named lane that resolves the protocol, retention, and coalescing settings), writing each piece at its range offset through `LeanIn.FS.File`, closing, and renaming the temporary destination on commit. `DownloadOptions.concurrency` bounds ranges in flight. |
+| `leanin` | `download` | `Blob.Transfer.Leanin.download` | Parallel ranged `GET` requests over the pooled multi-worker LeanIn transport (HTTP/1.1 by default; `BENCHMARK_PROTOCOL` selects the `Pooled.Config.protocol` preference, `BENCHMARK_RETAIN` selects `Pooled.Config.retainBody`, `BENCHMARK_COALESCE_CHUNK_SIZE` selects `Pooled.Config.coalesceChunkSize`, and `BENCHMARK_LANE` selects a named lane that resolves the protocol, retention, and coalescing settings), buffering each active range's received pieces up to an internal 256 KiB (`262144`-byte) threshold and writing bounded batches at their range offsets through `LeanIn.FS.File` (`Common.writeAllAt`), flushing pending bytes at the threshold and when each range completes, then closing and renaming the temporary destination on commit; see `docs/transfer-leanin-download.md` for the binding behavior. `DownloadOptions.concurrency` bounds ranges in flight. |
 | `leanin` | `upload` | `Blob.Transfer.Leanin.uploadFile` | `planUpload` chooses a single streaming `PUT` when the file length is at or below `UploadOptions.multipartThreshold`, otherwise a concurrent multipart upload with parts bounded by `partSize`, `concurrency`, and `maxAttempts` (retries for retryable part failures, `CompleteMultipartUpload` in part order, abort on failure). The multipart route runs over the pooled multi-worker LeanIn transport: operations choose a worker lane round-robin and upload part workers are unpinned tasks that call `runPooled`, so no owner-thread driver or particular worker is required. Uploads are buffered, so `Pooled.Config.retainBody` and `Pooled.Config.coalesceChunkSize` affect download streaming only. |
 
 Each benchmark invocation runs exactly one `mode × direction` combination in one process, so the
@@ -203,6 +203,113 @@ finite nonnegative decimals, nonnegative finite CPU decimals, and `peak_rss_kib`
 integer. It asserts **no** minimum throughput, maximum latency, or other timing threshold, so host
 speed does not make the structural run fail. A missing row, malformed row, nonzero process exit,
 or server failure fails the script.
+
+## Paired comparison
+
+`tests/benchmark/paired.sh` compares the H1 baseline and the H2 non-retaining lanes with and
+without coalescing on the current tree, and optionally pairs those rows with a supplied base
+revision's H1 and H2 non-retaining rows, all in one loopback RustFS session:
+
+```bash
+nix develop path:$PWD -c tests/benchmark/paired.sh
+nix develop path:$PWD -c tests/benchmark/paired.sh --base <revision>
+```
+
+Without `--base` the script runs three current-tree lanes: `h1-baseline` (`protocol=http1`,
+`retain=false`, `coalesce=none`), `h2-nonretaining` (`protocol=http2`, `retain=false`,
+`coalesce=none`), and `h2-nonretaining-coalesce` (`protocol=http2`, `retain=false`,
+`coalesce=<target>` where the target is `BENCHMARK_COALESCE_CHUNK_SIZE` when positive and `65536`
+otherwise). With `--base <revision>` it also extracts that commit with `git archive` into an
+isolated temporary tree, reuses local pinned dependency checkouts from
+`tests/benchmark/.lake/packages` (or a package-local cache; warns when absent), builds that
+tree's `blob-transfer-benchmark`, and runs its `h1-baseline` and `h2-nonretaining` lanes against
+the same server. Base harnesses predate the coalescing setting and the piece probe, so base rows
+cover only those two lanes and carry `pieces=unavailable`. The script validates its own rows and
+exits nonzero on any mismatch or refusal; child `BENCHMARK` and `PIECES` output is captured and
+only validated `PAIRED` rows reach stdout.
+
+### Configuration and refusals
+
+The configuration overrides and defaults are:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `BENCHMARK_BYTES` | `16777216` | Bytes transferred per iteration. Must be a positive integer. |
+| `BENCHMARK_ITERATIONS` | `3` | Timed iterations for the untraced plain row. Must be a positive integer. |
+| `BENCHMARK_CHUNK_SIZE` | `8388608` | Download range chunk size. Must be a positive integer. |
+| `BENCHMARK_CONCURRENCY` | `4` | Download range concurrency and pooled transport connection cap. Must be a positive integer. |
+| `BENCHMARK_PART_SIZE` | `8388608` | Pre-upload multipart part size. Must be a positive integer. |
+| `BENCHMARK_MAX_ATTEMPTS` | `3` | Pre-upload multipart attempts. Must be a positive integer. |
+| `BENCHMARK_MULTIPART_THRESHOLD` | `4194304` | Pre-upload single-`PUT` threshold. Must be a positive integer. |
+| `BENCHMARK_COALESCE_CHUNK_SIZE` | unset (`65536` target) | Coalescing target for `h2-nonretaining-coalesce`. Unset, empty, or `0` uses `65536`; a positive integer selects that target; malformed or negative values are refused. |
+
+Arguments and geometry are validated before any `strace` resolution, RustFS resolution, build,
+server start, or row. `--base` must resolve to a commit. Invalid inputs are refused with these
+exact lines and a nonzero exit, with no `PAIRED` or `BENCHMARK` row:
+
+```text
+FAIL paired config argument reason=unknown argument '<arg>'
+FAIL paired config --base reason=--base requires a revision
+FAIL paired config --base reason=revision '<value>' does not resolve to a commit
+FAIL paired config.<NAME> reason=<NAME> must be a positive integer, got '<value>'
+FAIL paired config.geometry reason=BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1 are required, got bytes=<bytes> chunk=<chunk> concurrency=<concurrency>
+FAIL paired tool.strace reason=strace could not be resolved from PATH or /run/current-system/sw/bin/strace
+```
+
+`strace` is resolved from `PATH` or `/run/current-system/sw/bin/strace`; its absence fails loudly
+before any build or server start rather than skipping write counts. The loopback server lifecycle,
+clean `env -i` server and client environments, explicit non-production credentials and region,
+readiness probe, and cleanup trap follow the default benchmark harness, and no ambient AWS or GCS
+setting is read.
+
+### Measurement method
+
+- **Plain row:** each revision × lane executable runs once through the compiled `rusage.c`
+  wrapper with a fresh work directory, `BENCHMARK_MODE=leanin`, `BENCHMARK_DIRECTION=download`,
+  the lane's protocol/retain/coalescing settings, and the configured size/iteration/chunk/
+  concurrency values. The script requires exit 0, exactly one `BENCHMARK` row, `verified=PASS`,
+  and `status=PASS`, and uses its `wall_ms`, `throughput_mib_s`, and `peak_rss_kib`.
+- **Write count:** the same executable runs directly under
+  `strace -f -e trace=pwrite64 -y -o <trace>` with `BENCHMARK_ITERATIONS=1` and a fresh work
+  directory; the script requires exit 0 and one verified `BENCHMARK` row, and counts trace lines
+  containing the exact temporary path `<work_dir>/download.bin.part`. This observes the actual
+  download route's positional file writes without a production hook.
+- **Piece count (current tree only):** the current executable runs directly with
+  `BENCHMARK_PROBE_PIECES=1` and the same clean explicit environment. That opt-in branch opens
+  one pooled LeanIn transport with the lane's endpoint/credentials/protocol/retain/coalescing
+  configuration, issues one whole-object streaming `Blob.S3.Object.getObject` GET through
+  `Blob.Transport.Leanin.runPooled`, drains `Blob.Stream.next`, counts non-empty `.data` pieces
+  while ignoring `.trailers`, verifies every piece's bytes against the deterministic pattern at
+  its offset, requires the total to equal `BENCHMARK_BYTES`, closes the stream and pool, and
+  prints:
+  ```text
+  PIECES protocol=<http1|http2|negotiate> retain=<true|false> coalesce=<none|<n>> bytes=<n> pieces=<n> verified=PASS
+  ```
+  The default benchmark path is unchanged when `BENCHMARK_PROBE_PIECES` is unset or `0`; any
+  value other than `0` or `1` is refused, and `1` requires `mode=leanin` and
+  `direction=download`. This probe observes transport piece framing for one whole-object
+  non-retaining streaming GET under the lane's settings, not internals of the multi-range
+  download loop, and framing is scheduling-dependent.
+
+### `PAIRED` row schema and validation
+
+Each revision × lane emits one stdout line of space-separated `key=value` fields beginning with
+the literal marker `PAIRED`:
+
+```text
+PAIRED revision=<label> lane=<h1-baseline|h2-nonretaining|h2-nonretaining-coalesce> protocol=<http1|http2> retain=false coalesce=<none|<n>> bytes=<n> iterations=<n> bytes_total=<n> wall_ms=<decimal> throughput_mib_s=<decimal> peak_rss_kib=<n> writes=<n> pieces=<n|unavailable> verified=PASS status=PASS
+```
+
+The revision label is `git rev-parse HEAD`, suffixed `-dirty` when `git status --porcelain` is
+non-empty; base rows carry the resolved base commit. `h1-baseline` rows bind `protocol=http1` and
+the H2 lanes bind `protocol=http2`; every row binds `retain=false`; the coalescing lane binds the
+configured positive target and the other lanes bind `coalesce=none`; `bytes_total` is `bytes ×
+iterations`. `writes`, `peak_rss_kib`, `bytes`, `iterations`, and current-tree `pieces` are
+positive integers; base rows carry `pieces=unavailable`; `wall_ms` and `throughput_mib_s` are
+positive finite decimals; every row carries `verified=PASS` and `status=PASS`. The script checks
+its own rows for malformed or duplicate fields, the expected revision × lane set, those bindings
+and relations, and credential non-leak, then exits nonzero on any mismatch. No timing, throughput,
+memory, write-count, or piece-count threshold is asserted.
 
 ## Recorded results
 
@@ -393,6 +500,76 @@ and default-disabled (`Pooled.Config.coalesceChunkSize := none`), is passed thro
 `Http.Session.StreamOptions.coalesceChunkSize`, and is ignored on HTTP/1.1 streaming and buffered
 responses.
 
+### Paired H1/H2 coalescing and batched-write observations (sc-http-lean v0.30.0, LeanIn v0.34.1, sc_tls v0.9.0)
+
+The rows below are report-only observations, not regression thresholds; no timing, memory,
+write-count, or piece-count threshold uses them. They were recorded in one session on the same
+host, setup, and revision with the paired harness.
+
+- **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
+- **Revision:** current tree `c61d2b09da8c78b0e95f4bb914ac5aa1834f4beb` (clean tree; only
+  documentation files were edited afterwards, with no benchmark or transport
+  code change) pinned to `sc-http-lean` v0.30.0 (commit
+  `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`), `LeanIn` v0.34.1 (commit
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`), and `sc_tls` v0.9.0 (commit
+  `d6496a88f9a08288b9fb418a40144095175deb86`); base revision
+  `08510d76746e532b13625c4868c6be724410ea70` (pre-batching, pre-coalescing harness).
+- **Settings:** default `BENCHMARK_BYTES=16777216`, `BENCHMARK_CHUNK_SIZE=8388608`,
+  `BENCHMARK_CONCURRENCY=4`, `BENCHMARK_PART_SIZE=8388608`,
+  `BENCHMARK_MULTIPART_THRESHOLD=4194304`, `BENCHMARK_MAX_ATTEMPTS=3` (default),
+  `BENCHMARK_COALESCE_CHUNK_SIZE` unset (coalescing-on target `65536`), with
+  `BENCHMARK_ITERATIONS=1` to bound measurement time.
+- **Command:**
+
+```bash
+BENCHMARK_ITERATIONS=1 \
+  nix develop path:$PWD -c tests/benchmark/paired.sh --base 08510d76746e532b13625c4868c6be724410ea70
+```
+
+- **Observed rows** (exit 0; five `PAIRED` rows):
+
+```text
+PAIRED revision=c61d2b09da8c78b0e95f4bb914ac5aa1834f4beb lane=h1-baseline protocol=http1 retain=false coalesce=none bytes=16777216 iterations=1 bytes_total=16777216 wall_ms=380.009 throughput_mib_s=42.104 peak_rss_kib=100328 writes=66 pieces=257 verified=PASS status=PASS
+PAIRED revision=c61d2b09da8c78b0e95f4bb914ac5aa1834f4beb lane=h2-nonretaining protocol=http2 retain=false coalesce=none bytes=16777216 iterations=1 bytes_total=16777216 wall_ms=767.010 throughput_mib_s=20.860 peak_rss_kib=121664 writes=66 pieces=3217 verified=PASS status=PASS
+PAIRED revision=c61d2b09da8c78b0e95f4bb914ac5aa1834f4beb lane=h2-nonretaining-coalesce protocol=http2 retain=false coalesce=65536 bytes=16777216 iterations=1 bytes_total=16777216 wall_ms=423.250 throughput_mib_s=37.802 peak_rss_kib=107528 writes=68 pieces=387 verified=PASS status=PASS
+PAIRED revision=08510d76746e532b13625c4868c6be724410ea70 lane=h1-baseline protocol=http1 retain=false coalesce=none bytes=16777216 iterations=1 bytes_total=16777216 wall_ms=1361.466 throughput_mib_s=11.752 peak_rss_kib=91096 writes=258 pieces=unavailable verified=PASS status=PASS
+PAIRED revision=08510d76746e532b13625c4868c6be724410ea70 lane=h2-nonretaining protocol=http2 retain=false coalesce=none bytes=16777216 iterations=1 bytes_total=16777216 wall_ms=11301.520 throughput_mib_s=1.415 peak_rss_kib=88444 writes=2194 pieces=unavailable verified=PASS status=PASS
+```
+
+Observations from this single-iteration loopback run, report-only:
+
+- The batched download writes reduced observed positional writes from `258` to `66` on the H1
+  baseline and from `2194` to `66` on H2 non-retaining coalescing off for the same 16 MiB
+  download, consistent with the per-range 256 KiB pending buffer; the H2 coalescing-on row
+  observed `68` writes.
+- On the current tree the H2 coalescing-on row reached `37.802` MiB/s, above the H2
+  coalescing-off row (`20.860` MiB/s) and close to the H1 baseline (`42.104` MiB/s); the base
+  rows observed `11.752` MiB/s (H1) and `1.415` MiB/s (H2 coalescing off). These are one-host
+  report-only observations, not throughput claims or thresholds.
+- The whole-object streaming probe counted `257` non-empty pieces for H1, `3217` for H2
+  coalescing off, and `387` for H2 coalescing on, so coalescing reduced the probe's observed
+  transport piece count; base rows report `pieces=unavailable` because the base executable has
+  no probe branch.
+
+Limitations of these paired rows:
+
+- Single-host loopback against cleartext RustFS only; these rows make no TLS, ALPN, network, or
+  cloud/provider claim (`h2` runs are cleartext `h2c`).
+- Base rows cover only `h1-baseline` and `h2-nonretaining` because the base revision predates the
+  coalescing setting and named coalescing lane; no base coalescing-on row is claimed, and base
+  rows carry `pieces=unavailable`.
+- Write counts come from a separate traced one-iteration process under `strace`, not from the
+  plain throughput process, and trace overhead can affect that separate run; throughput and
+  `peak_rss_kib` come from the untraced plain run.
+- Piece counts come from a separate whole-object streaming probe over the public route, not from
+  instrumenting the multi-range download loop, and framing can vary with scheduling and host
+  load.
+- `peak_rss_kib` is process-scoped for the whole benchmark child process (including setup,
+  verification, runtime, and worker threads), not isolated to the timed transfer.
+- All rows are report-only observations with no timing, throughput, memory, write-count, or
+  piece-count threshold. The measurement was taken on the clean `c61d2b09…` code tree; later
+  edits to this document and `README.md` do not change the measured code.
+
 ## GCS opt-in lane
 
 The GCS lane is a manual comparison exercise for a real Google Cloud Storage bucket through its
@@ -485,6 +662,11 @@ version and arguments used. The repository asserts no result for these external 
   buffers, but the Lean runtime and transfer buffers still contribute to peak RSS.
 - A row reports one process's observed numbers for the configured operation; it makes no
   provider compatibility, durability, or cross-implementation performance guarantee.
+- Paired-comparison rows add their own limits: write counts come from a separate `strace`
+  one-iteration process, piece counts come from a separate whole-object streaming probe whose
+  framing is scheduling-dependent, base rows cover only the H1 baseline and H2 non-retaining
+  lanes with `pieces=unavailable`, and every paired value is report-only with no threshold.
+  The paired loopback rows are cleartext `h2c` and make no TLS, ALPN, or provider claim.
 
 ## Checks
 
@@ -503,7 +685,10 @@ the coalescing scenarios (`PL16`–`PL22`): the `h2-nonretaining-coalesce` lane 
 coalescing chunk sizes, the paired `h2-nonretaining` `coalesce=none` control, malformed and
 negative `BENCHMARK_COALESCE_CHUNK_SIZE` refusals, positive-coalescing refusals on the
 non-coalescing named lanes, and `h2-nonretaining-coalesce` geometry refusals. None of these
-contacts a real cloud service. The repository gate runs a small loopback benchmark smoke together
-with the transfer package check and suites. See `tests/benchmark/Benchmark.contract.md`,
-`tests/benchmark/GcsLane.contract.md`, `tests/benchmark/ProtocolLanes.contract.md`, and
-`tests/benchmark/GateIntegration.contract.md` for the scenario descriptions.
+contacts a real cloud service. The paired comparison harness and its `--base` pairing, lane bindings, positive
+write/piece detectors, and argument/geometry refusals (`PR1`–`PR2`) are checked by
+`tests/benchmark/paired-contract.sh`. The repository gate runs a small loopback benchmark smoke
+together with the transfer package check and suites. See `tests/benchmark/Benchmark.contract.md`,
+`tests/benchmark/GcsLane.contract.md`, `tests/benchmark/ProtocolLanes.contract.md`,
+`tests/benchmark/Paired.contract.md`, and `tests/benchmark/GateIntegration.contract.md` for the
+scenario descriptions.

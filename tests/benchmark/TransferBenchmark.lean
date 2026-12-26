@@ -59,6 +59,7 @@ structure BenchmarkConfig where
   direction : String
   protocol : String
   retain : Bool
+  probePieces : Bool
   coalesceChunkSize : Option Nat
   bytes : Nat
   iterations : Nat
@@ -122,6 +123,10 @@ private def loadConfig : IO BenchmarkConfig := do
   let direction ← requiredEnv "BENCHMARK_DIRECTION"
   let protocol ← optionalEnv "BENCHMARK_PROTOCOL" "http1"
   let retainRaw ← optionalEnv "BENCHMARK_RETAIN" "0"
+  let probeRaw ← optionalEnv "BENCHMARK_PROBE_PIECES" "0"
+  if probeRaw != "0" && probeRaw != "1" then
+    throw (IO.userError s!"BENCHMARK_PROBE_PIECES must be 0 or 1, got {reprStr probeRaw}")
+  let probePieces := probeRaw == "1"
   let coalesceRaw ← optionalNatEnv "BENCHMARK_COALESCE_CHUNK_SIZE"
   let coalesceChunkSize ←
     match coalesceRaw with
@@ -146,6 +151,9 @@ private def loadConfig : IO BenchmarkConfig := do
   if retainRaw != "0" && retainRaw != "1" then
     throw (IO.userError s!"BENCHMARK_RETAIN must be 0 or 1, got {reprStr retainRaw}")
   let retain := retainRaw == "1"
+  if probePieces && (mode != "leanin" || direction != "download") then
+    throw (IO.userError
+      "BENCHMARK_PROBE_PIECES=1 requires BENCHMARK_MODE=leanin and BENCHMARK_DIRECTION=download")
   if bytes == 0 then
     throw (IO.userError "BENCHMARK_BYTES must be positive")
   if iterations == 0 then
@@ -160,8 +168,8 @@ private def loadConfig : IO BenchmarkConfig := do
     throw (IO.userError "BENCHMARK_MAX_ATTEMPTS must be positive")
   pure
     { scheme, host, port, region, bucket, accessKey, secretKey, mode, direction, protocol,
-      retain, coalesceChunkSize, bytes, iterations, chunkSize, concurrency, partSize, maxAttempts,
-      multipartThreshold, workDir := System.FilePath.mk workDir }
+      retain, probePieces, coalesceChunkSize, bytes, iterations, chunkSize, concurrency, partSize,
+      maxAttempts, multipartThreshold, workDir := System.FilePath.mk workDir }
 
 private def BenchmarkConfig.endpoint (config : BenchmarkConfig) : Blob.S3.Endpoint :=
   { scheme := config.scheme
@@ -620,6 +628,96 @@ private def runLeaninDownload (config : BenchmarkConfig)
         verifyFilesEqual "download" source destination config.bytes
         pure times
 
+/-- Close a probe stream best-effort; a close failure cannot replace a probe result or failure. -/
+private def closeProbeStream (pooled : Blob.Transport.Leanin.Pooled)
+    (stream : Blob.Stream Blob.Transport.Leanin.PooledM) : IO Unit := do
+  try
+    Blob.Transport.Leanin.runPooled pooled stream.close
+  catch _ => pure ()
+
+/-- Drive one whole-object streaming GET through the public pooled LeanIn route, count non-empty
+`.data` pieces, ignore trailers, verify every piece against the deterministic pattern at its
+offset, and require the total to equal the configured byte count. -/
+private def runPieceProbe (config : BenchmarkConfig) : IO Nat := do
+  IO.FS.createDirAll config.workDir
+  let source := config.workDir / "source.bin"
+  prepareSource config source
+  let client := stdClient config
+  ensureBucket config client
+  preuploadForDownload config client source
+  withLeaninRuntime fun _env executor => do
+    let pooled ←
+      match ← Blob.Transport.Leanin.Pooled.create executor (leaninPoolConfig config)
+          liveControls with
+      | .error error =>
+          throw (IO.userError s!"leanin pool create failed: {reprStr error}")
+      | .ok pooled => pure pooled
+    let probeClient := leaninClient config
+    let outcome : Except IO.Error Nat ←
+      try
+        match ← Blob.Transport.Leanin.runPooled pooled
+            (Blob.S3.Object.getObject probeClient config.objectRef {}) with
+        | .error failure =>
+            pure (.error (IO.userError
+              s!"piece probe GET failed: {objectFailureText failure}"))
+        | .ok result =>
+            if result.status.code != 200 then
+              closeProbeStream pooled result.stream
+              pure (.error (IO.userError
+                s!"piece probe returned status {result.status.code}"))
+            else
+              let mut offset := 0
+              let mut pieces := 0
+              let mut failure : Option String := none
+              let mut finished := false
+              while !finished do
+                match ← Blob.Transport.Leanin.runPooled pooled result.stream.next with
+                | .error cause =>
+                    failure := some s!"piece probe stream failed: {transportErrorText cause}"
+                    finished := true
+                | .ok none =>
+                    finished := true
+                | .ok (some (.trailers _)) =>
+                    pure ()
+                | .ok (some (.data bytes)) =>
+                    if bytes.size > 0 then
+                      pieces := pieces + 1
+                      if !matchesPattern bytes offset then
+                        failure := some "piece probe bytes do not match the deterministic source pattern"
+                        finished := true
+                      else
+                        offset := offset + bytes.size
+              closeProbeStream pooled result.stream
+              match failure with
+              | some message => pure (.error (IO.userError message))
+              | none =>
+                  if offset != config.bytes then
+                    pure (.error (IO.userError
+                      s!"piece probe received {offset} bytes, expected {config.bytes}"))
+                  else
+                    pure (.ok pieces)
+      catch error => pure (.error error)
+    let closeOutcome ← closeLeaninPooled pooled
+    match outcome with
+    | .error error =>
+        reportCloseFailure closeOutcome
+        throw error
+    | .ok pieces =>
+        match closeOutcome with
+        | .error error => throw error
+        | .ok (some error) =>
+            throw (IO.userError s!"leanin pool close failed: {reprStr error}")
+        | .ok none => pure pieces
+
+/-- The single structured row printed by the opt-in piece-count probe. -/
+private def pieceProbeRow (config : BenchmarkConfig) (pieces : Nat) : String :=
+  let rowRetain := if config.retain then "true" else "false"
+  let rowCoalesce :=
+    match config.coalesceChunkSize with
+    | some size => toString size
+    | none => "none"
+  s!"PIECES protocol={config.protocol} retain={rowRetain} coalesce={rowCoalesce} bytes={config.bytes} pieces={pieces} verified=PASS"
+
 private def runLeaninUpload (config : BenchmarkConfig) (source : System.FilePath)
     (expectedParts : Nat) : IO (Array Nat) := do
   withLeaninRuntime fun env executor => do
@@ -732,10 +830,15 @@ private def runBenchmark (config : BenchmarkConfig) : IO (Array Nat) := do
 def runMain : IO UInt32 := do
   try
     let config ← loadConfig
-    let times ← runBenchmark config
-    let row ← buildRow config times
-    IO.println row
-    pure 0
+    if config.probePieces then
+      let pieces ← runPieceProbe config
+      IO.println (pieceProbeRow config pieces)
+      pure 0
+    else
+      let times ← runBenchmark config
+      let row ← buildRow config times
+      IO.println row
+      pure 0
   catch error =>
     IO.eprintln s!"FAIL benchmark: {toString error}"
     pure 1
