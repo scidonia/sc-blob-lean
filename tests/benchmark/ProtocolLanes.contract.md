@@ -225,7 +225,7 @@ model, or fixed clock, and assert no timing or memory threshold.
 - Scenario text: `tests/benchmark/ProtocolLanes.contract.md`
 - Scenario runner: `tests/benchmark/protocol-contract.sh`
 - Focused command, from the repository root:
-  `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`
+  `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`
 
 ## Scenarios
 
@@ -420,7 +420,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   threshold asserted. This is a cleartext h2c observation, not a TLS HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL5`),
   `tests/benchmark/protocol-contract.sh` (`PL5` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL6 — Explicit HTTP/2 retained single-range loopback download emits a verified h2c row
 
@@ -474,7 +474,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   threshold asserted. This is a cleartext h2c observation, not a TLS HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL6`),
   `tests/benchmark/protocol-contract.sh` (`PL6` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL7 — `h2-nonretaining` lane runs the bounded multi-range credit download and emits a verified h2c row
 
@@ -529,7 +529,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL7`),
   `tests/benchmark/protocol-contract.sh` (`PL7` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL8 — Unknown `BENCHMARK_LANE` is refused before build, server, or row
 
@@ -565,7 +565,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL8`),
   `tests/benchmark/protocol-contract.sh` (`PL8` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL9 — Non-default lane refuses explicit `BENCHMARK_PROTOCOL` or `BENCHMARK_RETAIN`
 
@@ -595,7 +595,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL9`),
   `tests/benchmark/protocol-contract.sh` (`PL9` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL10 — `h2-nonretaining` refuses a chunk size not above the 65535-octet window
 
@@ -623,7 +623,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL10`),
   `tests/benchmark/protocol-contract.sh` (`PL10` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL11 — `h2-nonretaining` refuses concurrency 1
 
@@ -651,7 +651,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL11`),
   `tests/benchmark/protocol-contract.sh` (`PL11` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL12 — `h2-nonretaining` refuses a stored size not above chunk size
 
@@ -678,7 +678,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL12`),
   `tests/benchmark/protocol-contract.sh` (`PL12` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL13 — `h2-retaining` lane small single-range download emits a verified h2c retaining row
 
@@ -731,7 +731,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL13`),
   `tests/benchmark/protocol-contract.sh` (`PL13` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL14 — `h2-retaining` single-range response over the 1024-frame budget fails with no row
 
@@ -788,7 +788,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   cloud service, public network, model, or fixed clock; no timing threshold.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL14`),
   `tests/benchmark/protocol-contract.sh` (`PL14` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL15 — `negotiate` lane cleartext loopback row compared with the HTTP/1.1 baseline
 
@@ -846,7 +846,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   TLS/ALPN observation.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL15`),
   `tests/benchmark/protocol-contract.sh` (`PL15` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL16 — `h2-nonretaining-coalesce` lane emits a verified h2c row with default `coalesce=65536`
 
@@ -892,7 +892,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   timing or memory threshold.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL16` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL16`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL17 — Manual positive `BENCHMARK_COALESCE_CHUNK_SIZE` emits a verified row with that value
 
@@ -933,7 +933,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   timing or memory threshold.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL17` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL17`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL18 — Paired control: `h2-nonretaining` with explicit `BENCHMARK_COALESCE_CHUNK_SIZE=0` emits `coalesce=none`
 
@@ -975,7 +975,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   timing or memory threshold.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL18` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL18`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL19 — Malformed and negative `BENCHMARK_COALESCE_CHUNK_SIZE` are refused before build, server, or row
 
@@ -1006,7 +1006,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   service, public network, model, or fixed clock.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL19` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL19`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL20 — Non-coalescing named lanes refuse a positive `BENCHMARK_COALESCE_CHUNK_SIZE`
 
@@ -1038,7 +1038,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   service, public network, model, or fixed clock.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL20` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL20`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL21 — `h2-nonretaining-coalesce` refuses geometry not above the 65535-octet window and concurrency 1
 
@@ -1070,7 +1070,7 @@ model, or fixed clock, and assert no timing or memory threshold.
   service, public network, model, or fixed clock.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL21` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL21`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL22 — `h2-nonretaining-coalesce` lane uses an explicit positive `BENCHMARK_COALESCE_CHUNK_SIZE` instead of the default
 
@@ -1109,4 +1109,4 @@ model, or fixed clock, and assert no timing or memory threshold.
   timing or memory threshold.
 - **Paths:** `tests/benchmark/protocol-contract.sh` (`PL22` block),
   `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL22`).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
