@@ -17,11 +17,13 @@
     cursor and the same exact body, completes with the peer's ETags in ascending part order, and
     records no abort.
   * UP3: a part failing with a retryable 500 on both attempts aborts the upload once with the
-    peer-returned upload id, sends no completion, and returns the peer's typed service failure
-    with no secret, path, URL, upload id, or header value in its formatted text.
-  * UP4: invalid options and a refused multipart plan return typed `.options` refusals (with
-    missing-file validation ordering) before any request, while an affirmative control upload
-    in the same run records its one PUT, so the peer detector is shown recording requests.
+    peer-returned upload id, sends no completion, and returns a part-scoped typed failure
+    carrying part 2's number and range plus the peer's typed service failure, with no secret,
+    path, URL, upload id, or header value in its formatted text.
+  * UP4: invalid options return typed `.options` refusals (with missing-file validation ordering)
+    and a refused multipart plan returns the typed `.uploadPlan` refusal, before any request,
+    while an affirmative control upload in the same run records its one PUT, so the peer
+    detector is shown recording requests.
   * UP5: a 6 MiB multipart upload from an unpinned caller over a two-worker default `Pooled`
     (one connection per worker) overlaps both UploadPart requests on distinct worker lanes
     (`MAX_CONCURRENT >= 2`), sends each part once with the exact body, completes with the
@@ -560,6 +562,22 @@ private def expectUploadOptionsFailure (reporter : Reporter) (label detail : Str
   | .error harness => reporter.fail label s!"the upload harness failed: {harness}"
   | .ok outcome => expectOptionsFailure reporter label detail outcome
 
+private def expectFailureRepr {α : Type} (reporter : Reporter) (label expected : String)
+    (result : Except Blob.Transfer.Failure α) : IO Unit :=
+  match result with
+  | .error failure =>
+      reporter.checkEq s!"{label}: failure representation" expected (reprStr failure)
+  | .ok _ =>
+      reporter.fail s!"{label}: failure representation"
+        s!"expected .error with representation {repr expected}, got a success"
+
+private def expectUploadFailureRepr (reporter : Reporter) (label expected : String)
+    (result : Except String (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)) :
+    IO Unit :=
+  match result with
+  | .error harness => reporter.fail label s!"the upload harness failed: {harness}"
+  | .ok outcome => expectFailureRepr reporter label expected outcome
+
 private def checkPartRequest (reporter : Reporter) (label : String)
     (events : Array PeerEvent) (uploadId expectedLength : String) (record : RequestRecord)
     (expectedBody : ByteArray) : IO Unit := do
@@ -888,24 +906,16 @@ private def checkUp3 (reporter : Reporter) (executable artifactDir : String) : I
             match ← expectUploadFailure reporter "UP3 part failure" result with
             | none => pure ()
             | some failure =>
-                match failure with
-                | .object (.service response) => do
-                    reporter.pass "UP3 failure is a typed object service response"
-                    reporter.checkEq "UP3 typed error class"
-                      (Blob.S3.Error.ResponseClass.retryable) response.«class»
-                    match part2Errors[0]? with
-                    | some peerError => do
-                        reporter.checkEq "UP3 typed error code binds the peer document"
-                          peerError.code response.code
-                        reporter.checkEq "UP3 typed error message binds the peer document"
-                          peerError.message response.message
-                    | none =>
-                        reporter.fail "UP3 typed error binds a peer document"
-                          "no peer error document was recorded for the failing part"
-                | other =>
-                    reporter.fail "UP3 failure is a typed object service response"
-                      (reprStr other)
                 let text := reprStr failure
+                match part2Errors[0]? with
+                | some peerError => do
+                    let expected :=
+                      "Blob.Transfer.Failure.part\n  { partNumber := 2,\n    offset := 5242880,\n    length := 1048576,\n    failure := Blob.Transfer.Failure.object\n                 (Blob.S3.Object.Failure.service\n                   { class := Blob.S3.Error.ResponseClass.retryable,\n                     code := \"" ++ peerError.code ++ "\",\n                     message := \"" ++ peerError.message ++ "\" }) }"
+                    reporter.checkEq "UP3 returned failure is the part-scoped typed failure"
+                      expected text
+                | none =>
+                    reporter.fail "UP3 typed error binds a peer document"
+                      "no peer error document was recorded for the failing part"
                 checkAbsent reporter "UP3 error text omits the source path" sourcePath text
                 checkAbsent reporter "UP3 error text omits the upload id" uploadId text
                 checkAbsent reporter "UP3 error text omits the access key id"
@@ -967,11 +977,11 @@ private def checkUp4 (reporter : Reporter) (executable artifactDir : String) : I
         expectUploadOptionsFailure reporter "UP4 upload zero maxAttempts (missing file)"
           "maxAttempts must be positive"
           (← runUpload state object missingPath zeroAttempts)
-        expectOptionsFailure reporter "UP4 plan partSizeTooSmall"
-          "multipart plan refused: partSizeTooSmall 4194304"
+        let planRefusalRepr :=
+          "Blob.Transfer.Failure.uploadPlan (Blob.Transfer.UploadPlanError.partSizeTooSmall 4194304)"
+        expectFailureRepr reporter "UP4 plan partSizeTooSmall" planRefusalRepr
           (planUpload totalSize planRefuse)
-        expectUploadOptionsFailure reporter "UP4 upload partSizeTooSmall"
-          "multipart plan refused: partSizeTooSmall 4194304"
+        expectUploadFailureRepr reporter "UP4 upload partSizeTooSmall" planRefusalRepr
           (← runUpload state object bigFile.toString planRefuse)
         let control ← runUpload state object smallFile.toString {}
         match ← expectUploadOk reporter "UP4 affirmative control upload" control with

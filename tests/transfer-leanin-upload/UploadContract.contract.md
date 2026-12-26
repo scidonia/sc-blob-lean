@@ -247,15 +247,24 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
   two peer error documents for those requests; part 1 is recorded once with exact body
   `[0, 5242880)` and ETag `"etag-ok"`; exactly one abort request `DELETE /bucket/key?uploadId=
   <id>` bound to the upload id returned by create, with an empty body and one matching `ABORT`
-  record; no completion request exists (total requests 5, matching `END`); the returned value is
-  `.error (.object (.service response))` with `response.class = .retryable`, `response.code =
-  "InternalError"`, and `response.message = "internal failure"` bound to the peer's error
-  document; the formatted error text (`reprStr failure`) contains no source path, upload id,
-  access key id, secret access key, peer host, URL scheme, `UNSIGNED-PAYLOAD` header value, or
-  `Authorization` header name.
-- **Reachability:** `prerequisite-blocked`; base old suite passed (UP3 among 118 checks) over old
-  `Pooled.createShared` with owner-thread driving; current bytes fail compile at base on the
-  absent new API.
+  record; no completion request exists (total requests 5, matching `END`); the returned failure
+  is the part-scoped typed failure
+  `Failure.part { partNumber := 2, offset := 5242880, length := 1048576, failure := .object (.service response) }`
+  with `response.class = .retryable`, `response.code = "InternalError"`, and `response.message =
+  "internal failure"` bound to the peer's error document, asserted by exact equality of its
+  derived representation (`reprStr failure`) against the exact representation of that typed value
+  built with the peer document's `code` and `message`; the formatted error text (`reprStr
+  failure`) contains no source path, upload id, access key id, secret access key, peer host, URL
+  scheme, `UNSIGNED-PAYLOAD` header value, or `Authorization` header name.
+- **Reachability:** `red` at base revision `4b5c863ab0dc8e831193395866ea64a3e74cff46`.
+- **Base observation:** at that revision `uploadFile` returns `.error (.object (.service
+  response))` without part scoping, so the top-level failure has no part number or range; the
+  revised scenario bytes use only existing symbols and compare the exact derived `reprStr` of
+  the returned failure against the specified typed value's exact representation, so they compile
+  on base and fail their own `Then` assertion on that comparison. This is changed behavior at
+  the existing `uploadFile` boundary, not `new surface`, not a compile failure, and not vacuous.
+  The earlier base observation at `130e5a08497b0a663b7fd21a51483fa2cdf81403` above documents the
+  prior API migration and is superseded for UP3 by this observation at `4b5c863`.
 - **Mock shape:** `peer.c` script `up3`.
 - **Paths:** same suite files.
 - **Focused command:** same as UP1.
@@ -280,15 +289,25 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
   positive")`, `.error (.options "concurrency must be positive")`, and `.error (.options
   "maxAttempts must be positive")` for the respective zero options in that field order; the
   all-zero option returns the `partSize` refusal; the missing-path `uploadFile` calls return the
-  `.options` refusal rather than `.io` (validation precedes file open); (b) returns
-  `.error (.options "multipart plan refused: partSizeTooSmall 4194304")`; the peer records zero
-  requests for (a) and (b) (total requests 1, matching `END`); (c) the affirmative control
-  records its one `PUT /bucket/key` with `UNSIGNED-PAYLOAD`, `Content-Length: 32`, and the exact
-  32-byte body, returning `.ok { bytesRead := 32, partCount := 1, etag := none }`, so the peer
-  detector is shown recording requests in the same run.
-- **Reachability:** `prerequisite-blocked`; base old suite passed (UP4 among 118 checks) over old
-  `Pooled.createShared` with owner-thread driving; current bytes fail compile at base on the
-  absent new API.
+  `.options` refusal rather than `.io` (validation precedes file open); (b) both
+  `planUpload totalSize planRefuse` and the real-file `uploadFile` call return the typed
+  upload-plan refusal `Failure.uploadPlan (UploadPlanError.partSizeTooSmall 4194304)`, asserted
+  by exact equality of the returned failure's derived `reprStr` against
+  `Blob.Transfer.Failure.uploadPlan (Blob.Transfer.UploadPlanError.partSizeTooSmall 4194304)`;
+  the peer records zero requests for (a) and (b) (total requests 1, matching `END`); (c) the
+  affirmative control records its one `PUT /bucket/key` with `UNSIGNED-PAYLOAD`,
+  `Content-Length: 32`, and the exact 32-byte body, returning `.ok { bytesRead := 32, partCount
+  := 1, etag := none }`, so the peer detector is shown recording requests in the same run.
+- **Reachability:** `red` at base revision `4b5c863ab0dc8e831193395866ea64a3e74cff46`.
+- **Base observation:** at that revision `planUpload` and the real-file `uploadFile` return
+  `.error (.options "multipart plan refused: partSizeTooSmall 4194304")`, because LeanIn maps
+  every `Blob.S3.Multipart.PlanError` through `multipartPlanErrorDetail` into `.options`; the
+  revised scenario bytes use only existing symbols and compare the exact derived `reprStr` of
+  the returned failure against the typed value's exact representation, so they compile on base
+  and fail their own `Then` assertion on that comparison. This is changed behavior at an
+  existing boundary, not `new surface`, not a compile failure, and not vacuous. The earlier base
+  observation at `130e5a08497b0a663b7fd21a51483fa2cdf81403` above documents the prior API
+  migration and is superseded for UP4 by this observation at `4b5c863`.
 - **Mock shape:** `peer.c` script `up4` (PUT `200`; other requests `400`).
 - **Paths:** same suite files.
 - **Focused command:** same as UP1.

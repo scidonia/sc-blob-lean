@@ -14,10 +14,12 @@
   attempt count. Each refusal is a typed `.options` failure naming the field, never a
   silently corrected value.
 
-  Failures are typed by phase: a plan refusal, an option refusal, an I/O refusal, a transport
-  cause, an object operation failure, or caller cancellation. A per-range failure wraps the
-  plan position, the exact range, and the failure that stopped it, so a caller can report or
-  retry one range without losing the context.
+  Failures are typed by phase: a range-plan refusal, a multipart upload-plan refusal, an option
+  refusal, an I/O refusal, a transport cause, an object operation failure, a part-scoped upload
+  failure, or caller cancellation. A per-range failure wraps the plan position, the exact range,
+  and the failure that stopped it, so a caller can report or retry one range without losing the
+  context; a per-part failure likewise wraps the planned part identity and range plus the
+  underlying failure.
 -/
 import Blob.Transfer.Plan
 import Blob.S3.Object
@@ -64,22 +66,48 @@ structure UploadResult where
   etag : Option String := none
 deriving Repr, BEq, DecidableEq
 
-/-- Why a transfer operation did not return a result. Each constructor names the phase that
-refused or stopped it. -/
-inductive Failure where
-  /-- The declared length and chunk size could not be planned. -/
-  | plan (error : Blob.Transfer.Plan.PlanError)
-  /-- The options were refused, naming the field. -/
-  | options (detail : String)
-  /-- A local I/O operation failed. -/
-  | io (detail : String)
-  /-- The carrier did not complete the exchange. -/
-  | transport (cause : Blob.TransportError)
-  /-- An object operation failed with its own typed failure. -/
-  | object (cause : Blob.S3.Object.Failure)
-  /-- The caller cancelled the transfer. -/
-  | cancelled
-deriving Repr
+/-- Why a multipart upload plan was refused. Mirrors the S3 multipart plan limits
+without flattening them into an options detail. -/
+inductive UploadPlanError where
+  | emptyInput
+  | partSizeZero
+  | partSizeTooSmall (partSize : Nat)
+  | partTooLarge (largestPartSize : Nat)
+  | inputTooLarge (inputLength : Nat)
+  | tooManyParts (count : Nat)
+deriving Repr, BEq, DecidableEq
+
+mutual
+  /-- Why a transfer operation did not return a result. Each constructor names the phase that
+  refused or stopped it. -/
+  inductive Failure where
+    /-- The declared length and chunk size could not be planned. -/
+    | plan (error : Blob.Transfer.Plan.PlanError)
+    /-- The multipart upload plan was refused with its typed plan error. -/
+    | uploadPlan (error : UploadPlanError)
+    /-- The options were refused, naming the field. -/
+    | options (detail : String)
+    /-- A local I/O operation failed. -/
+    | io (detail : String)
+    /-- The carrier did not complete the exchange. -/
+    | transport (cause : Blob.TransportError)
+    /-- An object operation failed with its own typed failure. -/
+    | object (cause : Blob.S3.Object.Failure)
+    /-- A multipart part failed with its identity, range, and underlying cause. -/
+    | part (cause : PartFailure)
+    /-- The caller cancelled the transfer. -/
+    | cancelled
+  deriving Repr
+
+  /-- A failure scoped to one planned multipart part: its one-based part number,
+  zero-based byte offset, byte length, and the underlying failure that stopped it. -/
+  structure PartFailure where
+    partNumber : Nat
+    offset : Nat
+    length : Nat
+    failure : Failure
+  deriving Repr
+end
 
 /-- A failure scoped to one range of a plan: its zero-based position in the plan, the exact
 `Range` record, and the `Failure` that stopped it. -/

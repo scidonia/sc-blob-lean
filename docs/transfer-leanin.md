@@ -119,13 +119,16 @@ committed file read-only through `openUploadSource`, and mapping cancellation di
   `Blob.Transfer.Leanin`.
 - `planUpload` validates `Blob.Transfer.UploadOptions` and selects a single streaming `PUT` at or
   below `multipartThreshold`, or a multipart plan from `Blob.S3.Multipart.plan` above it.
+  Option refusals remain `.options`; multipart plan refusals map losslessly to typed
+  `Blob.Transfer.Failure.uploadPlan` carrying `Blob.Transfer.UploadPlanError`.
 - `uploadFile` streams file bytes positionally from one `LeanIn.FS.File` handle through a bounded
   chunk `Http.BodySource` (at most 1 MiB per read), uploads parts concurrently with bounded
   memory, retries retryable part failures up to `maxAttempts`, and completes or aborts with typed
-  `Blob.Transfer.Failure` results. A single `PUT` and create/complete/abort run on the calling
-  unpinned task; multipart part attempts always run on `IO.asTask` workers, and every transport
-  operation runs through `runPooled` on a worker lane selected by the `Pooled` adapter. No caller
-  loop or dedicated worker is required.
+  `Blob.Transfer.Failure` results. A failed multipart part is reported after retries as
+  `Failure.part` carrying its `partNumber`, `offset`, `length`, and underlying failure. A single
+  `PUT` and create/complete/abort run on the calling unpinned task; multipart part attempts always
+  run on `IO.asTask` workers, and every transport operation runs through `runPooled` on a worker
+  lane selected by the `Pooled` adapter. No caller loop or dedicated worker is required.
 
 The upload suite runs through `nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh` and
 is part of the repository gate. See `docs/transfer-leanin-upload.md` for the API, semantics,
