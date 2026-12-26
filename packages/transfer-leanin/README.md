@@ -27,8 +27,11 @@ submodule directly because this root does not re-export them.
 `Blob.Transfer.Leanin`. `download` validates `DownloadOptions`, discovers the object length from
 `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range
 with a signed inclusive `Range` `GET` over the pooled LeanIn transport (default
-`Pooled.Config.protocol` `.http1`), writes each piece at its offset through `Common.writeAllAt` on
-a private file executor, and commits the temporary file through `Common.commitRename`. Transport
+`Pooled.Config.protocol` `.http1`), buffers received pieces per active range up to an internal
+256 KiB threshold and writes them in bounded batches through `Common.writeAllAt` on a private file
+executor (flushing at threshold, range completion, and before commit, writing a piece of 256 KiB or
+more directly, and discarding pending bytes on failure or cancellation), and commits the temporary
+file through `Common.commitRename`. Transport
 calls run through `runPooled` on pooled worker lanes; it
 caps active ranges at `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`,
 reports whole and per-range failures, and cancels through `options.cancel` and the caller's
@@ -93,15 +96,18 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 
 The package-local check runs against a fresh temporary directory and prints one `PASS`/`FAIL` line
 per case, exiting nonzero on a mismatch. The download and upload suites are separate consumer
-packages and are part of the repository gate.
+packages and are part of the repository gate. The download suite also runs the `strace` write-count
+contract (`write-count.sh`), and `tests/transfer-leanin-download/measure-loopback.sh` records paired
+loopback HTTP/1.1 and HTTP/2 write-count and throughput rows; see
+`docs/transfer-leanin-download.md`.
 
 ## Download and Upload
 
 - Download (`BlobTransferLeanin.Download`) is implemented: it owns range planning, per-range pooled
   streaming GETs on worker lanes with active ranges capped by the pool's worker connection
-  capacity, temporary-file download on a private file executor and `commitRename`, cancellation,
-  and typed `RangeFailure`s. See `docs/transfer-leanin-download.md` for the API, preconditions, and
-  checks.
+  capacity, per-range batched writes to the temporary file on a private file executor with
+  `commitRename`, cancellation, and typed `RangeFailure`s. See `docs/transfer-leanin-download.md`
+  for the API, preconditions, and checks.
 - Upload (`BlobTransferLeanin.Upload`) is implemented: it owns single-PUT vs multipart, the
   streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, worker-lane transport dispatch, retry,
   and complete/abort typed errors. See `docs/transfer-leanin-upload.md` for the API, semantics,

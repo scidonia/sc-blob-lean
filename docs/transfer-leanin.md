@@ -75,14 +75,16 @@ revisions are not hand-edited. It directly requires:
 
 - the root `blob` package at `../..`
 - the `blob-transport-leanin` package at `../transport-leanin`
-- `sc-http-lean` at tag `v0.28.0`, manifest revision
-  `bf55551a257b6e5f16b24fe1b19098efdf725bb9`, annotated tag object
-  `d686161ad1564aa7f8488767d2a46011c7b78417`
-- `LeanIn` at tag `v0.34.0`, manifest revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`
+- `sc-http-lean` at tag `v0.30.0`, manifest revision
+  `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated tag object
+  `01b9ff80e9dc85755c6ed035df37d6139c906bf0`
+- `LeanIn` at tag `v0.34.1`, manifest revision `8fd028ee28d00368e40c2fcfad1c31258f4ef099`
 
 It also records the inherited packages: `leanin-core` from the LeanIn checkout, `transport-leanin`
-and `sc_tls` (tag `v0.8.0`, manifest revision `766d720d0cc55416b634772b192f807265c2e6c2`)
-through `blob-transport-leanin`, and `lexpat` and `sc-crypto-ffi` through the root `blob` package.
+(from `sc-http-lean` at tag `v0.30.0`) and `sc_tls` (tag `v0.9.0`, manifest revision
+`d6496a88f9a08288b9fb418a40144095175deb86`, annotated tag object
+`784ccd30a9c99d6d81b90dce89d148e4ee5d7503`) through `blob-transport-leanin`, and `lexpat` and
+`sc-crypto-ffi` through the root `blob` package.
 
 ## Build and check
 
@@ -94,6 +96,12 @@ nix develop path:$PWD -c packages/transfer-leanin/check/run.sh
 nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
+
+The download suite runs the loopback format, cancellation, and concurrency contracts together with
+the DL7 `strace` write-count contract (`write-count.sh`: a below-threshold piece writes nothing to
+the temporary file before its range fails, while the control writes it). `tests/transfer-leanin-download/measure-loopback.sh`
+records paired base/fixed loopback HTTP/1.1 and HTTP/2 write-count and throughput rows; the rows and
+their setup limits are recorded in `docs/transfer-leanin-download.md`.
 
 The package-local check runs against a fresh temporary directory, prints one `PASS` or `FAIL` line
 per case, and exits nonzero on a mismatch. It exercises the Common helpers end to end: opening a
@@ -131,8 +139,11 @@ failure mapping, limitations, and checks.
   `Blob.Transfer.DownloadOptions`, discovers the object length from `declaredLength` or one signed
   `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range with a signed inclusive
   `Range` `GET` over the pooled LeanIn transport (default protocol preference `.http1`; range
-  streaming uses `Pooled.Config.retainBody`, default `false`), writes each piece at its offset
-  through `Common.writeAllAt`, and commits the temporary file through `Common.commitRename`.
+  streaming uses `Pooled.Config.retainBody`, default `false`), buffers received pieces per active
+  range up to an internal 256 KiB threshold and writes them in bounded batches through
+  `Common.writeAllAt` (flushing at threshold, range completion, and before commit; a piece of
+  256 KiB or more is written directly), and commits the temporary file through
+  `Common.commitRename`.
 - Transport operations run through `runPooled` on pooled worker lanes; file actions run on a
   private file executor with the caller's `FileEnv` pool and hooks. Active ranges are capped at
   `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`. It reports

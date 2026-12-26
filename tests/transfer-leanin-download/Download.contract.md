@@ -29,6 +29,14 @@ involved, and no assertion depends on elapsed time. The package pins `sc-http-le
 The check (`DownloadContract.lean`, built and executed by `run.sh`) prints one `PASS` or `FAIL`
 line per assertion and exits nonzero on any mismatch; a case that silently skips is a defect.
 
+DL7 is checked by a separate single-download consumer program (`WriteCountContract.lean`, built as
+`blob-transfer-leanin-download-write-count`) that runs one download per process from a fresh
+temporary directory and is observed under `strace -f -e trace=pwrite64 -y` by `write-count.sh`,
+which `run.sh` invokes with the already-compiled loopback peer after `DownloadContract.lean` exits
+0. The `pwrite64` trace lines name the exact temporary path through `-y` descriptor decoration,
+and the short-body case and `good8` control each bind their write count to their own exact
+temporary path.
+
 ## Base revision observation
 
 Observed at base revision `130e5a08497b0a663b7fd21a51483fa2cdf81403`.
@@ -303,9 +311,10 @@ nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
      `GET /bucket/key bytes=0-3` then `GET /bucket/key bytes=4-7` with no `HEAD`; no `OVER`
      record; the first `CENSUS` is `(open=1, maxOpen=1, requested=2, over=0)`; the final
      `CENSUS` has `requested = 2`, `maxOpen = 1`, `over = 0`.
-- **Why:** the download must bound in-flight ranges by the configured concurrency and write
-  received pieces into the temporary file as they arrive rather than buffering the object or
-  waiting for commit.
+- **Why:** the download bounds in-flight ranges by the configured concurrency, buffers each
+  active range's received pieces up to a 256 KiB batching threshold, and flushes them to the
+  temporary file at that threshold or on range completion before commit, without buffering the
+  whole object or waiting for commit.
 - **Reachability:** `prerequisite-blocked`; base old suite passed (DL4 among 214 checks) with the
   old `dl4PoolConfig { maxIdlePerOrigin := 4, now := pure 0 }` and old `download ... executor lp`
   under `withCarrierLoop`; current bytes fail compile at base on the absent new API and signature.
@@ -448,3 +457,71 @@ nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
   `tests/transfer-leanin-download/Download.contract.md`,
   `tests/transfer-leanin-download/peer.c`.
 - **Focused command:** `nix develop path:$PWD -c tests/transfer-leanin-download/run.sh`.
+
+### DL7 — a below-threshold piece produces no file write before range completion or failure
+
+- **Actor:** a downstream caller importing `BlobTransferLeanin.Download` and
+  `BlobTransportLeanin`, building one `Pooled` over a fresh one-worker started-carrier executor
+  with default `Pooled.Config`, and invoking `Blob.Transfer.Leanin.download pooled env request` in
+  `IO` from the unpinned caller with caller-owned `FileEnv` (`BlockingPool` and `Hooks`), a
+  fixed-clock `Blob.Client`, and a fresh temporary directory. The compiled program
+  `blob-transfer-leanin-download-write-count <peer-executable> <mode> <destination>` runs exactly
+  one download per process, and a wrapper observes the process's `pwrite64` syscalls.
+- **Boundary:** public `Blob.Transfer.Leanin.download` in `IO`; scripted loopback HTTP/1.1 peer on
+  `127.0.0.1`; temporary destination files; process-level `pwrite64` syscall observation via
+  `strace -f -e trace=pwrite64 -y` over the built executable directly (not `lake exe`), with `-y`
+  decorating each descriptor by path so trace lines name the exact temporary path.
+- **Observable outcome:**
+  1. **Short-body case** (program mode `dl7-short`, peer mode `dl7-short`): object length 8,
+     `declaredLength := some 8`, `chunkSize := 8`, `concurrency := 1`, destination
+     `<tmp>/object.bin`, temporary suffix `".part"`. The peer answers the ranged `GET` (`Range:
+     bytes=0-7`) with `206`, exact `Content-Range: bytes 0-7/8`, `Transfer-Encoding: chunked`,
+     one 4-byte chunk `abcd`, then the terminal `0\r\n\r\n`, so the body ends before 8 bytes.
+     After the download: the result matches `.error (.range failure)` with `failure.index = 0`,
+     `failure.range = { offset := 0, length := 8 }`, and `failure.failure` matching `.object
+     (.build _)`; destination `<tmp>/object.bin` and temporary path `<tmp>/object.bin.part` are
+     absent; the program prints `PASS` lines and exits 0; the wrapper's count of `pwrite64` trace
+     lines containing the exact temporary path `<tmp>/object.bin.part` equals 0.
+  2. **Detector-validity control** (program mode `good8`, same executable, same peer binary,
+     existing peer mode `good8`): successful download of `abcdefgh` (8 bytes,
+     `declaredLength := some 8`, `chunkSize := 8`, `concurrency := 1`, destination
+     `<tmp>/object.bin`, suffix `".part"`) returns `.ok` with `bytesWritten = 8`,
+     `rangeCount = 1`, `etag = none`, destination bytes `abcdefgh`, temporary path absent; the
+     program exits 0; its separate `strace` output has at least 1 `pwrite64` line containing its
+     exact temporary path.
+  The relational assertion binds each `pwrite64` count to its case's exact temporary path and
+  destination bytes to parsed bytes and result fields. LeanIn's file bridge issues positional
+  writes (`leanin-core/c/file_core.c:163`, `LeanIn/FS/Bridge.lean:387`), which are `pwrite64` on
+  x86_64. If the control's trace is empty under `trace=pwrite64` and the host emits another write
+  syscall name, the observed syscall name is recorded and the wrapper's trace name is updated.
+- **Why:** the download must buffer a piece below the write threshold until its range completes or
+  fails, and failure cleanup must leave no destination or temporary file at the public boundary
+  without a production test hook.
+- **Reachability:** `red`.
+- **Base observation:** at base revision `08510d76746e532b13625c4868c6be724410ea70` the public
+  three-argument `download` boundary exists and `WriteCountContract` compiles against it. The base
+  `.data` branch calls `runFileWith executor (writeAllAt handle (entry.range.offset +
+  entry.received).toUInt64 bytes)` for every non-empty piece (`Download.lean:299` branch, call at
+  `Download.lean:308-309` at base), with no per-range pending buffer. In an isolated archive of
+  that revision the short-body case's program assertions all pass (typed `.range` failure,
+  destination and temporary path absent) but the wrapper's own assertion fails with the observed
+  1 `pwrite64` line naming the temporary path because the 4-byte piece is written immediately
+  before short-body failure cleanup removes it; the `good8` control passes (exit 0, at least 1
+  `pwrite64` to its temporary path).
+- **Expected failure where red:** the wrapper assertion in case 1 expecting 0 `pwrite64` lines
+  naming `<tmp>/object.bin.part` observes 1.
+- **Mock shape:** existing `peer.c` extended with `dl7-short` in `handle_request`: a ranged `GET`
+  returns `send_chunked(fd, 206, "Partial Content", "bytes 0-7/8", "abcd", 4)` (chunked, no
+  `Content-Length`, keep-alive); `HEAD` is unused because `declaredLength` is supplied. Existing
+  `good8` mode is reused. No model, clock, sleep/polling, or public network; `strace` is an
+  external detector only.
+- **Paths:** `tests/transfer-leanin-download/WriteCountContract.lean`,
+  `tests/transfer-leanin-download/lakefile.lean`,
+  `tests/transfer-leanin-download/peer.c`,
+  `tests/transfer-leanin-download/write-count.sh`,
+  `tests/transfer-leanin-download/run.sh`,
+  `tests/transfer-leanin-download/Download.contract.md`.
+- **Focused command:**
+```bash
+nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
+```

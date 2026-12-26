@@ -51,3 +51,9 @@ libraries itself. -/
 lean_exe «blob-transfer-leanin-download-check» where
   root := `DownloadContract
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The single-download write-count consumer program: runs one download per process at the public
+boundary with a fixed destination, printing PASS/FAIL lines and exiting 0 iff zero failures. -/
+lean_exe «blob-transfer-leanin-download-write-count» where
+  root := `WriteCountContract
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

@@ -6,8 +6,9 @@
   caller's file handles: it validates the options, discovers the object length (from a supplied
   `declaredLength` or one signed `HEAD`), splits that length with `Blob.Transfer.Plan.planRanges`,
   opens the temporary destination through `Common.openDownloadTemp`, fetches each planned range
-  with a signed inclusive `Range` `GET`, writes every received piece at its offset through
-  `Common.writeAllAt`, and commits the temporary file with `Common.commitRename`.
+  with a signed inclusive `Range` `GET`, buffers received pieces per active range and writes them
+  in bounded batches (internal 256 KiB threshold) at their offset through `Common.writeAllAt`, and
+  commits the temporary file with `Common.commitRename`.
 
   `download` runs in `IO` from an unpinned task and calls `runPooled` for each transport
   operation (`HEAD`, range `GET`, stream `next`, and stream `close`), so the pooled transport
@@ -57,6 +58,12 @@ deriving Repr
 
 /-- Largest accepted input length: `2^63 - 1`, the `LeanIn.FS.File` extent bound. -/
 private def maxFileExtent : Nat := 9223372036854775807
+
+/-- Per-range batching bound: an active range buffers pending pieces up to this many bytes before
+flushing them to the temporary file in one `writeAllAt` call. A piece at or above this size is
+written directly without buffering. This is an internal bound, not a public option; buffered
+memory is bounded by `activeRangeLimit * batchBytes` (plus one received piece in flight). -/
+private def batchBytes : Nat := 262144
 
 /-- The first value of a response header matched case-insensitively. -/
 private def headerOf? (headers : Array Http.Header) (name : String) : Option String :=
@@ -174,18 +181,84 @@ private def validateRangeHead (inputLength : Nat) (plan : Blob.Transfer.Plan.Ran
   pure ()
 
 /-- One range exchange that is open and still being read: its plan position and range, its live
-response stream, and how many body bytes have been written so far. -/
+response stream, how many body bytes have been accepted so far (including buffered bytes), and the
+pieces buffered for the current batch. -/
 private structure ActiveRange where
   index : Nat
   range : Blob.Transfer.Plan.Range
   stream : Blob.Stream Blob.Transport.Leanin.PooledM
   received : Nat
+  pending : Array ByteArray := #[]
+  pendingBytes : Nat := 0
 
 /-- Close every active range stream best-effort; closing never replaces the pending failure. -/
 private def closeActiveStreams (pooled : Blob.Transport.Leanin.Pooled)
     (active : Array ActiveRange) : IO Unit := do
   for entry in active do
     closeStreamBestEffort pooled entry.stream
+
+/-- Write one batch to the temporary file at an absolute offset through one
+`runFileWith`/`writeAllAt` file action. A cancellation failure stays whole-transfer; any other
+failure maps to a range failure for `entry`'s range. -/
+private def writeBatch (executor : FileExecutor) (handle : LeanIn.FS.File)
+    (entry : ActiveRange) (offset : Nat) (bytes : ByteArray) :
+    IO (Except DownloadFailure Unit) := do
+  match ← runFileWith executor (writeAllAt handle offset.toUInt64 bytes) with
+  | .error error =>
+      match failureOfFs error with
+      | .cancelled => pure (.error (.failure .cancelled))
+      | failure =>
+          pure (.error (.range { index := entry.index, range := entry.range, failure := failure }))
+  | .ok () => pure (.ok ())
+
+/-- Flush an active range's pending pieces as one batch at the offset where the buffered bytes
+begin (`range.offset + (received - pendingBytes)`), then clear the pending buffer. -/
+private def flushPending (executor : FileExecutor) (handle : LeanIn.FS.File)
+    (entry : ActiveRange) : IO (Except DownloadFailure ActiveRange) := do
+  if entry.pendingBytes == 0 then
+    pure (.ok entry)
+  else
+    let offset := entry.range.offset + (entry.received - entry.pendingBytes)
+    let bytes :=
+      if entry.pending.size == 1 then
+        match entry.pending[0]? with
+        | some single => single
+        | none => ByteArray.empty
+      else
+        entry.pending.foldl (fun acc piece => acc ++ piece) ByteArray.empty
+    match ← writeBatch executor handle entry offset bytes with
+    | .error failure => pure (.error failure)
+    | .ok () => pure (.ok { entry with pending := #[], pendingBytes := 0 })
+
+/-- Accept one non-empty `.data` piece for an active range: a piece at or above `batchBytes`
+flushes any pending batch and is written directly at its offset; a smaller piece flushes the
+pending batch first when appending it would exceed `batchBytes`, then joins the pending buffer.
+The accepted byte count (`received`) always includes buffered bytes. -/
+private def acceptPiece (executor : FileExecutor) (handle : LeanIn.FS.File)
+    (entry : ActiveRange) (bytes : ByteArray) :
+    IO (Except DownloadFailure ActiveRange) := do
+  if bytes.size >= batchBytes then
+    match ← flushPending executor handle entry with
+    | .error failure => pure (.error failure)
+    | .ok cleared =>
+        match ← writeBatch executor handle cleared
+            (cleared.range.offset + cleared.received) bytes with
+        | .error failure => pure (.error failure)
+        | .ok () =>
+            pure (.ok { cleared with received := cleared.received + bytes.size })
+  else
+    let flushed ←
+      if entry.pendingBytes + bytes.size > batchBytes then
+        flushPending executor handle entry
+      else
+        pure (.ok entry)
+    match flushed with
+    | .error failure => pure (.error failure)
+    | .ok cleared =>
+        pure (.ok { cleared with
+          pending := cleared.pending.push bytes
+          pendingBytes := cleared.pendingBytes + bytes.size
+          received := cleared.received + bytes.size })
 
 /-- Issue one signed range `GET`, validate its head, and return the open stream without reading
 its body. A failed open or head validation closes that stream best-effort and returns its typed
@@ -242,11 +315,13 @@ private partial def fillActive
     pure (.ok (active, nextIndex))
 
 /-- Drive the active range streams: fill slots up to the concurrency bound, then pull one piece
-from the next active stream in round-robin order and write a `.data` piece immediately at
-`range.offset + received`. Trailers are ignored; a piece that would exceed `range.length` and a
-body that ends before `range.length` are refused. A range is removed only after it reaches `none`
-with the exact length, and its slot is refilled on the next pass while ranges remain. Any failure
-or cancellation closes every active stream best-effort before returning. -/
+from the next active stream in round-robin order. A `.data` piece is accepted into the range's
+pending buffer and flushed in bounded batches at `range.offset + (received - pendingBytes)`;
+trailers are ignored; a piece that would exceed `range.length` and a body that ends before
+`range.length` are refused. A range is removed only after it reaches `none` with the exact length
+and its pending bytes are flushed, and its slot is refilled on the next pass while ranges remain.
+Any failure or cancellation discards pending bytes unflushed and closes every active stream
+best-effort before returning. -/
 private partial def downloadRanges
     (pooled : Blob.Transport.Leanin.Pooled)
     (executor : FileExecutor)
@@ -282,10 +357,15 @@ private partial def downloadRanges
                     closeActiveStreams pooled active'
                     pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body ended before the requested length") }))
                   else
-                    let remaining := active'.eraseIdx! k
-                    let nextRr := if remaining.isEmpty then 0 else k % remaining.size
-                    downloadRanges pooled executor request handle plan remaining nextIndex'
-                      nextRr
+                    match ← flushPending executor handle entry with
+                    | .error failure =>
+                        closeActiveStreams pooled active'
+                        pure (.error failure)
+                    | .ok _ =>
+                        let remaining := active'.eraseIdx! k
+                        let nextRr := if remaining.isEmpty then 0 else k % remaining.size
+                        downloadRanges pooled executor request handle plan remaining nextIndex'
+                          nextRr
               | .ok (some piece) =>
                   if ← isCancelled request.cancel then
                     closeActiveStreams pooled active'
@@ -305,17 +385,11 @@ private partial def downloadRanges
                           closeActiveStreams pooled active'
                           pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body exceeded the requested length") }))
                         else
-                          match ← runFileWith executor
-                              (writeAllAt handle
-                                (entry.range.offset + entry.received).toUInt64 bytes) with
-                          | .error error =>
+                          match ← acceptPiece executor handle entry bytes with
+                          | .error failure =>
                               closeActiveStreams pooled active'
-                              match failureOfFs error with
-                              | .cancelled => pure (.error (.failure .cancelled))
-                              | failure =>
-                                  pure (.error (.range { index := entry.index, range := entry.range, failure := failure }))
-                          | .ok () =>
-                              let updated := { entry with received := entry.received + bytes.size }
+                              pure (.error failure)
+                          | .ok updated =>
                               let active'' := active'.set! k updated
                               let nextRr := (k + 1) % active''.size
                               downloadRanges pooled executor request handle plan active''
@@ -332,10 +406,12 @@ loop or executor is used for transport dispatch. Options, the zero chunk size, t
 bound, and length discovery are refused before the temporary file is opened. File actions
 (`openDownloadTemp`, `writeAllAt`, `File.close`, and `commitRename`) run on a private file
 executor with the supplied `FileEnv`'s blocking pool and hooks; executor creation failure is a
-bounded `.io` failure. On success the temporary handle is closed and `commitRename` puts it in
-place; on failure or cancellation the handle is closed best-effort and the temporary path is
-removed best-effort, the destination is never renamed or replaced, and the typed failure is
-returned. -/
+bounded `.io` failure. Received pieces are buffered per active range up to an internal 256 KiB
+threshold and flushed in bounded batches through one file action per flush; pending bytes are
+flushed at range completion and before commit, and discarded on failure or cancellation. On
+success the temporary handle is closed and `commitRename` puts it in place; on failure or
+cancellation the handle is closed best-effort and the temporary path is removed best-effort, the
+destination is never renamed or replaced, and the typed failure is returned. -/
 def download
     (pooled : Blob.Transport.Leanin.Pooled)
     (env : FileEnv)
