@@ -138,8 +138,14 @@ opened and committed empty, and the result reports `bytesWritten = 0`, `rangeCou
 
 The temporary path is `destination ++ options.temporarySuffix`. It is opened read+write with
 create/truncate through `Common.openDownloadTemp`, and all writes use `Common.writeAllAt` at the
-absolute offset `range.offset + received`. Bytes are written incrementally as each piece arrives;
-the implementation never waits for a whole range and commits only after every range has completed.
+absolute offset where the batch begins. Received pieces are buffered per active range and written
+in bounded batches: a range accumulates pending pieces up to an internal 256 KiB (`262144`-byte)
+threshold, flushes the pending batch in one `Common.writeAllAt` call at
+`range.offset + (received - pendingBytes)` when appending a piece would carry it past the
+threshold, and writes a piece of 256 KiB or more directly at `range.offset + received` after
+flushing any pending batch. Remaining pending bytes are flushed when the range completes and
+before commit; the implementation commits only after every range has completed with its planned
+length and its pending bytes are flushed.
 
 - **Success:** after every range completes with exactly its planned length, the handle is closed
   through `LeanIn.FS.File.close` and the temporary path is renamed to `destination` with
@@ -148,9 +154,10 @@ the implementation never waits for a whole range and commits only after every ra
   the file action reports cancellation); the temporary path is removed best-effort and the
   destination is left unchanged (for example, a directory already at the destination path stays
   intact).
-- **Failure or cancellation:** without renaming, every active range stream is closed best-effort,
-  the temporary handle is closed best-effort, and the temporary path is removed best-effort with
-  `IO.FS.removeFile`; removal errors are ignored and the original typed failure is returned. The
+- **Failure or cancellation:** without renaming, any pending buffered bytes are discarded
+  unflushed, every active range stream is closed best-effort, the temporary handle is closed
+  best-effort, and the temporary path is removed best-effort with `IO.FS.removeFile`; removal
+  errors are ignored and the original typed failure is returned. The
   destination path is never created, replaced, or renamed by a failed download. If removing the
   temporary path itself fails, that file may remain; the destination is still untouched.
 
@@ -170,9 +177,10 @@ before its body is read:
 - If a `Content-Length` header is present it must parse and equal the range length; an invalid or
   mismatched value is refused. An omitted `Content-Length` is allowed (for example chunked
   bodies).
-- While reading, each `.data` piece is written immediately at `range.offset + received`;
-  `.trailers` and empty data pieces are ignored. A piece that would make the received count exceed
-  `range.length` is refused, and the body ending before `range.length` bytes is refused.
+- While reading, each `.data` piece is accepted into the range's pending buffer, or written
+  directly at `range.offset + received` when it is at least 256 KiB; `.trailers` and empty data
+  pieces are ignored. A piece that would make the received count exceed `range.length` is refused,
+  and the body ending before `range.length` bytes is refused.
 
 A `Content-Range` or status/header refusal on an open range closes that stream best-effort and
 returns `.range { index, range, failure := .object (.build detail) }`. A non-cancellation
@@ -188,16 +196,18 @@ pooled))` ranged exchanges are open and outstanding at once: the caller's concur
 the pooled transport's total per-worker HTTP/1.1 connection capacity so pre-opened ranges cannot
 fill every worker's connection pool before any body is read. The implementation fills up to `min
 activeRangeLimit remainingRanges` slots by opening each next range in plan order through
-`runPooled`, then pulls one piece from the active stream chosen in round-robin order, writes it at
-its offset, and removes a range only when its stream ends with the exact planned length; a freed
-slot is refilled from the remaining plan immediately.
+`runPooled`, then pulls one piece from the active stream chosen in round-robin order, accepts it
+into that range's pending buffer (flushing in bounded batches as described above), and removes a
+range only when its stream ends with the exact planned length and its pending bytes are flushed; a
+freed slot is refilled from the remaining plan immediately.
 
-With the default non-retaining streaming, memory is bounded by the bound on one carrier read: each
-active range retains only the single piece most recently pulled plus the piece being written, not
-a whole range or the whole object. With `Pooled.Config.retainBody := true`, the engine retains each
-open range's response body, bounded by the stream bound (`streamingBodyBound`), so memory can grow
-with the active range bodies. The plan itself holds range records only. The checks observe at most
-the active-range cap open range exchanges and observe a completed earlier range's bytes in the
+With the default non-retaining streaming, each active range holds at most 256 KiB of pending
+buffered bytes plus the single received piece in flight, so buffered memory is bounded by
+`activeRangeLimit * 256 KiB` plus one in-flight piece, not a whole range or the whole object. With
+`Pooled.Config.retainBody := true`, the engine retains each open range's response body, bounded by
+the stream bound (`streamingBodyBound`), so memory can grow with the active range bodies. The plan
+itself holds range records only. The checks observe at most the active-range cap open range
+exchanges and observe a completed earlier range's bytes in the
 temporary file while a later range's body is still gated.
 
 ## Cancellation
@@ -223,9 +233,9 @@ There are two caller-driven cancellation paths, both returning the whole-transfe
   a stop that fires after `Client.openStream` is entered but before a `StreamHandle` exists cannot
   interrupt the open itself. The request token alone remains cooperative between pieces and opens.
 
-On either path `download` closes all active range streams best-effort, closes the temporary handle
-best-effort, removes the temporary path best-effort, never renames, and leaves the destination
-untouched.
+On either path `download` discards any pending buffered bytes unflushed, closes all active range
+streams best-effort, closes the temporary handle best-effort, removes the temporary path
+best-effort, never renames, and leaves the destination untouched.
 
 ## Loopback peer assumptions and known limits
 
@@ -265,16 +275,17 @@ Current limits:
 ## Pins, build, and checks
 
 `packages/transfer-leanin` requires the root `blob` package at `../..`, `blob-transport-leanin`
-from `../transport-leanin`, `sc-http-lean` at tag `v0.29.0`, and `LeanIn` at tag `v0.34.0`.
+from `../transport-leanin`, `sc-http-lean` at tag `v0.30.0`, and `LeanIn` at tag `v0.34.1`.
 `lake-manifest.json` is generated by `lake update` in that package and is not hand-edited. The
 consumer check package `tests/transfer-leanin-download` requires `blob` from `../..`, `http` at
-`v0.29.0`, `transport-leanin` at `v0.29.0` (subdir), `leanin` at `v0.34.0`,
+`v0.30.0`, `transport-leanin` at `v0.30.0` (subdir), `leanin` at `v0.34.1`,
 `blob-transport-leanin` from `../../packages/transport-leanin`, and `blob-transfer-leanin` from
 `../../packages/transfer-leanin`, and links `-luv -lssl -lcrypto`. The package pins `sc-http-lean`
-at tag `v0.29.0` (manifest revision `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated tag
-object `8d976b36ebe74de3d1b070fb1168aefa09baea40`), `LeanIn` at `v0.34.0` (manifest revision
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`), and `sc_tls` at tag `v0.9.0` (manifest revision
-`d6496a88f9a08288b9fb418a40144095175deb86`).
+at tag `v0.30.0` (manifest revision `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated tag
+object `01b9ff80e9dc85755c6ed035df37d6139c906bf0`), `LeanIn` at `v0.34.1` (manifest revision
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`), and `sc_tls` at tag `v0.9.0` (manifest revision
+`d6496a88f9a08288b9fb418a40144095175deb86`, annotated tag object
+`784ccd30a9c99d6d81b90dce89d148e4ee5d7503`).
 
 From the repository root, inside the flake:
 
@@ -285,7 +296,9 @@ nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 ```
 
 `tests/transfer-leanin-download/run.sh` compiles the loopback peer, builds and runs the download
-contract executable, and prints one `PASS`/`FAIL` line per check, exiting nonzero on a mismatch. It
+contract executable, and then runs the DL7 write-count check through
+`tests/transfer-leanin-download/write-count.sh`; it prints one `PASS`/`FAIL` line per check,
+exiting nonzero on a mismatch. It
 covers:
 
 - **DL1 — coverage and commit.** A declared-length download over an 11-byte object with `chunkSize
@@ -316,3 +329,50 @@ covers:
   with one request each; and with `concurrency = 4` over four gated ranges, the active-range cap
   `min 4 (2 * 1) = 2` opens only two ranges before any body is read, then completes all four with
   no peer `OVER`.
+- **DL7 — write-count contract.** A separate single-download consumer program
+  (`WriteCountContract.lean`, built as `blob-transfer-leanin-download-write-count`) runs one
+  download per process from a fresh temporary directory under `strace -f -e trace=pwrite64 -y`,
+  with `-y` naming the exact temporary path on each trace line. A short 4-byte chunked body for an
+  8-byte declared-length range fails with `.range` and produces zero `pwrite64` calls naming the
+  temporary path (a below-threshold piece writes nothing before the range fails), while the
+  `good8` control writes the temporary path at least once; `write-count.sh` asserts 0 and at least
+  1 respectively.
+
+`tests/transfer-leanin-download/measure-loopback.sh` records paired loopback write-count and
+throughput rows for the LeanIn download route against a loopback RustFS server; see the section
+below.
+
+## Measured loopback write counts and throughput
+
+`measure-loopback.sh` builds the existing `tests/benchmark` LeanIn download executable for the
+current tree and, with `--base <revision>`, for an isolated `git archive` copy of that revision
+(reusing local pinned dependency checkouts when available). It starts the locked nixpkgs RustFS
+package on loopback only (`127.0.0.1`) with temporary data and non-production credentials, then runs
+`http1` and `http2` with `retain=false`, `16 MiB` object, `8 MiB` chunk size, `4` concurrency and
+`3` benchmark iterations for both revisions in one session. For each revision and protocol it
+records `writes` (number of `pwrite64` syscalls naming the downloaded temporary path, observed with
+`strace -f -e trace=pwrite64 -y` over one benchmark iteration) and `wall_ms` and
+`throughput_mib_s` from a separate untraced run.
+
+Clean-tree measurement on the committed batched-write change, run from the repository root in the
+flake:
+
+```bash
+nix develop path:$PWD -c tests/transfer-leanin-download/measure-loopback.sh --base 08510d76746e532b13625c4868c6be724410ea70
+```
+
+Exit status 0. Observed rows (`retain=false`, `bytes=16777216`):
+
+| Revision | Protocol | Writes | Wall ms | Throughput MiB/s |
+| --- | --- | --- | --- | --- |
+| `08510d76746e532b13625c4868c6be724410ea70` (base, per-piece writes) | HTTP/1.1 | 258 | 4112.534 | 11.671 |
+| `08510d76746e532b13625c4868c6be724410ea70` (base, per-piece writes) | HTTP/2 | 2194 | 33945.534 | 1.414 |
+| `dca80f4347e589a96eb4b198183f60eae9a25c5f` (batched writes) | HTTP/1.1 | 66 | 1199.440 | 40.018 |
+| `dca80f4347e589a96eb4b198183f60eae9a25c5f` (batched writes) | HTTP/2 | 66 | 4247.657 | 11.300 |
+
+Limits of these rows: single-host loopback only, so no network or provider storage is exercised and
+no provider performance claim follows; write counts come from a traced one-iteration process while
+throughput comes from a separate untraced three-iteration run; transport piece framing and
+HTTP/1.1 write counts can vary between runs; the base HTTP/2 loopback row is an outlier-dominated
+single measurement and is recorded as observed. These rows make no claim about HTTP/2 DATA
+coalescing, which is a separate transport option and is not enabled by the download route.

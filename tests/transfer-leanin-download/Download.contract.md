@@ -311,9 +311,10 @@ nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
      `GET /bucket/key bytes=0-3` then `GET /bucket/key bytes=4-7` with no `HEAD`; no `OVER`
      record; the first `CENSUS` is `(open=1, maxOpen=1, requested=2, over=0)`; the final
      `CENSUS` has `requested = 2`, `maxOpen = 1`, `over = 0`.
-- **Why:** the download must bound in-flight ranges by the configured concurrency and write
-  received pieces into the temporary file as they arrive rather than buffering the object or
-  waiting for commit.
+- **Why:** the download bounds in-flight ranges by the configured concurrency, buffers each
+  active range's received pieces up to a 256 KiB batching threshold, and flushes them to the
+  temporary file at that threshold or on range completion before commit, without buffering the
+  whole object or waiting for commit.
 - **Reachability:** `prerequisite-blocked`; base old suite passed (DL4 among 214 checks) with the
   old `dl4PoolConfig { maxIdlePerOrigin := 4, now := pure 0 }` and old `download ... executor lp`
   under `withCarrierLoop`; current bytes fail compile at base on the absent new API and signature.
