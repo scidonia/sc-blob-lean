@@ -737,7 +737,7 @@ record "PL14.stdout.no_benchmark_row" "$(ok_if [ "$has_row14" -eq 0 ])" \
   "stdout: $(tr '\n' ' ' <"$out14")"
 
 download_failure14=0
-if grep -Fxq -- "FAIL benchmark: download failed: range 0 failure: transport failure: failed: the connection was lost while carrying the request" "$out14" "$err14"; then
+if grep -Fxq -- "FAIL benchmark: download failed: range 0 failure: transport failure: failed: HTTP/2 response frame budget exceeded: 1024 frames" "$out14" "$err14"; then
   download_failure14=1
 fi
 record "PL14.failure.names_download_failure" "$download_failure14" \

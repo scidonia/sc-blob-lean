@@ -21,11 +21,11 @@ package «blob-transfer-leanin-upload» where
 seam under test. -/
 require blob from "../.."
 
-/-- The shared HTTP package, pinned by the same `v0.29.0` tag the root `blob` package pins. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
+/-- The shared HTTP package, pinned by the same `v0.30.0` tag the root `blob` package pins. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0"
 
-/-- The pooled HTTP/1.1 adapter package, pinned by the same `v0.29.0` tag. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0" / "packages/transport-leanin"
+/-- The pooled HTTP/1.1 adapter package, pinned by the same `v0.30.0` tag. -/
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0" / "packages/transport-leanin"
 
 /-- The `Blob.Transport` instance over the pooled LeanIn HTTP/1.1 route. -/
 require «blob-transport-leanin» from "../../packages/transport-leanin"
@@ -33,10 +33,10 @@ require «blob-transport-leanin» from "../../packages/transport-leanin"
 /-- The transfer foundation and upload module under test. -/
 require «blob-transfer-leanin» from "../../packages/transfer-leanin"
 
-/-- LeanIn is the concurrency runtime the upload route runs over, pinned to `v0.34.0`. This
+/-- LeanIn is the concurrency runtime the upload route runs over, pinned to `v0.34.1`. This
 package declares it directly so its manifest resolves the inherited `leanin-core` package from
 its own LeanIn checkout in a clean tree. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"
 
 /-- The one consumer program: the upload contract. The compiled loopback peer and the artifact
 directory are passed as its arguments. -/

@@ -663,22 +663,37 @@ clock, and assert no timing or memory threshold.
   1. The process exits nonzero.
   2. Stdout contains no `BENCHMARK` row.
   3. The failure output contains the exact line
-     `FAIL benchmark: download failed: range 0 failure: transport failure: failed: the connection was lost while carrying the request`.
+     `FAIL benchmark: download failed: range 0 failure: transport failure: failed: HTTP/2 response frame budget exceeded: 1024 frames`.
   4. The failure output contains the exact line
      `FAIL benchmark run.leanin.download reason=benchmark process failed`.
-  The scenario asserts the observed failure rather than a typed `tooManyFrames` line because the
-  adapter flattens the protocol refusal before this boundary.
+  The scenario asserts the typed bounded `.failed` frame-budget detail outcome: the transport
+  refusal surfaces as a bounded `.failed` detail naming the HTTP/2 response frame budget, rather
+  than a flattened connection-lost detail.
 - **Why:** a retaining response spanning more than the upstream 1024-frame per-stream response
   budget must fail without printing a fabricated benchmark row, and the limitation is pinned
   through the reproducible lane selector.
-- **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
-  observation:** the base script ignores `BENCHMARK_LANE=h2-retaining`, defaults to HTTP/1.1
-  retain=false, completes the bounded 16 MiB single-range download, exits 0, and emits one row
-  `protocol=http1 retain=false`. The scenario's own nonzero-exit and no-row assertions fail at
-  base.
-- **Expected failure at base:** `PL14.run.exit_nonzero` fails with observed exit 0,
-  `PL14.stdout.no_benchmark_row` fails with one row present, and the two failure-line assertions
-  fail because the base emits no failure lines; the bounded HTTP/1.1 download succeeds.
+- **Reachability:** `red` at base revision
+  `b11120f4ce7c23dff3613b3a6c5d1170b33409a9`. **Base observation:** at the base revision the
+  v0.29.0 client flattens the H2 retaining-response budget refusal to the generic
+  connection-lost detail; the base `PL14` invocation prints
+  `FAIL benchmark: download failed: range 0 failure: transport failure: failed: the connection was lost while carrying the request`
+  (the old contract line) and not the typed frame-budget line, so the updated
+  `PL14.failure.names_download_failure` assertion fails at the exact-line comparison. This is
+  changed behavior at an existing boundary, not `new surface`, not `boundary-hang`, and not
+  vacuous. Historical: the initial `PL14` contract was `red` at base
+  `b621add1890946a88ce5932404a923c1b5ad2404`, where the base script ignores
+  `BENCHMARK_LANE=h2-retaining`, defaults to HTTP/1.1 retain=false, completes the bounded
+  16 MiB single-range download, exits 0, and emits one row `protocol=http1 retain=false`; the
+  nonzero-exit and no-row assertions failed at that base.
+- **Expected failure at base:** at `b11120f4ce7c23dff3613b3a6c5d1170b33409a9` the script exits
+  nonzero; `PL14.failure.names_download_failure` fails reporting observed
+  `the connection was lost while carrying the request` expected
+  `HTTP/2 response frame budget exceeded: 1024 frames`; the exit-nonzero, no-row, and
+  run-failure-line assertions pass because the old refusal still fails nonzero with no row.
+  Historical, at `b621add1890946a88ce5932404a923c1b5ad2404`: `PL14.run.exit_nonzero` failed with
+  observed exit 0, `PL14.stdout.no_benchmark_row` failed with one row present, and the two
+  failure-line assertions failed because the base emitted no failure lines; the bounded HTTP/1.1
+  download succeeded.
 - **Mock shape:** the locked loopback RustFS fixture with a temporary volume and decoy
   credentials; a bounded 16 MiB single-range source/destination; no separate fixture file; no real
   cloud service, public network, model, or fixed clock; no timing threshold.

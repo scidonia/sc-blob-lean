@@ -232,11 +232,13 @@ conflicting settings, and invalid lane geometry are refused before build or serv
 LeanIn rows bind `protocol=` and `retain=` to the invocation, while std rows carry
 `protocol=std retain=std`. `docs/benchmark.md` records the observed paired HTTP/1.1 non-retaining
 and retained loopback rows, the paired 16 MiB H2 non-retaining and cleartext `negotiate` rows
-against the HTTP/1.1 baseline, the bounded credit-lane row, and the HTTP/2 retaining-response
-limitation: non-retaining DATA is exempt from the 1024-frame per-stream response budget with
-per-stream receive credit withheld against the 65535-octet default window, retaining responses
-count every frame against `maxFramesPerStreamResponse = 1024` so an over-budget retaining single
-range fails without a row, and the loopback `negotiate` lane is cleartext `h2c` prior knowledge
+against the HTTP/1.1 baseline, and the bounded credit-lane row. The HTTP/2 retaining-response
+limitation is that non-retaining DATA is exempt from the 1024-frame per-stream response budget
+with per-stream receive credit withheld against the 65535-octet default window, while retaining
+responses count every frame against `maxFramesPerStreamResponse = 1024` so an over-budget
+retaining single range fails without a row and reports the typed HTTP/2 response frame-budget
+`.failed` detail (`HTTP/2 response frame budget exceeded: <limit> frames`) rather than the
+generic connection-lost line. The loopback `negotiate` lane is cleartext `h2c` prior knowledge
 with no TLS/ALPN observation (no local TLS peer exists and the GCS HTTPS lane is unrun without
 credentials). Those rows are report-only, not thresholds. The GCS lane is a manual, explicitly
 gated comparison exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`,
@@ -325,16 +327,16 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.29.0`:
+The package pins `sc-http-lean` at tag `v0.30.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0"
 ```
 
-`lake-manifest.json` records the commit `b3e08795ea06af0ec02ef3d3d0487270b57b829f`; the tag is
-annotated (tag object `8d976b36ebe74de3d1b070fb1168aefa09baea40`), so the revision is the
-commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.0`,
-whose manifest revision is `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`, and `sc_tls` at tag
+`lake-manifest.json` records the commit `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`; the tag is
+annotated (tag object `01b9ff80e9dc85755c6ed035df37d6139c906bf0`), so the revision is the
+commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.1`,
+whose manifest revision is `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, and `sc_tls` at tag
 `v0.9.0`, whose annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose
 commit is `d6496a88f9a08288b9fb418a40144095175deb86`.
 
