@@ -42,13 +42,16 @@
 
   ## Failures
 
-  Every refusal is a typed `Blob.Transfer.Failure`: option and multipart-plan refusals are
-  `.options`; file open/size/read/close failures map through `failureOfFs` to `.io` or `.cancelled`;
-  object and multipart failures keep `.transport` (or `.cancelled` for transport cancellation) and
-  `.object`, with undecodable multipart response documents reported as bounded `.object (.build ...)`
-  details. No error text interpolates a source path, credential, URL, upload identifier, header
-  value, or signature. Multipart plan errors that have no `Blob.Transfer.Plan.PlanError` case are
-  reported as `.options` naming the plan condition and its bounded numeric argument.
+  Every refusal is a typed `Blob.Transfer.Failure`: option refusals are `.options`; multipart-plan
+  refusals map each `Blob.S3.Multipart.PlanError` case to its matching
+  `Blob.Transfer.UploadPlanError` as `.uploadPlan`, never flattened into `.options`. File
+  open/size/close failures map through `failureOfFs` to `.io` or `.cancelled`; object and multipart
+  failures keep `.transport` (or `.cancelled` for transport cancellation) and `.object`, with
+  undecodable multipart response documents reported as bounded `.object (.build ...)` details. A
+  failed multipart part attempt is wrapped once, after retry exhaustion or an immediate refusal,
+  as `.part { partNumber, offset, length, failure }` carrying the planned part identity and range
+  plus the mapped underlying failure, including local file read failures and cancellation. No error
+  text interpolates a source path, credential, URL, upload identifier, header value, or signature.
 -/
 import Blob.Transfer
 import Blob.S3.Multipart
@@ -70,19 +73,15 @@ inductive UploadPlan where
   | multipart (plan : Blob.S3.Multipart.Plan)
 deriving Repr, BEq, DecidableEq
 
-/-- Bound a plan-error description to its constructor name and numeric argument; the
-`Blob.Transfer.Plan.PlanError` type has no constructor for the multipart plan limits. -/
-private def multipartPlanErrorDetail : Blob.S3.Multipart.PlanError → String
-  | .emptyInput => "multipart plan refused: emptyInput"
-  | .partSizeZero => "multipart plan refused: partSizeZero"
-  | .partSizeTooSmall partSize =>
-      s!"multipart plan refused: partSizeTooSmall {partSize}"
-  | .partTooLarge largestPartSize =>
-      s!"multipart plan refused: partTooLarge {largestPartSize}"
-  | .inputTooLarge inputLength =>
-      s!"multipart plan refused: inputTooLarge {inputLength}"
-  | .tooManyParts count =>
-      s!"multipart plan refused: tooManyParts {count}"
+/-- Map every S3 multipart plan refusal onto its matching typed upload plan error. -/
+private def mapMultipartPlanError :
+    Blob.S3.Multipart.PlanError → Blob.Transfer.UploadPlanError
+  | .emptyInput => .emptyInput
+  | .partSizeZero => .partSizeZero
+  | .partSizeTooSmall partSize => .partSizeTooSmall partSize
+  | .partTooLarge largestPartSize => .partTooLarge largestPartSize
+  | .inputTooLarge inputLength => .inputTooLarge inputLength
+  | .tooManyParts count => .tooManyParts count
 
 /-- Pure planning: validate options, then select a single streaming `PUT` when
 `length ≤ options.multipartThreshold` (including a zero-length file), otherwise plan parts with
@@ -95,7 +94,7 @@ def planUpload (length : Nat) (options : Blob.Transfer.UploadOptions) :
   else
     match Blob.S3.Multipart.plan length options.partSize with
     | .ok plan => pure (.multipart plan)
-    | .error error => throw (.options (multipartPlanErrorDetail error))
+    | .error error => throw (.uploadPlan (mapMultipartPlanError error))
 
 /-! ## Failure mapping -/
 
@@ -226,6 +225,12 @@ private def uploadPartWithRetry (pooled : Pooled) (client : Blob.Client PooledM)
     (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (uploadId : String)
     (part : Blob.S3.Multipart.PlannedPart) (options : Blob.Transfer.UploadOptions) :
     IO (Except Blob.Transfer.Failure String) := do
+  let partScoped (failure : Blob.Transfer.Failure) : Blob.Transfer.Failure :=
+    .part
+      { partNumber := part.partNumber
+        offset := part.offset
+        length := part.length
+        failure := failure }
   let mut outcome : Option (Except Blob.Transfer.Failure String) := none
   let mut attempt := 1
   while attempt <= options.maxAttempts && outcome.isNone do
@@ -237,7 +242,7 @@ private def uploadPartWithRetry (pooled : Pooled) (client : Blob.Client PooledM)
           (.source source))
     match ← failureSlot.atomically do return (← get) with
     | some error =>
-        outcome := some (.error (failureOfFs error))
+        outcome := some (.error (partScoped (failureOfFs error)))
     | none =>
         match result with
         | .ok etag => outcome := some (.ok etag)
@@ -246,9 +251,9 @@ private def uploadPartWithRetry (pooled : Pooled) (client : Blob.Client PooledM)
             if retryable && attempt < options.maxAttempts then
               pure ()
             else
-              outcome := some (.error (mapMultipartFailure failure))
+              outcome := some (.error (partScoped (mapMultipartFailure failure)))
     attempt := attempt + 1
-  pure (outcome.getD (.error (.options "maxAttempts must be positive")))
+  pure (outcome.getD (.error (partScoped (.options "maxAttempts must be positive"))))
 
 private structure PartUploadState where
   nextIndex : Nat

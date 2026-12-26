@@ -43,11 +43,14 @@ API, preconditions, and checks.
 
 `BlobTransferLeanin.Upload` exposes `UploadPlan`, `planUpload`, and `uploadFile` in namespace
 `Blob.Transfer.Leanin`. `planUpload` validates `UploadOptions` and selects a single streaming
-`PUT` at or below `multipartThreshold` or a multipart plan above it; `uploadFile` streams file
-bytes positionally from one `LeanIn.FS.File` handle through a bounded-chunk `Http.BodySource`,
-uploads parts concurrently with `options.concurrency` bounded in flight, retries retryable part
-failures up to `options.maxAttempts`, and completes or aborts with typed `Blob.Transfer.Failure`
-results. Run `uploadFile` from an unpinned task over a `Pooled` built with `Pooled.create` over a
+`PUT` at or below `multipartThreshold` or a multipart plan above it; option refusals stay
+`.options` while multipart plan refusals return typed `Failure.uploadPlan` carrying
+`Blob.Transfer.UploadPlanError`. `uploadFile` streams file bytes positionally from one
+`LeanIn.FS.File` handle through a bounded-chunk `Http.BodySource`, uploads parts concurrently
+with `options.concurrency` bounded in flight, retries retryable part failures up to
+`options.maxAttempts`, and completes or aborts with typed `Blob.Transfer.Failure` results; a
+failed multipart part returns `Failure.part` carrying its part number, range, and underlying
+failure. Run `uploadFile` from an unpinned task over a `Pooled` built with `Pooled.create` over a
 caller-owned started-carrier executor and closed with `Pooled.close`; every transport operation
 runs through `runPooled`, so the adapter selects a worker lane per operation and multipart
 `IO.asTask` workers need no owner-thread driver. See `docs/transfer-leanin-upload.md` for the API,

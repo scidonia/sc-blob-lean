@@ -246,11 +246,13 @@ private def transportErrorText : TransportError → String
 
 private def transferFailureText : Blob.Transfer.Failure → String
   | .plan _ => "plan failure"
+  | .uploadPlan _ => "upload plan failure"
   | .options detail => s!"options failure: {detail}"
   | .io detail => s!"io failure: {detail}"
   | .transport cause => s!"transport failure: {transportErrorText cause}"
   | .object (.transport cause) => s!"object transport failure: {transportErrorText cause}"
   | .object _ => "object failure"
+  | .part _ => "part failure"
   | .cancelled => "cancelled"
 
 private def downloadFailureText : Blob.Transfer.Leanin.DownloadFailure → String

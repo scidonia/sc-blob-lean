@@ -84,9 +84,11 @@ private def failureClass : Blob.Transfer.Failure → String
   | .cancelled => "cancelled"
   | .io _ => "io"
   | .plan _ => "plan"
+  | .uploadPlan _ => "uploadPlan"
   | .options _ => "options"
   | .transport _ => "transport"
   | .object _ => "object"
+  | .part _ => "part"
 
 /-! ## XFER1 — Common file helpers over LeanIn.FS.File round-trip and commit -/
 
