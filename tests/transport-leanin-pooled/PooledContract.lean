@@ -33,7 +33,19 @@
   * POOL9: `Pooled.close` called from one of the pool executor's own worker lanes returns typed
     busy and leaves the client open for a later buffered exchange;
   * POOL10: a buffered `/large` response over the configured `maxBodyBytes` bound is refused with
-    the typed wire `bodyTooLarge` limit.
+    the typed wire `bodyTooLarge` limit;
+  * POOL11: `Pooled.Config.coalesceChunkSize` defaults to `none` and `Pooled.create` accepts
+    `none`, `some 0`, and `some 65536` while `Pooled.close` succeeds;
+  * POOL12: configured coalescing preserves non-retaining `/streamed` delivery order, bytes,
+    trailers, completion, and the peer request record;
+  * POOL13: configured coalescing preserves retaining `/streamed` delivery order, bytes, trailers,
+    completion, and the peer request record;
+  * POOL14: configured coalescing preserves close-on-abandon and a later buffered exchange on a
+    distinct accept;
+  * POOL15: configured coalescing with an already-signalled stop refuses a streaming open as
+    `.protocol .cancelled` before any peer request, while a live control exchange succeeds;
+  * POOL16: configured coalescing with explicit `.http2` preserves the HTTP/1.1-peer streaming
+    `.failed` connection failure and the HTTP/1.1 control exchange on the same peer.
 
   The peer's structured `ACCEPT`/`REQUEST`/`CLOSED` records are parsed and bound by accept id,
   ordinal, and path; assertions compare parsed values, not tokens in concatenated text. The
@@ -298,6 +310,14 @@ private def liveControls : IO TransportLeanin.Controls := do
   pure { hooks := hooks
          clock := LeanIn.Runtime.Clock.live hooks
          stop := ← newStop }
+
+private def stoppedControls : IO TransportLeanin.Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let stop ← newStop
+  LeanIn.Task.Cancel.set stop.token
+  pure { hooks := hooks
+         clock := LeanIn.Runtime.Clock.live hooks
+         stop := stop }
 
 private def createPool (reporter : Reporter) (label : String) (executor : CheckExecutor)
     (config : Pooled.Config) : IO (Option Pooled) := do
@@ -861,6 +881,293 @@ private def checkPool10 (reporter : Reporter) (executable : String) : IO Unit :=
           reporter.checkEq "POOL10 request ordinal" 1 request.ordinal
           reporter.checkEq "POOL10 request path" "/large" request.path
 
+/-! ## POOL11 -/
+
+private def checkPool11 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun _ => do
+    reporter.checkEq "POOL11 default coalesceChunkSize is none" (none : Option Nat)
+      ({} : Pooled.Config).coalesceChunkSize
+    let configs : List (String × Pooled.Config) :=
+      [ ("none", { coalesceChunkSize := none }),
+        ("some 0", { coalesceChunkSize := some 0 }),
+        ("some 65536", { coalesceChunkSize := some 65536 }) ]
+    for (label, config) in configs do
+      match ← Pooled.create executor config liveControls with
+      | .error error =>
+          reporter.fail s!"POOL11 create accepts coalesceChunkSize {label}" (reprStr error)
+      | .ok pooled => do
+          reporter.pass s!"POOL11 create accepts coalesceChunkSize {label}"
+          match ← Pooled.close pooled with
+          | none => reporter.pass s!"POOL11 close after coalesceChunkSize {label} returns none"
+          | some error =>
+              reporter.fail s!"POOL11 close after coalesceChunkSize {label} returns none"
+                s!"expected none, got some {reprStr error}"
+
+/-! ## POOL12 -/
+
+private def checkPool12 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    withPool reporter "POOL12" executor { coalesceChunkSize := some 65536 } fun pool => do
+      match ← readStreamedToEnd reporter "POOL12" peer pool with
+      | none => pure ()
+      | some (first, remaining) => do
+          let full := remaining.data.foldl (· ++ ·) first
+          reporter.checkEq "POOL12 full body concatenation is hello-world" "hello world"
+            (textOf full)
+          reporter.checkEq "POOL12 full body is 11 octets" 11 full.size
+          reporter.checkEq "POOL12 exactly one trailer section" 1 remaining.trailers.size
+          let trailerFields :=
+            remaining.trailers.toList.flatMap (·.toList)
+          reporter.checkEq "POOL12 trailer fields are exactly X-Trailer=yes"
+            [({ name := "X-Trailer", value := "yes" } : TrailerPair)] trailerFields
+          reporter.check
+            "POOL12 trailer section arrives after the remaining data"
+            (match remaining.tags.back? with
+             | some tag => tag == "trailers:X-Trailer=yes"
+             | none => false)
+          match ← acceptAndRequest reporter "POOL12 peer" peer with
+          | none => pure ()
+          | some (acceptId, request) => do
+              reporter.checkEq "POOL12 request accept id" acceptId request.acceptId
+              reporter.checkEq "POOL12 request ordinal" 1 request.ordinal
+              reporter.checkEq "POOL12 request path" "/streamed" request.path
+
+/-! ## POOL13 -/
+
+private def checkPool13 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    withPool reporter "POOL13" executor
+        { retainBody := true, coalesceChunkSize := some 65536 } fun pool => do
+      match ← readStreamedToEnd reporter "POOL13" peer pool with
+      | none => pure ()
+      | some (first, remaining) => do
+          let full := remaining.data.foldl (· ++ ·) first
+          reporter.checkEq "POOL13 full body concatenation is hello-world" "hello world"
+            (textOf full)
+          reporter.checkEq "POOL13 full body is 11 octets" 11 full.size
+          reporter.checkEq "POOL13 exactly one trailer section" 1 remaining.trailers.size
+          let trailerFields :=
+            remaining.trailers.toList.flatMap (·.toList)
+          reporter.checkEq "POOL13 trailer fields are exactly X-Trailer=yes"
+            [({ name := "X-Trailer", value := "yes" } : TrailerPair)] trailerFields
+          reporter.check
+            "POOL13 trailer section arrives after the remaining data"
+            (match remaining.tags.back? with
+             | some tag => tag == "trailers:X-Trailer=yes"
+             | none => false)
+          match ← acceptAndRequest reporter "POOL13 peer" peer with
+          | none => pure ()
+          | some (acceptId, request) => do
+              reporter.checkEq "POOL13 request accept id" acceptId request.acceptId
+              reporter.checkEq "POOL13 request ordinal" 1 request.ordinal
+              reporter.checkEq "POOL13 request path" "/streamed" request.path
+
+/-! ## POOL14 -/
+
+private def checkPool14 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    withPool reporter "POOL14" executor { coalesceChunkSize := some 65536 } fun pool => do
+      let abandonRequest := requestFor peer.port "/abandon"
+      match ← runPooled pool (Blob.Transport.streaming abandonRequest) with
+      | .error error => reporter.fail "POOL14 open abandon stream" (reprStr error)
+      | .ok stream => do
+          reporter.checkEq "POOL14 abandon head status is 200" 200
+            stream.response.status.code
+          match ← runPooled pool stream.next with
+          | .error error => reporter.fail "POOL14 first abandon piece" (reprStr error)
+          | .ok (some (.data bytes)) => do
+              reporter.checkEq "POOL14 first abandon piece is hello" "hello" (textOf bytes)
+              runPooled pool stream.close
+              match ← acceptAndRequest reporter "POOL14 abandoned" peer with
+              | none => pure ()
+              | some (abandonedId, abandonRecord) => do
+                  reporter.checkEq "POOL14 abandoned request accept id" abandonedId
+                    abandonRecord.acceptId
+                  reporter.checkEq "POOL14 abandoned request ordinal" 1
+                    abandonRecord.ordinal
+                  reporter.checkEq "POOL14 abandoned request path" "/abandon"
+                    abandonRecord.path
+                  match ← expectClosed reporter "POOL14 peer observes close" peer with
+                  | none => pure ()
+                  | some closedId => do
+                      reporter.checkEq "POOL14 CLOSED names the abandoned accept" abandonedId
+                        closedId
+                      let fixedRequest := requestFor peer.port "/fixed"
+                      match ← runPooled pool (Blob.Transport.buffered fixedRequest) with
+                      | .error error =>
+                          reporter.fail "POOL14 later buffered exchange" (reprStr error)
+                      | .ok response => do
+                          reporter.checkEq "POOL14 later buffered status" 200
+                            response.status.code
+                          reporter.checkEq "POOL14 later buffered body" "hello"
+                            (textOf response.body)
+                          match ← acceptAndRequest reporter "POOL14 later" peer with
+                          | none => pure ()
+                          | some (secondId, laterRecord) => do
+                              reporter.check
+                                "POOL14 later exchange uses a distinct accept"
+                                (secondId != abandonedId)
+                              reporter.checkEq "POOL14 later request accept id" secondId
+                                laterRecord.acceptId
+                              reporter.checkEq "POOL14 later request ordinal" 1
+                                laterRecord.ordinal
+                              reporter.checkEq "POOL14 later request path" "/fixed"
+                                laterRecord.path
+                              reporter.check
+                                "POOL14 no second request on the abandoned accept"
+                                (laterRecord.acceptId != abandonedId &&
+                                 abandonRecord.path == "/abandon")
+          | .ok none =>
+              reporter.fail "POOL14 first abandon piece"
+                "the stream ended before any data"
+          | .ok (some (.trailers _)) =>
+              reporter.fail "POOL14 first abandon piece" "expected data, got trailers"
+
+/-! ## POOL15 -/
+
+private def checkPool15 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    match ← Pooled.create executor { coalesceChunkSize := some 65536 } stoppedControls with
+    | .error error => reporter.fail "POOL15 stopped pool create" (reprStr error)
+    | .ok stoppedPool => do
+        try
+          let streamedRequest := requestFor peer.port "/streamed"
+          match ← runPooled stoppedPool (Blob.Transport.streaming streamedRequest) with
+          | .error (.protocol .cancelled) =>
+              reporter.pass
+                "POOL15 pre-signalled stop refuses streaming open as protocol cancelled"
+          | .error other =>
+              reporter.fail "POOL15 pre-signalled stop refuses streaming open"
+                s!"expected .protocol .cancelled, got {reprStr other}"
+          | .ok stream => do
+              reporter.fail "POOL15 pre-signalled stop refuses streaming open"
+                "expected .protocol .cancelled, got a live stream"
+              runPooled stoppedPool stream.close
+        finally
+          closePool reporter "POOL15 stopped pool" stoppedPool
+    withPool reporter "POOL15 live control" executor
+        { coalesceChunkSize := some 65536 } fun livePool => do
+      let fixedRequest := requestFor peer.port "/fixed"
+      match ← runPooled livePool (Blob.Transport.buffered fixedRequest) with
+      | .error error =>
+          reporter.fail "POOL15 live control buffered exchange" (reprStr error)
+      | .ok response => do
+          reporter.checkEq "POOL15 live control buffered status" 200 response.status.code
+          reporter.checkEq "POOL15 live control buffered body" "hello"
+            (textOf response.body)
+    let events ← stopAndDrainEvents reporter "POOL15 peer drain" peer
+    let accepts := events.filter fun event => event.kind == "ACCEPT"
+    let requests := events.filter fun event => event.kind == "REQUEST"
+    reporter.checkEq "POOL15 peer emits exactly one ACCEPT" 1 accepts.size
+    reporter.checkEq "POOL15 peer emits exactly one REQUEST" 1 requests.size
+    match accepts.toList, requests.toList with
+    | [accept], [request] => do
+        reporter.checkEq "POOL15 request accept id" accept.acceptId request.acceptId
+        reporter.checkEq "POOL15 request ordinal" 1 request.ordinal
+        reporter.checkEq "POOL15 request path" "/fixed" request.path
+    | _, _ =>
+        reporter.fail "POOL15 peer records bind one accept and one request"
+          s!"accepts {accepts.size}, requests {requests.size}"
+    let streamedRequests := events.filter fun event =>
+      event.kind == "REQUEST" && event.path == "/streamed"
+    reporter.checkEq "POOL15 no REQUEST path /streamed" 0 streamedRequests.size
+
+/-! ## POOL16 -/
+
+private def checkPool16 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    match ← createPool reporter "POOL16 http2 pool" executor
+        { protocol := .http2, coalesceChunkSize := some 65536 } with
+    | none => pure ()
+    | some http2Pool =>
+      match ← createPool reporter "POOL16 http1 pool" executor {} with
+      | none => closePool reporter "POOL16 http2 pool" http2Pool
+      | some http1Pool => do
+        let events ← try
+          let streamedRequest := requestFor peer.port "/streamed"
+          match ← runPooled http2Pool (Blob.Transport.streaming streamedRequest) with
+          | .error (.failed detail) =>
+              reporter.checkEq
+                "POOL16 explicit http2 streaming under coalescing on an HTTP/1.1 peer returns typed failed"
+                "the connection was lost while carrying the request" detail
+          | .error (.unsupported _) =>
+              reporter.fail
+                "POOL16 explicit http2 streaming under coalescing on an HTTP/1.1 peer returns typed failed"
+                "got the retired .unsupported non-retaining refusal"
+          | .error other =>
+              reporter.fail
+                "POOL16 explicit http2 streaming under coalescing on an HTTP/1.1 peer returns typed failed"
+                s!"expected .failed, got {reprStr other}"
+          | .ok stream => do
+              reporter.fail
+                "POOL16 explicit http2 streaming under coalescing on an HTTP/1.1 peer returns typed failed"
+                "expected a typed .failed, got a live stream"
+              runPooled http2Pool stream.close
+          let fixedRequest := requestFor peer.port "/fixed"
+          match ← runPooled http1Pool (Blob.Transport.buffered fixedRequest) with
+          | .error error => reporter.fail "POOL16 http1 control exchange" (reprStr error)
+          | .ok response => do
+              reporter.checkEq "POOL16 http1 control status" 200 response.status.code
+              reporter.checkEq "POOL16 http1 control body" "hello" (textOf response.body)
+          stopAndDrainEvents reporter "POOL16 peer drain" peer
+        finally
+          closePool reporter "POOL16 http1 pool" http1Pool
+          closePool reporter "POOL16 http2 pool" http2Pool
+        let eventList := events.toList
+        let eventAt (idx : Nat) : Option PeerEvent := eventList[idx]?
+        reporter.checkEq "POOL16 peer event count is five" 5 events.size
+        match eventAt 0 with
+        | some event =>
+            reporter.check "POOL16 first event is ACCEPT 1"
+              (event.kind == "ACCEPT" && event.acceptId == 1)
+        | none =>
+            reporter.fail "POOL16 first event is ACCEPT 1"
+              "the peer emitted no events"
+        match eventAt 1 with
+        | some event => do
+            reporter.check "POOL16 second event is REQUEST"
+              (event.kind == "REQUEST")
+            reporter.checkEq "POOL16 second event accept id" 1 event.acceptId
+            reporter.checkEq "POOL16 second event ordinal" 1 event.ordinal
+            reporter.checkEq "POOL16 second event path is the h2c preface star" "*"
+              event.path
+        | none =>
+            reporter.fail "POOL16 second event is REQUEST"
+              "the peer emitted no second event"
+        match eventAt 2 with
+        | some event =>
+            reporter.check "POOL16 third event is CLOSED 1"
+              (event.kind == "CLOSED" && event.acceptId == 1)
+        | none =>
+            reporter.fail "POOL16 third event is CLOSED 1"
+              "the peer emitted no third event"
+        match eventAt 3 with
+        | some event =>
+            reporter.check "POOL16 fourth event is ACCEPT 2"
+              (event.kind == "ACCEPT" && event.acceptId == 2)
+        | none =>
+            reporter.fail "POOL16 fourth event is ACCEPT 2"
+              "the peer emitted no fourth event"
+        match eventAt 4 with
+        | some event => do
+            reporter.check "POOL16 fifth event is REQUEST"
+              (event.kind == "REQUEST")
+            reporter.checkEq "POOL16 fifth event accept id" 2 event.acceptId
+            reporter.checkEq "POOL16 fifth event ordinal" 1 event.ordinal
+            reporter.checkEq "POOL16 fifth event path" "/fixed" event.path
+        | none =>
+            reporter.fail "POOL16 fifth event is REQUEST"
+              "the peer emitted no fifth event"
+        let streamedRequests := eventList.filter fun event =>
+          event.kind == "REQUEST" && event.path == "/streamed"
+        reporter.checkEq "POOL16 no REQUEST path /streamed" 0 streamedRequests.length
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -880,6 +1187,12 @@ def run (args : List String) : IO UInt32 := do
   checkPool8 reporter executable
   checkPool9 reporter executable
   checkPool10 reporter executable
+  checkPool11 reporter executable
+  checkPool12 reporter executable
+  checkPool13 reporter executable
+  checkPool14 reporter executable
+  checkPool15 reporter executable
+  checkPool16 reporter executable
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

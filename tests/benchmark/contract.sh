@@ -52,6 +52,7 @@ out1="$tmp_dir/d7b1.out"
 err1="$tmp_dir/d7b1.err"
 
 env \
+  -u BENCHMARK_COALESCE_CHUNK_SIZE \
   AWS_ACCESS_KEY_ID=decoy-aws-access-key \
   AWS_SECRET_ACCESS_KEY=decoy-aws-secret-key \
   AWS_ENDPOINT_URL=http://127.0.0.1:1 \
@@ -127,7 +128,7 @@ field() {
 
 required_fields=(route mode direction bytes iterations bytes_total wall_ns wall_ms \
   throughput_mib_s latency_min_ms latency_median_ms latency_max_ms cpu_user_ms cpu_sys_ms \
-  peak_rss_kib verified status)
+  peak_rss_kib verified status coalesce)
 
 expected_route_for() {
   case "$1" in
@@ -138,12 +139,22 @@ expected_route_for() {
   esac
 }
 
+expected_coalesce_for() {
+  local mode=${1%%/*}
+  if [ "$mode" = "std" ]; then
+    printf '%s' "std"
+  else
+    printf '%s' "none"
+  fi
+}
+
 check_row() {
   local key=$1 idx=${2:-}
   local mode=${key%%/*}
   local direction=${key#*/}
   local prefix="D7B1.$key"
   local parse_ok parse_detail missing_fields field_name expected_route
+  local expected_coalesce actual_coalesce
   local bytes iterations bytes_total expected_total relation
   local wall_ns wall_ms throughput
   local lmin lmed lmax
@@ -181,6 +192,11 @@ check_row() {
     "mode='$actual_mode' expected='$mode'"
   record "$prefix.direction_bind" "$(ok_if [ "$actual_direction" = "$direction" ])" \
     "direction='$actual_direction' expected='$direction'"
+
+  expected_coalesce=$(expected_coalesce_for "$key")
+  actual_coalesce=$(field "$idx" coalesce)
+  record "$prefix.coalesce_bind" "$(ok_if [ "$actual_coalesce" = "$expected_coalesce" ])" \
+    "coalesce='$actual_coalesce' expected='$expected_coalesce'"
 
   bytes=$(field "$idx" bytes)
   iterations=$(field "$idx" iterations)
@@ -311,7 +327,7 @@ record "D7B1.output.decoy_credentials_absent" "$(ok_if [ -z "$leaked" ])" \
 out2="$tmp_dir/d7b2.out"
 err2="$tmp_dir/d7b2.err"
 
-env BENCHMARK_MODES=bogus tests/benchmark/run.sh >"$out2" 2>"$err2"
+env -u BENCHMARK_COALESCE_CHUNK_SIZE BENCHMARK_MODES=bogus tests/benchmark/run.sh >"$out2" 2>"$err2"
 status2=$?
 
 record "D7B2.run.exit_nonzero" "$(ok_if [ "$status2" -ne 0 ])" "exit=$status2"

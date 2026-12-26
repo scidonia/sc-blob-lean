@@ -28,8 +28,14 @@
 #   BENCHMARK_DIRECTIONS=download,upload  comma-separated directions
 #   BENCHMARK_PROTOCOL=http1|http2|negotiate  LeanIn protocol preference (default http1)
 #   BENCHMARK_RETAIN=0|1                 body retention (default 0; row retain=true|false)
-#   BENCHMARK_LANE=default|h2-nonretaining|h2-retaining|negotiate
-#                                       named lane selector (default: manual protocol/retain)
+#   BENCHMARK_COALESCE_CHUNK_SIZE=<n>    H2 DATA coalescing target in octets; unset, empty, or 0
+#                                       disables (row coalesce=none), a positive integer enables
+#                                       (row coalesce=<n>; std rows report coalesce=std)
+#   BENCHMARK_LANE=default|h2-nonretaining|h2-nonretaining-coalesce|h2-retaining|negotiate
+#                                       named lane selector (default: manual settings). The
+#                                       h2-nonretaining-coalesce lane enables coalescing with
+#                                       BENCHMARK_COALESCE_CHUNK_SIZE when positive, else 65536;
+#                                       the other named lanes refuse a positive coalescing value.
 # GCS lane only (the default lane ignores these):
 #   BENCHMARK_GCS=1                     select the GCS lane
 #   BENCHMARK_GCS_BUCKET=<bucket>       required with BENCHMARK_GCS=1
@@ -173,14 +179,22 @@ require_uint BENCHMARK_PART_SIZE "$part_size" positive
 require_uint BENCHMARK_MAX_ATTEMPTS "$max_attempts" positive
 require_uint BENCHMARK_MULTIPART_THRESHOLD "$multipart_threshold" nonnegative
 
+# Effective HTTP/2 DATA coalescing target: 0 means disabled, a positive integer enables.
+coalesce_raw=${BENCHMARK_COALESCE_CHUNK_SIZE:-}
+coalesce_chunk_size=0
+if [ -n "$coalesce_raw" ]; then
+  require_uint BENCHMARK_COALESCE_CHUNK_SIZE "$coalesce_raw" nonnegative
+  coalesce_chunk_size=$((10#$coalesce_raw))
+fi
+
 lane=${BENCHMARK_LANE:-}
 if [ -z "$lane" ]; then
   lane=default
 fi
 case "$lane" in
   default) ;;
-  h2-nonretaining | h2-retaining | negotiate) ;;
-  *) fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got '$lane'" ;;
+  h2-nonretaining | h2-nonretaining-coalesce | h2-retaining | negotiate) ;;
+  *) fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-nonretaining-coalesce, h2-retaining, or negotiate, got '$lane'" ;;
 esac
 if [ "$lane" != "default" ]; then
   if [ -n "${BENCHMARK_PROTOCOL:-}" ] || [ -n "${BENCHMARK_RETAIN:-}" ]; then
@@ -188,17 +202,36 @@ if [ "$lane" != "default" ]; then
   fi
   case "$lane" in
     h2-nonretaining)
+      if decimal_gt "$coalesce_chunk_size" 0; then
+        fail "config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is $lane"
+      fi
       protocol=http2
       retain=0
       if ! decimal_gt "$bytes" "$chunk_size" || ! decimal_gt "$chunk_size" 65535 || ! decimal_gt "$concurrency" 1; then
         fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=$bytes chunk=$chunk_size concurrency=$concurrency"
       fi
       ;;
+    h2-nonretaining-coalesce)
+      if ! decimal_gt "$coalesce_chunk_size" 0; then
+        coalesce_chunk_size=65536
+      fi
+      protocol=http2
+      retain=0
+      if ! decimal_gt "$bytes" "$chunk_size" || ! decimal_gt "$chunk_size" 65535 || ! decimal_gt "$concurrency" 1; then
+        fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining-coalesce requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=$bytes chunk=$chunk_size concurrency=$concurrency"
+      fi
+      ;;
     h2-retaining)
+      if decimal_gt "$coalesce_chunk_size" 0; then
+        fail "config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is $lane"
+      fi
       protocol=http2
       retain=1
       ;;
     negotiate)
+      if decimal_gt "$coalesce_chunk_size" 0; then
+        fail "config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is $lane"
+      fi
       protocol=negotiate
       retain=0
       ;;
@@ -401,7 +434,7 @@ assert_row() {
   local required
   for required in route mode direction bytes iterations bytes_total wall_ns wall_ms \
       throughput_mib_s latency_min_ms latency_median_ms latency_max_ms cpu_user_ms \
-      cpu_sys_ms peak_rss_kib verified status protocol retain; do
+      cpu_sys_ms peak_rss_kib verified status protocol retain coalesce; do
     if [ -z "${fields[$required]+x}" ] || [ -z "${fields[$required]}" ]; then
       fail "row.$expected_mode.$expected_direction reason=missing field '$required'"
     fi
@@ -427,18 +460,26 @@ assert_row() {
   [ "${fields[verified]}" = "PASS" ] ||
     fail "row.$expected_mode.$expected_direction reason=verified '${fields[verified]}' is not PASS"
 
-  local expected_protocol expected_retain
+  local expected_protocol expected_retain expected_coalesce
   if [ "$expected_mode" = "std" ]; then
     expected_protocol="std"
     expected_retain="std"
+    expected_coalesce="std"
   else
     expected_protocol=$protocol
     expected_retain=$retain_bool
+    if decimal_gt "$coalesce_chunk_size" 0; then
+      expected_coalesce=$coalesce_chunk_size
+    else
+      expected_coalesce="none"
+    fi
   fi
   [ "${fields[protocol]}" = "$expected_protocol" ] ||
     fail "row.$expected_mode.$expected_direction reason=protocol '${fields[protocol]}' does not match '$expected_protocol'"
   [ "${fields[retain]}" = "$expected_retain" ] ||
     fail "row.$expected_mode.$expected_direction reason=retain '${fields[retain]}' does not match '$expected_retain'"
+  [ "${fields[coalesce]}" = "$expected_coalesce" ] ||
+    fail "row.$expected_mode.$expected_direction reason=coalesce '${fields[coalesce]}' does not match '$expected_coalesce'"
 
   local expected_bytes_total=$(( bytes * iterations ))
   [ "${fields[bytes]}" = "$bytes" ] ||
@@ -510,6 +551,7 @@ for mode in "${mode_list[@]}"; do
       "BENCHMARK_MULTIPART_THRESHOLD=$multipart_threshold"
       "BENCHMARK_PROTOCOL=$protocol"
       "BENCHMARK_RETAIN=$retain"
+      "BENCHMARK_COALESCE_CHUNK_SIZE=$coalesce_chunk_size"
       "BENCHMARK_WORK_DIR=$work_dir")
     if [ -n "${PATH:-}" ]; then
       client_env+=("PATH=$PATH")

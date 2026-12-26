@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Behavior contract runner for the protocol, retain, and lane selection of tests/benchmark/run.sh
-# (PL1-PL15).
+# Behavior contract runner for the protocol, retain, lane, and coalescing selection of
+# tests/benchmark/run.sh (PL1-PL22).
 #
 # Invokes the loopback transfer benchmark from the repository root for each scenario, parses
 # BENCHMARK rows as structured key=value fields, prints one PASS/FAIL line per assertion, and exits
@@ -79,6 +79,7 @@ run_scenario() {
     -u BENCHMARK_PROTOCOL \
     -u BENCHMARK_RETAIN \
     -u BENCHMARK_LANE \
+    -u BENCHMARK_COALESCE_CHUNK_SIZE \
     -u BENCHMARK_MODES \
     -u BENCHMARK_DIRECTIONS \
     AWS_ACCESS_KEY_ID=decoy-aws-access-key \
@@ -105,6 +106,7 @@ run_single_range_scenario() {
     -u BENCHMARK_PROTOCOL \
     -u BENCHMARK_RETAIN \
     -u BENCHMARK_LANE \
+    -u BENCHMARK_COALESCE_CHUNK_SIZE \
     -u BENCHMARK_MODES \
     -u BENCHMARK_DIRECTIONS \
     AWS_ACCESS_KEY_ID=decoy-aws-access-key \
@@ -132,6 +134,7 @@ run_lane_scenario() {
     -u BENCHMARK_PROTOCOL \
     -u BENCHMARK_RETAIN \
     -u BENCHMARK_LANE \
+    -u BENCHMARK_COALESCE_CHUNK_SIZE \
     -u BENCHMARK_MODES \
     -u BENCHMARK_DIRECTIONS \
     AWS_ACCESS_KEY_ID=decoy-aws-access-key \
@@ -257,7 +260,7 @@ parse_row() {
 
 required_fields=(route mode direction bytes iterations bytes_total wall_ns wall_ms \
   throughput_mib_s latency_min_ms latency_median_ms latency_max_ms cpu_user_ms cpu_sys_ms \
-  peak_rss_kib verified status protocol retain)
+  peak_rss_kib verified status protocol retain coalesce)
 
 expected_route_for() {
   case "$1" in
@@ -286,13 +289,23 @@ expected_retain_for() {
   fi
 }
 
+expected_coalesce_for() {
+  local mode=${1%%/*}
+  if [ "$mode" = "std" ]; then
+    printf '%s' "std"
+  else
+    printf '%s' "$2"
+  fi
+}
+
 check_row() {
-  local name=$1 key=$2 idx=${3:-} expected_protocol_invocation=$4 expected_retain_invocation=$5
+  local name=$1 key=$2 idx=${3:-} expected_protocol_invocation=$4 expected_retain_invocation=$5     expected_coalesce_invocation=$6
   local mode=${key%%/*}
   local direction=${key#*/}
   local prefix="$name.$key"
   local parse_ok parse_detail missing_fields field_name expected_route
   local expected_protocol expected_retain actual_protocol actual_retain
+  local expected_coalesce actual_coalesce
   local bytes iterations bytes_total expected_total relation
   local wall_ns wall_ms throughput
   local lmin lmed lmax
@@ -335,11 +348,15 @@ check_row() {
   expected_retain=$(expected_retain_for "$key" "$expected_retain_invocation")
   actual_protocol=$(field "$idx" protocol)
   actual_retain=$(field "$idx" retain)
+  expected_coalesce=$(expected_coalesce_for "$key" "$expected_coalesce_invocation")
+  actual_coalesce=$(field "$idx" coalesce)
 
   record "$prefix.protocol_bind" "$(ok_if [ "$actual_protocol" = "$expected_protocol" ])" \
     "protocol='$actual_protocol' expected='$expected_protocol'"
   record "$prefix.retain_bind" "$(ok_if [ "$actual_retain" = "$expected_retain" ])" \
     "retain='$actual_retain' expected='$expected_retain'"
+  record "$prefix.coalesce_bind" "$(ok_if [ "$actual_coalesce" = "$expected_coalesce" ])" \
+    "coalesce='$actual_coalesce' expected='$expected_coalesce'"
 
   bytes=$(field "$idx" bytes)
   iterations=$(field "$idx" iterations)
@@ -412,6 +429,7 @@ check_row() {
 
 check_single_row_scenario() {
   local name=$1 out=$2 err=$3 status=$4 expected_protocol=$5 expected_retain=$6
+  local expected_coalesce=${7:-none}
 
   reset_rows
   record "$name.run.exit_zero" "$(ok_if [ "$status" -eq 0 ])" \
@@ -427,7 +445,7 @@ check_single_row_scenario() {
   fi
   check_row "$name" "leanin/download" \
     "$(if [ "$row_total" -eq 1 ]; then printf '0'; fi)" \
-    "$expected_protocol" "$expected_retain"
+    "$expected_protocol" "$expected_retain" "$expected_coalesce"
 
   local leaked=""
   local decoy
@@ -442,6 +460,7 @@ check_single_row_scenario() {
 
 check_lane_scenario() {
   local name=$1 out=$2 err=$3 status=$4 expected_protocol=$5 expected_retain=$6
+  local expected_coalesce=${7:-none}
 
   reset_rows
 
@@ -495,7 +514,8 @@ check_lane_scenario() {
     "duplicate row keys: ${duplicate_keys:-none}"
 
   for key in "${expected_keys[@]}"; do
-    check_row "$name" "$key" "${SLOT[$key]:-}" "$expected_protocol" "$expected_retain"
+    check_row "$name" "$key" "${SLOT[$key]:-}" "$expected_protocol" "$expected_retain" \
+      "$expected_coalesce"
   done
 
   local leaked=""
@@ -558,7 +578,7 @@ record "PL5.rows.count_one" "$(ok_if [ "$row_total5" -eq 1 ])" \
 if [ "$row_total5" -eq 1 ]; then
   parse_row 0
 fi
-check_row "PL5" "leanin/download" "$(if [ "$row_total5" -eq 1 ]; then printf '0'; fi)" "http2" "false"
+check_row "PL5" "leanin/download" "$(if [ "$row_total5" -eq 1 ]; then printf '0'; fi)" "http2" "false" "none"
 
 leaked5=""
 for decoy in decoy-aws-access-key decoy-aws-secret-key; do
@@ -594,7 +614,7 @@ record "PL6.rows.count_one" "$(ok_if [ "$row_total6" -eq 1 ])" \
 if [ "$row_total6" -eq 1 ]; then
   parse_row 0
 fi
-check_row "PL6" "leanin/download" "$(if [ "$row_total6" -eq 1 ]; then printf '0'; fi)" "http2" "true"
+check_row "PL6" "leanin/download" "$(if [ "$row_total6" -eq 1 ]; then printf '0'; fi)" "http2" "true" "none"
 
 leaked6=""
 for decoy in decoy-aws-access-key decoy-aws-secret-key; do
@@ -631,7 +651,7 @@ run_lane_scenario "$out8" "$err8" \
   BENCHMARK_DIRECTIONS=download
 status8=$?
 check_refusal "PL8" "$status8" "$out8" "$err8" \
-  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got 'bogus'"
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-nonretaining-coalesce, h2-retaining, or negotiate, got 'bogus'"
 
 # ---------------------------------------------------------------------------
 # PL9 — non-default lane refuses explicit BENCHMARK_PROTOCOL/BENCHMARK_RETAIN
@@ -798,9 +818,9 @@ if [ "$count15b" -eq 1 ]; then
 fi
 
 check_row "PL15.negotiate" "leanin/download" \
-  "$(if [ "$count15a" -eq 1 ]; then printf '0'; fi)" "negotiate" "false"
+  "$(if [ "$count15a" -eq 1 ]; then printf '0'; fi)" "negotiate" "false" "none"
 check_row "PL15.baseline" "leanin/download" \
-  "$(if [ "$count15b" -eq 1 ]; then printf '1'; fi)" "http1" "false"
+  "$(if [ "$count15b" -eq 1 ]; then printf '1'; fi)" "http1" "false" "none"
 
 bytes15a=$(field 0 bytes)
 bytes15b=$(field 1 bytes)
@@ -828,6 +848,155 @@ for decoy in decoy-aws-access-key decoy-aws-secret-key; do
 done
 record "PL15.output.decoy_credentials_absent" "$(ok_if [ -z "$leaked15" ])" \
   "present: ${leaked15:-none}"
+
+# ---------------------------------------------------------------------------
+# PL16 — h2-nonretaining-coalesce lane emits a verified h2c row with default coalesce=65536
+# ---------------------------------------------------------------------------
+
+out16="$tmp_dir/pl16.out"
+err16="$tmp_dir/pl16.err"
+run_lane_scenario "$out16" "$err16" \
+  BENCHMARK_LANE=h2-nonretaining-coalesce \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_CONCURRENCY=2
+status16=$?
+check_single_row_scenario "PL16" "$out16" "$err16" "$status16" "http2" "false" "65536"
+
+# ---------------------------------------------------------------------------
+# PL17 — manual positive BENCHMARK_COALESCE_CHUNK_SIZE emits a verified row with that value
+# ---------------------------------------------------------------------------
+
+out17="$tmp_dir/pl17.out"
+err17="$tmp_dir/pl17.err"
+run_single_range_scenario "$out17" "$err17" \
+  BENCHMARK_PROTOCOL=http2 \
+  BENCHMARK_RETAIN=0 \
+  BENCHMARK_COALESCE_CHUNK_SIZE=65536 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status17=$?
+check_single_row_scenario "PL17" "$out17" "$err17" "$status17" "http2" "false" "65536"
+
+# ---------------------------------------------------------------------------
+# PL18 — paired control: h2-nonretaining with explicit coalesce 0 emits coalesce=none
+# ---------------------------------------------------------------------------
+
+out18="$tmp_dir/pl18.out"
+err18="$tmp_dir/pl18.err"
+run_lane_scenario "$out18" "$err18" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_COALESCE_CHUNK_SIZE=0 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_CONCURRENCY=2
+status18=$?
+check_single_row_scenario "PL18" "$out18" "$err18" "$status18" "http2" "false" "none"
+
+# ---------------------------------------------------------------------------
+# PL19 — malformed and negative BENCHMARK_COALESCE_CHUNK_SIZE are refused
+# ---------------------------------------------------------------------------
+
+out19a="$tmp_dir/pl19-malformed.out"
+err19a="$tmp_dir/pl19-malformed.err"
+run_lane_scenario "$out19a" "$err19a" \
+  BENCHMARK_COALESCE_CHUNK_SIZE=not-a-number \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status19a=$?
+check_refusal "PL19.malformed" "$status19a" "$out19a" "$err19a" \
+  "FAIL benchmark config.BENCHMARK_COALESCE_CHUNK_SIZE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be a nonnegative integer, got 'not-a-number'"
+
+out19b="$tmp_dir/pl19-negative.out"
+err19b="$tmp_dir/pl19-negative.err"
+run_lane_scenario "$out19b" "$err19b" \
+  BENCHMARK_COALESCE_CHUNK_SIZE=-1 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status19b=$?
+check_refusal "PL19.negative" "$status19b" "$out19b" "$err19b" \
+  "FAIL benchmark config.BENCHMARK_COALESCE_CHUNK_SIZE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be a nonnegative integer, got '-1'"
+
+# ---------------------------------------------------------------------------
+# PL20 — non-coalescing named lanes refuse a positive BENCHMARK_COALESCE_CHUNK_SIZE
+# ---------------------------------------------------------------------------
+
+out20a="$tmp_dir/pl20-h2-nonretaining.out"
+err20a="$tmp_dir/pl20-h2-nonretaining.err"
+run_lane_scenario "$out20a" "$err20a" \
+  BENCHMARK_LANE=h2-nonretaining \
+  BENCHMARK_COALESCE_CHUNK_SIZE=65536 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_CONCURRENCY=2
+status20a=$?
+check_refusal "PL20.h2-nonretaining" "$status20a" "$out20a" "$err20a" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is h2-nonretaining"
+
+out20b="$tmp_dir/pl20-h2-retaining.out"
+err20b="$tmp_dir/pl20-h2-retaining.err"
+run_single_range_scenario "$out20b" "$err20b" \
+  BENCHMARK_LANE=h2-retaining \
+  BENCHMARK_COALESCE_CHUNK_SIZE=65536 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status20b=$?
+check_refusal "PL20.h2-retaining" "$status20b" "$out20b" "$err20b" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is h2-retaining"
+
+out20c="$tmp_dir/pl20-negotiate.out"
+err20c="$tmp_dir/pl20-negotiate.err"
+run_lane_scenario "$out20c" "$err20c" \
+  BENCHMARK_LANE=negotiate \
+  BENCHMARK_COALESCE_CHUNK_SIZE=65536 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status20c=$?
+check_refusal "PL20.negotiate" "$status20c" "$out20c" "$err20c" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is negotiate"
+
+# ---------------------------------------------------------------------------
+# PL21 — h2-nonretaining-coalesce refuses geometry not above the 65535-octet window
+#         and concurrency 1
+# ---------------------------------------------------------------------------
+
+out21a="$tmp_dir/pl21-window.out"
+err21a="$tmp_dir/pl21-window.err"
+run_lane_scenario "$out21a" "$err21a" \
+  BENCHMARK_LANE=h2-nonretaining-coalesce \
+  BENCHMARK_CHUNK_SIZE=65535 \
+  BENCHMARK_CONCURRENCY=2 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status21a=$?
+check_refusal "PL21.chunk_window" "$status21a" "$out21a" "$err21a" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining-coalesce requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=65535 concurrency=2"
+
+out21b="$tmp_dir/pl21-concurrency.out"
+err21b="$tmp_dir/pl21-concurrency.err"
+run_lane_scenario "$out21b" "$err21b" \
+  BENCHMARK_LANE=h2-nonretaining-coalesce \
+  BENCHMARK_CONCURRENCY=1 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download
+status21b=$?
+check_refusal "PL21.concurrency" "$status21b" "$out21b" "$err21b" \
+  "FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining-coalesce requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=131072 concurrency=1"
+
+# ---------------------------------------------------------------------------
+# PL22 — h2-nonretaining-coalesce lane uses an explicit positive coalesce value
+# ---------------------------------------------------------------------------
+
+out22="$tmp_dir/pl22.out"
+err22="$tmp_dir/pl22.err"
+run_lane_scenario "$out22" "$err22" \
+  BENCHMARK_LANE=h2-nonretaining-coalesce \
+  BENCHMARK_COALESCE_CHUNK_SIZE=32768 \
+  BENCHMARK_MODES=leanin \
+  BENCHMARK_DIRECTIONS=download \
+  BENCHMARK_CONCURRENCY=2
+status22=$?
+check_single_row_scenario "PL22" "$out22" "$err22" "$status22" "http2" "false" "32768"
 
 if [ "$failures" -ne 0 ]; then
   exit 1

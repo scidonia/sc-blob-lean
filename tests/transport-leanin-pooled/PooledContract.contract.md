@@ -466,3 +466,294 @@ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
   `tests/transport-leanin-pooled/PooledContract.contract.md`,
   `tests/transport-leanin-pooled/peer.c`.
 - **Focused command:** same as POOL1.
+
+## Slice 1 pooled coalescing base revision observation (POOL11–POOL16)
+
+Observed at the nominated base revision `08510d76746e532b13625c4868c6be724410ea70`.
+
+The intended public boundary — configuring HTTP/2 DATA coalescing on the pooled transport through
+`Blob.Transport.Leanin.Pooled.Config` — is absent at this base revision under any name. Base
+`Pooled.Config` has no coalescing field, no pooled function or parameter exposes one, and the
+pooled adapter does not thread `Http.Session.StreamOptions.coalesceChunkSize` (which exists at the
+pinned upstream) into its open-stream call. All six scenarios construct a `Pooled.Config` with
+`coalesceChunkSize` or read that public field, so compiling the drafted scenario code against the
+base fails on the unknown field; no runtime assertion is reached.
+
+### Absence evidence
+
+Search for any coalescing or chunk-batching exposure across the base pooled sources and pooled
+contract files (exit status 1, no output):
+
+```
+$ git grep -n -E 'coalesceChunkSize|coalesce|chunkSize|batch' 08510d76746e532b13625c4868c6be724410ea70 -- 'packages/transport-leanin/**/*.lean' 'tests/transport-leanin-pooled/*.lean'
+exit 1
+```
+
+Base `packages/transport-leanin/BlobTransportLeanin/Pooled.lean` declares `Pooled.Config` at lines
+186–212 with exactly `protocol`, `tls`, `limits`, `recvChunkSize`, `connectTimeout`, `resolver`,
+`maxBodyBytes`, `retainBody`, `maxConnections`, `pendingLimit`, `drainDeadlineMs`, and `pool`; it
+has no coalescing field. Base `openStreaming` at lines 493–505 builds
+`Http.Session.StreamOptions` with only `followRedirects := false`,
+`maxBodyBytes := some streamingBodyBound`, and `retainBody := retainBody`; base `streamingPooled`
+at lines 630–632 passes only `impl.config.retainBody` to `openStreaming`. No equivalent exposure
+under another name exists on the pooled boundary.
+
+An isolated base copy taken with `git archive 08510d76746e532b13625c4868c6be724410ea70 | tar -x -C
+<fresh temp dir outside the repository>` was run with the drafted `PooledContract.lean` copied
+into `tests/transport-leanin-pooled/`:
+
+```
+$ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+error: PooledContract.lean:890:27: Invalid field `coalesceChunkSize`: The environment does not contain `Blob.Transport.Leanin.Pooled.Config.coalesceChunkSize`, so it is not possible to project the field `coalesceChunkSize` from an expression
+  { }
+of type `Pooled.Config`
+error: PooledContract.lean:892:19: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:893:21: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:894:25: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:912:42: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:943:30: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:973:42: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:1035:37: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:1054:10: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: PooledContract.lean:1086:30: `coalesceChunkSize` is not a field of structure `Pooled.Config`
+error: build failed
+exit status 1
+```
+
+That compile failure on the absent field is the base observation; it is not a runtime assertion
+failure and no cut was staged.
+
+### Detector-validity control
+
+Two separate controls on the detectors used above show they report present pooled fields and run
+the existing suite:
+
+- The same search detector on the same base path for the adjacent existing `Pooled.Config` field
+  exits 0 with matches (base lines 21, 25, 181, 204, 488, 495, 505, and 632):
+
+```
+$ git grep -n -E 'retainBody' 08510d76746e532b13625c4868c6be724410ea70 -- packages/transport-leanin/BlobTransportLeanin/Pooled.lean
+08510d76746e532b13625c4868c6be724410ea70:packages/transport-leanin/BlobTransportLeanin/Pooled.lean:21:  `StreamOptions.retainBody := Pooled.Config.retainBody`. With the default `retainBody := false`
+...
+08510d76746e532b13625c4868c6be724410ea70:packages/transport-leanin/BlobTransportLeanin/Pooled.lean:632:                    impl.config.retainBody) with
+exit 0
+```
+
+- The unchanged existing base suite on the isolated base copy builds and runs green without the
+  new field (`100 checks passed`, exit status 0):
+
+```
+$ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+...
+PASS POOL10 request accept id
+PASS POOL10 request ordinal
+PASS POOL10 request path
+100 checks passed
+exit status 0
+```
+
+The new scenario compile failure is therefore attributable to the absent coalescing field, not
+to a broken harness. Because the classification is `new surface`, no pre-fix assertion red is
+required and no cut is staged.
+
+### Worktree observation
+
+On the worktree at `wi/g2-h2-coalesce` (base revision `08510d76746e532b13625c4868c6be724410ea70`
+with the pooled `coalesceChunkSize` field and this scenario drafted), the focused command passes
+all existing POOL1–POOL10 and new POOL11–POOL16 checks:
+
+```
+$ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+...
+PASS POOL16 fifth event is REQUEST
+PASS POOL16 fifth event accept id
+PASS POOL16 fifth event ordinal
+PASS POOL16 fifth event path
+PASS POOL16 no REQUEST path /streamed
+167 checks passed
+exit status 0
+```
+
+### Honest HTTP/1.1 limit
+
+On HTTP/1.1 upstream ignores `Http.Session.StreamOptions.coalesceChunkSize`. These scenarios
+observe the pooled configuration surface and preserve streaming delivery, close-on-abandon,
+cancellation, stop, and explicit HTTP/2 error semantics when coalescing is configured; they do
+not claim to observe HTTP/2 DATA coalescing. Actual HTTP/2 coalescing mechanics are observed at
+the benchmark h2c lane contracts, and the
+`Pooled.Config.coalesceChunkSize` → `streamingPooled` → `openStreaming` →
+`Http.Session.StreamOptions.coalesceChunkSize` threading is covered by source review of
+`packages/transport-leanin/BlobTransportLeanin/Pooled.lean` (the `openStreaming` options literal
+and the `streamingPooled` call site).
+
+### POOL11 — pooled config exposes coalescing, defaults disabled, and create accepts values
+
+- **Actor:** a downstream LeanIn caller importing `BlobTransportLeanin`, with a one-worker
+  started-carrier executor and live controls.
+- **Boundary:** public `Pooled.Config.coalesceChunkSize`, public `Pooled.create`, and public
+  `Pooled.close`.
+- **Given:** one fresh scripted loopback peer, one fresh executor with its carriers started, and
+  live controls.
+- **When:** the caller reads `({} : Pooled.Config).coalesceChunkSize`, creates a pool with each of
+  `{ coalesceChunkSize := none }`, `{ coalesceChunkSize := some 0 }`, and
+  `{ coalesceChunkSize := some 65536 }`, and closes each pool.
+- **Then:** the default field is `none`; each `Pooled.create` returns `.ok` (not `.error`); each
+  `Pooled.close` returns `none`.
+- **Why:** a caller sees the opt-in coalescing setting default disabled and can configure
+  disabled, zero, and positive values without changing default behavior.
+- **Reachability:** `new surface`. Base observation: `Pooled.Config.coalesceChunkSize` is absent
+  at `08510d76746e532b13625c4868c6be724410ea70` under any name, as shown by the absence search
+  (exit 1, no output) and base `Pooled.Config` lines 186–212; compiling the scenario against base
+  fails on the invalid field `coalesceChunkSize` (no runtime assertion reached). The same search
+  for `retainBody` exits 0 with matches and the unchanged base suite passes `100 checks`, showing
+  the detectors report existing fields and the harness runs.
+- **Mock shape:** the existing scripted loopback `peer.c` (freshly started, no request issued); no
+  model, clock, or public network.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`.
+- **Focused command:**
+```bash
+nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+```
+
+### POOL12 — configured coalescing preserves non-retaining streaming delivery
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and
+  `Pooled.Config{ coalesceChunkSize := some 65536 }` (default `retainBody := false`).
+- **Boundary:** public `Blob.Transport.streaming` / `Blob.Stream.next` in `PooledM` over the
+  scripted loopback peer, plus parsed peer `ACCEPT`/`REQUEST` records.
+- **Given:** one fresh peer serving `/streamed` (`200` chunked, first chunk `hello`, gated
+  remainder released by `NEXT`, trailer `X-Trailer: yes`).
+- **When:** the caller opens streaming GET `/streamed`, pulls the first `next`, writes `NEXT` to
+  the peer only after that first piece is observed, and drains `next` until `none`.
+- **Then:** the head status is `200` before any body pull; the first piece is exactly `.data`
+  `hello` before `NEXT`; the remaining `.data` pieces concatenate to exactly ` world`; the full
+  concatenation is exactly `hello world` (11 octets); exactly one `.trailers` section carries
+  fields `[X-Trailer=yes]` after the remaining data; the next `next` is `none`; the peer records
+  one `ACCEPT` and one `REQUEST` bound to it at ordinal `1` with path `/streamed`.
+- **Why:** with coalescing configured, a non-retaining HTTP/1.1 stream still delivers the same
+  bytes, piece ordering, trailer ordering, and completion.
+- **Reachability:** `new surface`. Base observation: the `coalesceChunkSize` config field is
+  absent at `08510d76746e532b13625c4868c6be724410ea70` under any name as shown above, and compiling
+  the scenario against base fails on the invalid field `coalesceChunkSize` with no runtime
+  assertion reached. The same search detects the existing `retainBody` field (exit 0), and the
+  unchanged base suite passes `100 checks` (exit 0).
+- **Mock shape:** the existing `peer.c` `/streamed` route with stdin `NEXT` gating and structured
+  `ACCEPT`/`REQUEST` records; no new peer, route, or fixture edit; no model, clock, or public
+  network.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`; fixture
+  `tests/transport-leanin-pooled/peer.c` unchanged.
+- **Focused command:** same as POOL11.
+
+### POOL13 — configured coalescing preserves retaining streaming delivery
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and
+  `Pooled.Config{ retainBody := true, coalesceChunkSize := some 65536 }`.
+- **Boundary:** public `Blob.Transport.streaming` / `Blob.Stream.next` in `PooledM` over the
+  scripted loopback peer, plus parsed peer records.
+- **Given:** one fresh peer serving `/streamed` as above.
+- **When:** the caller opens streaming GET `/streamed`, reads the first piece, writes `NEXT` after
+  that first piece, and drains `next` until `none`.
+- **Then:** head status `200` before body pull; first piece `hello` before `NEXT`; remaining data
+  concatenates to ` world`; full concatenation is `hello world` (11 octets); exactly one trailer
+  section carries `[X-Trailer=yes]` after the remaining data; completion is `none`; the peer
+  records `ACCEPT` and one bound `REQUEST` at ordinal `1` path `/streamed`.
+- **Why:** both `retainBody` modes thread the configured coalescing value and preserve delivered
+  pieces and trailers. Retained-body storage is an adopted upstream guarantee at the pinned
+  `StreamOptions.retainBody` boundary, not re-tested through adapter internals.
+- **Reachability:** `new surface`. Base observation: `coalesceChunkSize` is absent at
+  `08510d76746e532b13625c4868c6be724410ea70` under any name as shown in the absence evidence,
+  and compiling the scenario against base fails on the invalid field `coalesceChunkSize` with no
+  runtime assertion reached; the `retainBody` control search exits 0 and the unchanged base suite
+  passes `100 checks`.
+- **Mock shape:** the existing `peer.c` `/streamed` route; no model, clock, or public network.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`.
+- **Focused command:** same as POOL11.
+
+### POOL14 — configured coalescing preserves close-on-abandon and distinct reconnect
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and
+  `Pooled.Config{ coalesceChunkSize := some 65536 }`.
+- **Boundary:** public `Blob.Stream.close` on a partially read pooled stream and a later public
+  `Blob.Transport.buffered` exchange through the same pool; parsed peer records.
+- **Given:** one fresh peer serving `/abandon` (chunked `200`, first chunk `hello`, closed when
+  the client tears down) and keep-alive `/fixed` (`200` body `hello`).
+- **When:** the caller opens streaming `/abandon`, reads the first piece `hello`, calls
+  `stream.close`, and then issues one buffered GET `/fixed` through the same pool.
+- **Then:** the peer records `REQUEST` ordinal `1` path `/abandon` bound to accept id A; reports
+  `CLOSED <A>` before the later exchange; the later buffered exchange returns `200` with body
+  `hello`; the peer records `REQUEST` ordinal `1` path `/fixed` bound to a distinct accept id B;
+  no second request is bound to accept id A.
+- **Why:** abandoning a partially read stream with coalescing configured still releases its
+  carrier rather than reusing it.
+- **Reachability:** `new surface`. Base observation: the `coalesceChunkSize` config field is
+  absent at `08510d76746e532b13625c4868c6be724410ea70` under any name, and compiling the scenario
+  against base fails on the invalid field `coalesceChunkSize` with no runtime assertion reached;
+  the same-detector `retainBody` control exits 0 and the unchanged base suite passes `100 checks`.
+- **Mock shape:** the existing `peer.c` `/abandon` teardown reporting and `/fixed` keep-alive; no
+  model, clock, or public network.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`.
+- **Focused command:** same as POOL11.
+
+### POOL15 — configured coalescing preserves pre-signalled stop refusal before any request byte
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor,
+  `Pooled.Config{ coalesceChunkSize := some 65536 }`, and a controls factory whose `stop` task is
+  already signalled (public `LeanIn.Task.Cancel.set` on the stop token before the call).
+- **Boundary:** public `Controls.stop` on a pooled streaming open, a live-control buffered
+  exchange on the same peer, and parsed peer records.
+- **Given:** one fresh peer serving keep-alive `/fixed`, a pool with already-signalled stop, and
+  a live-control pool over the same executor and peer.
+- **When:** the caller issues streaming GET `/streamed` through the stopped pool, then buffered
+  GET `/fixed` through the live-control pool, then stops and drains the peer records.
+- **Then:** the stopped streaming open returns typed `.error (.protocol .cancelled)`; the live
+  control buffered exchange returns `200` with body `hello`; the peer emits exactly one `ACCEPT`
+  and exactly one `REQUEST` bound to it at ordinal `1` path `/fixed`; no `REQUEST` has path
+  `/streamed`. The live control exchange is the affirmative control for the same peer-record
+  detector in the same run, so a silent peer cannot satisfy the assertion.
+- **Why:** a pre-signalled stop still refuses before sending request bytes when coalescing is
+  configured.
+- **Reachability:** `new surface`. Base observation: the `coalesceChunkSize` config field is
+  absent at `08510d76746e532b13625c4868c6be724410ea70` under any name, and compiling the scenario
+  against base fails on the invalid field `coalesceChunkSize` with no runtime assertion reached;
+  the same-detector `retainBody` control exits 0 and the unchanged base suite passes `100 checks`.
+- **Mock shape:** the existing `peer.c` `/fixed` route and structured `ACCEPT`/`REQUEST` records;
+  no model, clock, or public network.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`.
+- **Focused command:** same as POOL11.
+
+### POOL16 — configured coalescing preserves explicit HTTP/2 streaming error semantics
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor, a
+  `Pooled.Config{ protocol := .http2, coalesceChunkSize := some 65536 }` pool, and an `.http1`
+  default-config control pool, against the same fresh peer.
+- **Boundary:** public `Blob.Transport.streaming` on explicit HTTP/2 over the HTTP/1.1-only
+  loopback peer, `.http1` control buffered `/fixed`, and parsed peer records.
+- **Given:** one fresh peer serving keep-alive `/fixed`, the coalescing-enabled `.http2` pool,
+  and the `.http1` control pool over the same executor.
+- **When:** the caller issues streaming GET `/streamed` through the `.http2` pool, then buffered
+  GET `/fixed` through the `.http1` control pool, then stops and drains the peer records before
+  closing the pools over the still-running carriers.
+- **Then:** the `.http2` streaming call returns typed `.failed` with detail `the connection was
+  lost while carrying the request` and not `.unsupported`; the peer's parsed event sequence is
+  exactly five records — `ACCEPT 1`, `REQUEST 1 ordinal 1 path *`, `CLOSED 1`, `ACCEPT 2`,
+  `REQUEST 2 ordinal 1 path /fixed` — and no `REQUEST` has path `/streamed`. Each event's fields
+  are bound from the parsed `PeerEvent`, not matched as tokens in concatenated text.
+- **Why:** an explicit HTTP/2 streaming attempt under configured coalescing still reaches the
+  h2c transport attempt and reports the same typed connection failure as the default
+  coalescing-off path, while the HTTP/1.1 control exchange works on the same peer.
+- **Reachability:** `new surface`. Base observation: the `coalesceChunkSize` config field is
+  absent at `08510d76746e532b13625c4868c6be724410ea70` under any name, and compiling the scenario
+  against base fails on the invalid field `coalesceChunkSize` (line 1086 diagnostic) with no
+  runtime assertion reached; the same-detector `retainBody` control exits 0 and the unchanged base
+  suite passes `100 checks`.
+- **Mock shape:** the existing `peer.c` `/streamed`, `/fixed`, and `CLOSED`/`ACCEPT`/`REQUEST`
+  records; no H2 scripted peer is added; no model, clock, or public network.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`; fixture
+  `tests/transport-leanin-pooled/peer.c` unchanged.
+- **Focused command:** same as POOL11.

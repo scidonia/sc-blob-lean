@@ -1,14 +1,15 @@
-# Transfer benchmark protocol, retain, and lane selection contracts (PL1–PL15)
+# Transfer benchmark protocol, retain, lane, and coalescing selection contracts (PL1–PL22)
 
 These scenarios state what a repository operator observes at the public boundary of
 `tests/benchmark/run.sh`, invoked from the repository root in the dev shell, when selecting an
-explicit LeanIn protocol preference, body-retention setting, or named benchmark lane. The script starts the locked
-nixpkgs RustFS package on `127.0.0.1` in a temporary volume with explicit non-production
-credentials and region, builds `blob-transfer-benchmark`, and runs one benchmark process per
-requested `mode × direction` through the `rusage` wrapper. The benchmark process receives a clean
-environment built by the script; no ambient AWS or GCS endpoint, credential, or project setting
-reaches it. The rows are printed on stdout as `BENCHMARK` lines with space-separated `key=value`
-fields, including a `protocol` field and a `retain` field bound to the mode and invocation.
+explicit LeanIn protocol preference, body-retention setting, HTTP/2 DATA coalescing setting, or
+named benchmark lane. The script starts the locked nixpkgs RustFS package on `127.0.0.1` in a
+temporary volume with explicit non-production credentials and region, builds
+`blob-transfer-benchmark`, and runs one benchmark process per requested `mode × direction` through
+the `rusage` wrapper. The benchmark process receives a clean environment built by the script; no
+ambient AWS or GCS endpoint, credential, or project setting reaches it. The rows are printed on
+stdout as `BENCHMARK` lines with space-separated `key=value` fields, including `protocol`, `retain`,
+and `coalesce` fields bound to the mode and invocation.
 
 The scenario runner `tests/benchmark/protocol-contract.sh` invokes `tests/benchmark/run.sh` from
 the repository root for each scenario, parses each `BENCHMARK` line into structured key/value
@@ -25,9 +26,17 @@ scenario-specific geometry overrides are applied after the common overrides so t
 No scenario claims a TLS or ALPN observation: the loopback RustFS peer is cleartext, and the
 `negotiate` row records the cleartext negotiation result without a TLS/ALPN claim.
 
+The coalescing scenarios (`PL16`–`PL22`) invoke `tests/benchmark/run.sh` with
+`BENCHMARK_COALESCE_CHUNK_SIZE` unset, zero, positive, malformed, or negative, and with
+`BENCHMARK_LANE` set to `h2-nonretaining-coalesce`, `h2-nonretaining`, `h2-retaining`,
+`negotiate`, or unset, as each scenario states. Each uses the same common fixture and decoy
+credentials, with `BENCHMARK_COALESCE_CHUNK_SIZE` cleared by the runner before scenario-specific
+values are applied. The `h2-nonretaining-coalesce` row assertions observe cleartext h2c rows; no
+scenario claims TLS or ALPN.
+
 ## Base revision observation (historical)
 
-The invocation boundary `tests/benchmark/run.sh` exists at the pre-slice base revision
+The invocation boundary `tests/benchmark/run.sh` exists at base revision
 `0ef6e2e67f9b781c39cfaf623c8a79c2808f3140` (481 lines), so this is changed behavior at an existing
 boundary and every scenario's reachability is `red`. The base script has no protocol or retain
 setting: it ignores `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN`, always runs the default HTTP/1.1
@@ -71,6 +80,54 @@ path.
 Equivalent exposure: no other protocol or retain setting or row-field path exists in the base
 script or benchmark program (the grep above and the base `TransferBenchmark.lean:613` row
 literal); this is not a vacuous pass and not a new surface.
+
+## Coalescing base revision observation
+
+The invocation boundary `tests/benchmark/run.sh` exists at base revision
+`08510d76746e532b13625c4868c6be724410ea70`, and that base already contains the subject
+implementation and inputs: `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, `BENCHMARK_LANE`, and the
+`protocol=`/`retain=` row fields exist. The base script and benchmark program have no coalescing
+setting, no `h2-nonretaining-coalesce` lane, and no `coalesce` row field, so every new or revised
+scenario below is changed behavior at this existing boundary with reachability `red` at
+`08510d76746e532b13625c4868c6be724410ea70`. None is `new surface`, `boundary-hang`, vacuous, or
+prerequisite-blocked.
+
+Absence evidence for the coalescing setting, lane, and row field at the base revision:
+
+```
+$ git grep -n -E 'COALESCE|coalesce' 08510d76746e532b13625c4868c6be724410ea70 -- tests/benchmark
+exit 1 (no matches)
+```
+
+Detector-validity controls on the same base blob and detectors:
+
+```
+$ git grep -n -E 'BENCHMARK_PROTOCOL|BENCHMARK_RETAIN|BENCHMARK_LANE' \
+    08510d76746e532b13625c4868c6be724410ea70 -- tests/benchmark/run.sh
+31:#   BENCHMARK_LANE=default|h2-nonretaining|h2-retaining|negotiate
+132:protocol=${BENCHMARK_PROTOCOL:-http1}
+133:retain=${BENCHMARK_RETAIN:-0}
+176:lane=${BENCHMARK_LANE:-}
+183:  *) fail "config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got '$lane'" ;;
+exit 0
+$ git grep -n 'retain' 08510d76746e532b13625c4868c6be724410ea70 -- tests/benchmark/TransferBenchmark.lean
+exit 0 (row literal ends at protocol={rowProtocol} retain={rowRetain})
+```
+
+Base blob anchors: base `run.sh:31` documents the three-lane list and base `run.sh:183` is the
+three-lane refusal line; base `run.sh` ignores `BENCHMARK_COALESCE_CHUNK_SIZE`; base
+`run.sh:402-405` requires row fields
+`route mode direction bytes iterations bytes_total wall_ns wall_ms throughput_mib_s
+latency_min_ms latency_median_ms latency_max_ms cpu_user_ms cpu_sys_ms peak_rss_kib verified
+status protocol retain` with no `coalesce`; base
+`protocol-contract.sh:258` and `contract.sh` `required_fields` omit `coalesce`; base
+`TransferBenchmark.lean:688` emits a row ending
+`verified=PASS status=PASS protocol={rowProtocol} retain={rowRetain}` with no `coalesce=` field.
+
+Equivalent exposure: the base `tests/benchmark` tree has no coalescing setting, lane, or row
+field under another name (the no-match search above covers `COALESCE`/`coalesce` across the tree),
+and the base benchmark suite runs and emits rows, so the missing-field and unknown-lane failures
+are attributable to the absent setting, lane, and field rather than a broken harness.
 
 ## Lane selector base revision observation
 
@@ -127,7 +184,8 @@ No separate fixture file is used. The controlled local service is the locked nix
 started by `tests/benchmark/run.sh` on `127.0.0.1` in a fresh temporary volume with explicit
 non-production credentials and region and clean server/client environments. Every invocation
 clears inherited `BENCHMARK_GCS*`, `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, `BENCHMARK_LANE`,
-`BENCHMARK_MODES`, and `BENCHMARK_DIRECTIONS` variables, sets decoy ambient AWS/GCS values
+`BENCHMARK_COALESCE_CHUNK_SIZE`, `BENCHMARK_MODES`, and `BENCHMARK_DIRECTIONS` variables before
+scenario-specific values are applied, sets decoy ambient AWS/GCS values
 `AWS_ACCESS_KEY_ID=decoy-aws-access-key`, `AWS_SECRET_ACCESS_KEY=decoy-aws-secret-key`,
 `AWS_ENDPOINT_URL=http://127.0.0.1:1`, `GCS_BUCKET=decoy-gcs-bucket`,
 `GOOGLE_CLOUD_PROJECT=decoy-google-project`, and sets the bounded overrides
@@ -154,16 +212,20 @@ any refusal line is the scenario's geometry. `PL13` uses the single-range overri
 BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=16777216 BENCHMARK_MULTIPART_THRESHOLD=1048576`
 applied after the common overrides, producing one 16 MiB range. `PL15` uses the common fixture at
 its bounded settings (bytes 262144, iterations 1, chunk 131072, concurrency 1, part 131072,
-multipart threshold 1048576) for both invocations so their sizes and settings are identical. All
-lane scenarios remain loopback-only, with no real cloud service, public network, model, or fixed
-clock, and assert no timing or memory threshold.
+multipart threshold 1048576) for both invocations so their sizes and settings are identical.
+`PL16`, `PL18`, and `PL22` use the common fixture with `BENCHMARK_CONCURRENCY=2` applied after the
+common overrides. `PL17` uses the single-range override above. `PL19`, `PL20`, and `PL21` use the
+common fixture with the scenario's refusal inputs applied after the common overrides so a base
+fallback runs the bounded loopback path and any refusal line reports the scenario's values. All
+lane and coalescing scenarios remain loopback-only, with no real cloud service, public network,
+model, or fixed clock, and assert no timing or memory threshold.
 
 ## Paths and focused command
 
 - Scenario text: `tests/benchmark/ProtocolLanes.contract.md`
 - Scenario runner: `tests/benchmark/protocol-contract.sh`
 - Focused command, from the repository root:
-  `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`
+  `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`
 
 ## Scenarios
 
@@ -231,7 +293,7 @@ clock, and assert no timing or memory threshold.
      no duplicate keys), and all of `route`, `mode`, `direction`, `bytes`, `iterations`,
      `bytes_total`, `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`,
      `latency_median_ms`, `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`,
-     `verified`, `status`, `protocol`, and `retain` are present with nonempty values.
+     `verified`, `status`, `protocol`, `retain`, and `coalesce` are present with nonempty values.
   3. Each row's `route`, `mode`, and `direction` bind to the row key's mode and direction and the
      expected public route for that pair:
      - `std/download` → `Blob.Transfer.Std.downloadObjectToFile`
@@ -239,9 +301,10 @@ clock, and assert no timing or memory threshold.
      - `leanin/download` → `Blob.Transfer.Leanin.download`
      - `leanin/upload` → `Blob.Transfer.Leanin.uploadFile`
   4. Relational binding to the invocation and mode, read from the row's parsed fields: each
-     `leanin/*` row has `protocol` exactly equal to the invocation value `http1` and `retain`
-     exactly equal to `false`; each `std/*` row has `protocol` exactly equal to `std` and `retain`
-     exactly equal to `std`.
+     `leanin/*` row has `protocol` exactly equal to the invocation value `http1`, `retain`
+     exactly equal to `false`, and `coalesce` exactly equal to `none`; each `std/*` row has
+     `protocol` exactly equal to `std`, `retain` exactly equal to `std`, and `coalesce` exactly
+     equal to `std`.
   5. Each row reports `verified=PASS` and `status=PASS` (the verified flag binds to the row's
      direction's chunked download or upload verification). Numeric fields satisfy
      `bytes=262144`, `iterations=1`, and `bytes_total = bytes × iterations = 262144`; `wall_ns` is
@@ -263,7 +326,9 @@ clock, and assert no timing or memory threshold.
   base the run exits 0 with the four default rows, so assertion (2)'s field presence and
   assertion (4)'s parsed `protocol`/`retain` bindings fail at the scenario's own assertion. This
   is not a vacuous pass: the tested row contract requires the new fields, which base does not
-  emit.
+  emit. At base revision `08510d76746e532b13625c4868c6be724410ea70` the run also exits 0 with
+  four rows, all lacking `coalesce=`; `fields_present` fails reporting `missing: coalesce` and
+  `coalesce_bind` fails with observed empty expected `std` or `none` (red, not vacuous).
 
 ### PL4 — Explicit HTTP/1.1 retained loopback rows bind retain=true
 
@@ -275,12 +340,13 @@ clock, and assert no timing or memory threshold.
   modes and directions (`std,leanin` and `download,upload`).
 - **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
 - **Then:** the same numbered assertions as `PL3` items 1–3 and 5–7 (exit 0; four parsed structured
-  rows with the complete field set including `protocol` and `retain`; route/mode/direction
-  bindings; `verified=PASS` and `status=PASS`; bytes/iteration/numeric and latency-order relations;
-  decoy credentials absent; no timing or memory threshold), with assertion 4 changed to: each
-  `leanin/*` row has parsed `protocol` exactly equal to `http1` and parsed `retain` exactly equal
-  to `true`; each `std/*` row has parsed `protocol` exactly equal to `std` and parsed `retain`
-  exactly equal to `std`.
+  rows with the complete field set including `protocol`, `retain`, and `coalesce`;
+  route/mode/direction bindings; `verified=PASS` and `status=PASS`; bytes/iteration/numeric and
+  latency-order relations; decoy credentials absent; no timing or memory threshold), with
+  assertion 4 changed to: each `leanin/*` row has parsed `protocol` exactly equal to `http1`,
+  parsed `retain` exactly equal to `true`, and parsed `coalesce` exactly equal to `none`; each
+  `std/*` row has parsed `protocol` exactly equal to `std`, parsed `retain` exactly equal to
+  `std`, and parsed `coalesce` exactly equal to `std`.
 - **Why:** the additive retained setting must be accepted, forwarded to the client configuration,
   and reflected as `retain=true` on LeanIn rows while std rows stay `std`, with the same verified
   transfers and no fabricated metric.
@@ -290,7 +356,10 @@ clock, and assert no timing or memory threshold.
   `.http1` for the pooled LeanIn configuration, and base `Pooled.lean:495` hardcodes
   `StreamOptions.retainBody := false` with no `Config` field. At base the run exits 0 with four
   default rows lacking the `retain` field, so the field-presence and `retain=true` binding
-  assertions fail at the scenario's own assertion, not a vacuous pass.
+  assertions fail at the scenario's own assertion, not a vacuous pass. At base revision
+  `08510d76746e532b13625c4868c6be724410ea70` the run exits 0 with four rows lacking `coalesce=`;
+  `fields_present` fails reporting `missing: coalesce` and `coalesce_bind` fails with observed
+  empty expected `std` or `none` (red, not vacuous).
 
 ### PL5 — Explicit HTTP/2 non-retaining single-range download emits a verified h2c row
 
@@ -313,11 +382,12 @@ clock, and assert no timing or memory threshold.
   3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
      `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
      `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
-     `protocol`, and `retain`.
+     `protocol`, `retain`, and `coalesce`.
   4. Parsed fields bind to the row identity and the invocation: `route` exactly
      `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
      `protocol` exactly `http2` (bound to the invoked protocol, not silently downgraded to
-     `http1` or `std`), and `retain` exactly `false` (bound to `BENCHMARK_RETAIN=0`).
+     `http1` or `std`), `retain` exactly `false` (bound to `BENCHMARK_RETAIN=0`), and `coalesce`
+     exactly `none` (bound to unset coalescing).
   5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
      `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
      `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
@@ -342,13 +412,15 @@ clock, and assert no timing or memory threshold.
 - **Expected failure at base:** nonzero exit with zero `BENCHMARK` rows; assertions
   `PL5.run.exit_zero` and `PL5.rows.count_one` (and field/row assertions dependent on the missing
   row) fail at their own assertions, while the old refusal lines are what the base prints instead
-  of the required verified row.
+  of the required verified row. At base revision `08510d76746e532b13625c4868c6be724410ea70`
+  the run exits 0 with one row lacking `coalesce=`; `fields_present` fails reporting
+  `missing: coalesce` and `coalesce_bind` fails with observed empty expected `none` (red).
 - **Mock shape:** the common loopback RustFS fixture plus the single-range override; no separate
   fixture file; no real cloud service, public network, model, or fixed clock; no timing or memory
   threshold asserted. This is a cleartext h2c observation, not a TLS HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL5`),
   `tests/benchmark/protocol-contract.sh` (`PL5` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL6 — Explicit HTTP/2 retained single-range loopback download emits a verified h2c row
 
@@ -369,10 +441,10 @@ clock, and assert no timing or memory threshold.
   3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
      `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
      `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
-     `protocol`, and `retain`.
+     `protocol`, `retain`, and `coalesce`.
   4. Parsed fields bind to the row identity and the invocation: `route` exactly
      `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
-     `protocol` exactly `http2`, and `retain` exactly `true`.
+     `protocol` exactly `http2`, `retain` exactly `true`, and `coalesce` exactly `none`.
   5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
      `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
      `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
@@ -393,13 +465,16 @@ clock, and assert no timing or memory threshold.
   `retain=` fields; base `TransferBenchmark.lean:336` hardcodes `.http1` and base
   `Pooled.lean:495` hardcodes `retainBody := false` with no `Config` field. Assertions 2/3/4's
   field presence and the `protocol=http2`/`retain=true` bindings fail at base at the scenario's
-  own assertion; non-vacuous and not a new surface.
+  own assertion; non-vacuous and not a new surface. At base revision
+  `08510d76746e532b13625c4868c6be724410ea70` the run exits 0 with one row lacking `coalesce=`;
+  `fields_present` fails reporting `missing: coalesce` and `coalesce_bind` fails with observed
+  empty expected `none` (red, not vacuous).
 - **Mock shape:** the common loopback RustFS fixture plus the single-range override; no separate
   fixture file; no real cloud service, public network, model, or fixed clock; no timing or memory
   threshold asserted. This is a cleartext h2c observation, not a TLS HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL6`),
   `tests/benchmark/protocol-contract.sh` (`PL6` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL7 — `h2-nonretaining` lane runs the bounded multi-range credit download and emits a verified h2c row
 
@@ -421,10 +496,10 @@ clock, and assert no timing or memory threshold.
   3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
      `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
      `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
-     `protocol`, and `retain`.
+     `protocol`, `retain`, and `coalesce`.
   4. Parsed fields bind to the row identity and the invocation: `route` exactly
      `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
-     `protocol` exactly `http2`, and `retain` exactly `false`.
+     `protocol` exactly `http2`, `retain` exactly `false`, and `coalesce` exactly `none`.
   5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
      `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
      `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
@@ -444,13 +519,17 @@ clock, and assert no timing or memory threshold.
   base because it expects `http2`.
 - **Expected failure at base:** `PL7.leanin/download.protocol_bind` fails with observed
   `protocol='http1' expected='http2'`; other row checks may pass; exit is 0 and one row exists.
+  At base revision `08510d76746e532b13625c4868c6be724410ea70` the lane and protocol/retain
+  behavior already matches; the row lacks `coalesce=`, so `fields_present` fails reporting
+  `missing: coalesce` and `coalesce_bind` fails with observed empty expected `none` (red, not
+  vacuous).
 - **Mock shape:** the common loopback RustFS fixture with the concurrency override; no separate
   fixture file; loopback only; decoy credentials; no real cloud service, public network, model, or
   fixed clock; no timing or memory threshold. This is a cleartext h2c observation, not a TLS
   HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL7`),
   `tests/benchmark/protocol-contract.sh` (`PL7` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL8 — Unknown `BENCHMARK_LANE` is refused before build, server, or row
 
@@ -466,7 +545,7 @@ clock, and assert no timing or memory threshold.
   1. The process exits nonzero.
   2. Stdout contains no `BENCHMARK` row.
   3. The failure output (stdout or stderr) contains the exact line
-     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got 'bogus'`.
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-nonretaining-coalesce, h2-retaining, or negotiate, got 'bogus'`.
 - **Why:** invalid lane selection must be refused as configuration before any compile/build,
   RustFS resolution/start, or network contact.
 - **Reachability:** `red` at base `b621add1890946a88ce5932404a923c1b5ad2404`. **Base
@@ -475,11 +554,18 @@ clock, and assert no timing or memory threshold.
   nonzero-exit, no-row, and exact-line assertions all fail at base.
 - **Expected failure at base:** `PL8.run.exit_nonzero`, `PL8.stdout.no_benchmark_row`, and
   `PL8.failure.names_refused_config` fail; exit is 0 and one row is present.
+- **Base observation at revision `08510d76746e532b13625c4868c6be724410ea70`:**
+  `BENCHMARK_LANE` exists and `h2-nonretaining-coalesce` is absent from the base case statement;
+  base exits nonzero with no row and prints the old three-lane line
+  `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE must be default, h2-nonretaining, h2-retaining, or negotiate, got 'bogus'`.
+  `failure.names_refused_config` fails at the exact-line comparison against the four-lane line,
+  while exit-nonzero and no-row pass; red, not vacuous. The historical base observation above is
+  the earlier lane-less base.
 - **Mock shape:** refusal exits before any build, server, or network; bounded overrides protect
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL8`),
   `tests/benchmark/protocol-contract.sh` (`PL8` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL9 — Non-default lane refuses explicit `BENCHMARK_PROTOCOL` or `BENCHMARK_RETAIN`
 
@@ -509,7 +595,7 @@ clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL9`),
   `tests/benchmark/protocol-contract.sh` (`PL9` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL10 — `h2-nonretaining` refuses a chunk size not above the 65535-octet window
 
@@ -537,7 +623,7 @@ clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL10`),
   `tests/benchmark/protocol-contract.sh` (`PL10` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL11 — `h2-nonretaining` refuses concurrency 1
 
@@ -565,7 +651,7 @@ clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL11`),
   `tests/benchmark/protocol-contract.sh` (`PL11` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL12 — `h2-nonretaining` refuses a stored size not above chunk size
 
@@ -592,7 +678,7 @@ clock, and assert no timing or memory threshold.
   only the base fallback loopback run; decoy credentials supplied.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL12`),
   `tests/benchmark/protocol-contract.sh` (`PL12` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL13 — `h2-retaining` lane small single-range download emits a verified h2c retaining row
 
@@ -615,10 +701,10 @@ clock, and assert no timing or memory threshold.
   3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
      `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
      `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
-     `protocol`, and `retain`.
+     `protocol`, `retain`, and `coalesce`.
   4. Parsed fields bind to the row identity and the invocation: `route` exactly
      `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
-     `protocol` exactly `http2`, and `retain` exactly `true`.
+     `protocol` exactly `http2`, `retain` exactly `true`, and `coalesce` exactly `none`.
   5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
      `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
      `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
@@ -635,14 +721,17 @@ clock, and assert no timing or memory threshold.
   `retain` binding assertions fail at base.
 - **Expected failure at base:** `PL13.leanin/download.protocol_bind` fails with observed
   `protocol='http1' expected='http2'`, and `PL13.leanin/download.retain_bind` fails with observed
-  `retain='false' expected='true'`; exit is 0 and one row exists.
+  `retain='false' expected='true'`; exit is 0 and one row exists. At base revision
+  `08510d76746e532b13625c4868c6be724410ea70` the lane and protocol/retain behavior already
+  matches; the row lacks `coalesce=`, so `fields_present` fails reporting `missing: coalesce` and
+  `coalesce_bind` fails with observed empty expected `none` (red, not vacuous).
 - **Mock shape:** the common loopback RustFS fixture with single-range overrides; no separate
   fixture file; loopback only; decoy credentials; no real cloud service, public network, model, or
   fixed clock; no timing or memory threshold. This is a cleartext h2c observation, not a TLS
   HTTP/2 claim.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL13`),
   `tests/benchmark/protocol-contract.sh` (`PL13` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL14 — `h2-retaining` single-range response over the 1024-frame budget fails with no row
 
@@ -699,7 +788,7 @@ clock, and assert no timing or memory threshold.
   cloud service, public network, model, or fixed clock; no timing threshold.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL14`),
   `tests/benchmark/protocol-contract.sh` (`PL14` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
 
 ### PL15 — `negotiate` lane cleartext loopback row compared with the HTTP/1.1 baseline
 
@@ -722,12 +811,12 @@ clock, and assert no timing or memory threshold.
   2. Each row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
      `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
      `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
-     `protocol`, and `retain`.
+     `protocol`, `retain`, and `coalesce`.
   3. Parsed fields of each row bind to its identity and invocation: `route` exactly
      `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
-     `bytes=262144`, `iterations=1`, `bytes_total = bytes × iterations = 262144`; the negotiate
-     row has `protocol` exactly `negotiate` and `retain` exactly `false`; the baseline row has
-     `protocol` exactly `http1` and `retain` exactly `false`.
+     `bytes=262144`, `iterations=1`, `bytes_total = bytes × iterations = 262144`, and `coalesce`
+     exactly `none`; the negotiate row has `protocol` exactly `negotiate` and `retain` exactly
+     `false`; the baseline row has `protocol` exactly `http1` and `retain` exactly `false`.
   4. Both rows report `verified=PASS` and `status=PASS` and satisfy the structural numeric
      relations: `wall_ns` is a positive integer; `wall_ms` and `throughput_mib_s` are positive
      finite decimals; `latency_min_ms ≤ latency_median_ms ≤ latency_max_ms`, each a finite
@@ -748,11 +837,276 @@ clock, and assert no timing or memory threshold.
   run.sh boundary, not a vacuous pass.
 - **Expected failure at base:** `PL15.negotiate.leanin/download.protocol_bind` fails with
   observed `protocol='http1' expected='negotiate'`; the baseline row checks and the row-agreement
-  checks pass.
+  checks pass. At base revision `08510d76746e532b13625c4868c6be724410ea70` both rows lack
+  `coalesce=`, so both rows' `fields_present` fail reporting `missing: coalesce` and both
+  `coalesce_bind` assertions fail with observed empty expected `none` (red, not vacuous).
 - **Mock shape:** the common loopback RustFS fixture at bounded settings; no separate fixture
   file; loopback only; decoy credentials; no real cloud service, public network, model, or fixed
   clock; no timing or memory threshold. This is a cleartext h2c negotiation observation, not a
   TLS/ALPN observation.
 - **Paths:** `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL15`),
   `tests/benchmark/protocol-contract.sh` (`PL15` block).
-- **Focused command:** `flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL16 — `h2-nonretaining-coalesce` lane emits a verified h2c row with default `coalesce=65536`
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, structured stdout `BENCHMARK` row parsed as key=value fields,
+  and stdout/stderr.
+- **Given:** the common fixture with `BENCHMARK_CONCURRENCY=2` applied after the common overrides
+  (bytes `262144`, iterations `1`, chunk `131072`, concurrency `2`, part `131072`, multipart
+  threshold `1048576`), `BENCHMARK_LANE=h2-nonretaining-coalesce`, `BENCHMARK_PROTOCOL`,
+  `BENCHMARK_RETAIN`, and `BENCHMARK_COALESCE_CHUNK_SIZE` unset, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits 0.
+  2. Stdout contains exactly one parsed `BENCHMARK` row with no duplicate keys and no malformed
+     tokens.
+  3. The row has nonempty `route`, `mode`, `direction`, `bytes`, `iterations`, `bytes_total`,
+     `wall_ns`, `wall_ms`, `throughput_mib_s`, `latency_min_ms`, `latency_median_ms`,
+     `latency_max_ms`, `cpu_user_ms`, `cpu_sys_ms`, `peak_rss_kib`, `verified`, `status`,
+     `protocol`, `retain`, and `coalesce`.
+  4. Parsed fields bind to the row identity, lane, and invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2`, `retain` exactly `false`, and `coalesce` exactly `65536` (the
+     lane default).
+  5. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  6. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  7. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted.
+- **Why:** the named coalescing-on lane must select HTTP/2 non-retaining streaming with the
+  default `65536`-octet coalescing target and complete a verified multi-range download over h2c.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base refuses `h2-nonretaining-coalesce` as an unknown lane with the old three-lane line, exits
+  nonzero, and emits no row; `PL16.run.exit_zero`, `PL16.rows.count_one`, and dependent row
+  assertions fail.
+- **Mock shape:** the common loopback RustFS fixture with `BENCHMARK_CONCURRENCY=2`; cleartext
+  h2c; no separate fixture file; no real cloud service, public network, model, or fixed clock; no
+  timing or memory threshold.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL16` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL16`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL17 — Manual positive `BENCHMARK_COALESCE_CHUNK_SIZE` emits a verified row with that value
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, structured stdout row, and stdout/stderr.
+- **Given:** the common fixture with the single-range overrides
+  `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=262144
+  BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=262144 BENCHMARK_MULTIPART_THRESHOLD=1048576`
+  applied after the common overrides, plus `BENCHMARK_PROTOCOL=http2`, `BENCHMARK_RETAIN=0`,
+  `BENCHMARK_COALESCE_CHUNK_SIZE=65536`, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`, and `BENCHMARK_LANE` unset.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits 0.
+  2. Stdout contains exactly one parsed `BENCHMARK` row with the complete field set including
+     `coalesce`, no duplicate keys, and no malformed tokens.
+  3. Parsed fields bind to the row identity and invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2`, `retain` exactly `false`, and `coalesce` exactly `65536`.
+  4. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  5. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  6. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted.
+- **Why:** the manual setting must map a positive integer to `some n`, reach the pooled client,
+  and be bound into the row's `coalesce` field on the default lane.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base ignores `BENCHMARK_COALESCE_CHUNK_SIZE=65536`, exits 0 with one row
+  `protocol=http2 retain=false` and no `coalesce` field; `fields_present` fails reporting
+  `missing: coalesce` and `coalesce_bind` fails with observed empty expected `65536`.
+- **Mock shape:** the common loopback RustFS fixture with the single-range override; cleartext
+  h2c; no separate fixture file; no real cloud service, public network, model, or fixed clock; no
+  timing or memory threshold.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL17` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL17`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL18 — Paired control: `h2-nonretaining` with explicit `BENCHMARK_COALESCE_CHUNK_SIZE=0` emits `coalesce=none`
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, structured stdout row, and stdout/stderr.
+- **Given:** the same geometry as `PL16` (common fixture with `BENCHMARK_CONCURRENCY=2` applied
+  after the common overrides: bytes `262144`, iterations `1`, chunk `131072`, concurrency `2`,
+  part `131072`, multipart threshold `1048576`) plus `BENCHMARK_LANE=h2-nonretaining`,
+  `BENCHMARK_COALESCE_CHUNK_SIZE=0`, `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset,
+  `BENCHMARK_MODES=leanin`, `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits 0.
+  2. Stdout contains exactly one parsed `BENCHMARK` row with the complete field set including
+     `coalesce`, no duplicate keys, and no malformed tokens.
+  3. Parsed fields bind to the row identity and invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2`, `retain` exactly `false`, and `coalesce` exactly `none`.
+  4. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  5. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  6. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted.
+  `PL16` and `PL18` use identical geometry, differing only in lane and coalescing setting,
+  forming the on/off pair.
+- **Why:** the coalescing-off lane must be accepted with an explicit `0` (disabled) and report
+  `coalesce=none`, giving the paired control for `PL16`.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base accepts the lane and the explicit value but ignores it, exits 0 with one row
+  `protocol=http2 retain=false` and no `coalesce` field; `fields_present` fails reporting
+  `missing: coalesce` and `coalesce_bind` fails with observed empty expected `none`.
+- **Mock shape:** the common loopback RustFS fixture with `BENCHMARK_CONCURRENCY=2`; cleartext
+  h2c; no separate fixture file; no real cloud service, public network, model, or fixed clock; no
+  timing or memory threshold.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL18` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL18`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL19 — Malformed and negative `BENCHMARK_COALESCE_CHUNK_SIZE` are refused before build, server, or row
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, stdout rows, and failure output (stdout or stderr).
+- **Given:** the common fixture and two invocations with `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`: (a) `BENCHMARK_COALESCE_CHUNK_SIZE=not-a-number`;
+  (b) `BENCHMARK_COALESCE_CHUNK_SIZE=-1`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once per case from the repository root.
+- **Then:**
+  1. Each invocation exits nonzero.
+  2. Each invocation's stdout contains no `BENCHMARK` row.
+  3. Each invocation's failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_COALESCE_CHUNK_SIZE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be a nonnegative integer, got 'not-a-number'`
+     for (a) and
+     `FAIL benchmark config.BENCHMARK_COALESCE_CHUNK_SIZE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be a nonnegative integer, got '-1'`
+     for (b).
+- **Why:** malformed and negative coalescing settings must be refused by configuration
+  validation before compile, server resolution/start, or any row.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base ignores the variable, runs the bounded loopback download, exits 0 with one row, and
+  prints no config line; each invocation's `run.exit_nonzero`, `stdout.no_benchmark_row`, and
+  `failure.names_refused_config` fail for both cases.
+- **Mock shape:** refusal exits before build/server/network; bounded overrides protect only the
+  base fallback loopback run; decoy credentials supplied; no separate fixture file; no real cloud
+  service, public network, model, or fixed clock.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL19` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL19`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL20 — Non-coalescing named lanes refuse a positive `BENCHMARK_COALESCE_CHUNK_SIZE`
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, stdout rows, and failure output.
+- **Given:** the common fixture and three invocations with `BENCHMARK_COALESCE_CHUNK_SIZE=65536`,
+  `BENCHMARK_MODES=leanin`, `BENCHMARK_DIRECTIONS=download`: (a) `BENCHMARK_LANE=h2-nonretaining`
+  with `BENCHMARK_CONCURRENCY=2` applied after the common overrides; (b)
+  `BENCHMARK_LANE=h2-retaining` with the single-range overrides
+  `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=262144
+  BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=262144 BENCHMARK_MULTIPART_THRESHOLD=1048576`;
+  (c) `BENCHMARK_LANE=negotiate`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once per lane from the repository root.
+- **Then:**
+  1. Each invocation exits nonzero.
+  2. Each invocation emits no `BENCHMARK` row.
+  3. Each invocation's failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_COALESCE_CHUNK_SIZE must be unset or 0 when BENCHMARK_LANE is <lane>`
+     for `<lane>` equal to `h2-nonretaining`, `h2-retaining`, and `negotiate` respectively.
+     Unset or `0` remains allowed on these lanes (`PL7`/`PL13`/`PL15` unset; `PL18` explicit `0`).
+- **Why:** a non-coalescing named lane must not silently ignore a positive coalescing flag.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base ignores positive coalescing, runs each bounded lane invocation, exits 0 with one row, and
+  prints no conflict line; every per-lane exit-nonzero, no-row, and exact-line assertion fails.
+- **Mock shape:** refusal exits before build/server/network; bounded overrides protect only the
+  base fallback loopback run; decoy credentials supplied; no separate fixture file; no real cloud
+  service, public network, model, or fixed clock.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL20` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL20`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL21 — `h2-nonretaining-coalesce` refuses geometry not above the 65535-octet window and concurrency 1
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, stdout rows, and failure output.
+- **Given:** the common fixture and two invocations with
+  `BENCHMARK_LANE=h2-nonretaining-coalesce`, `BENCHMARK_MODES=leanin`,
+  `BENCHMARK_DIRECTIONS=download`: (a) `BENCHMARK_CHUNK_SIZE=65535` and
+  `BENCHMARK_CONCURRENCY=2` applied after the common overrides (common `BENCHMARK_BYTES=262144`);
+  (b) `BENCHMARK_CONCURRENCY=1` applied after the common overrides (common chunk `131072`).
+- **When:** the operator invokes `tests/benchmark/run.sh` once per case from the repository root.
+- **Then:**
+  1. Each invocation exits nonzero.
+  2. Each invocation emits no `BENCHMARK` row.
+  3. Each invocation's failure output contains the exact line
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining-coalesce requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=65535 concurrency=2`
+     for (a) and
+     `FAIL benchmark config.BENCHMARK_LANE reason=BENCHMARK_LANE=h2-nonretaining-coalesce requires BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535 and BENCHMARK_CONCURRENCY > 1, got bytes=262144 chunk=131072 concurrency=1`
+     for (b).
+- **Why:** the coalescing lane must enforce the same multi-range over-window geometry as
+  `h2-nonretaining`.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base refuses the lane as unknown with the old three-lane line; exit nonzero and no-row pass,
+  but `failure.names_refused_config` fails at the exact-line comparison for both cases.
+- **Mock shape:** refusal exits before build/server/network; bounded overrides protect only the
+  base fallback loopback run; decoy credentials supplied; no separate fixture file; no real cloud
+  service, public network, model, or fixed clock.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL21` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL21`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.
+
+### PL22 — `h2-nonretaining-coalesce` lane uses an explicit positive `BENCHMARK_COALESCE_CHUNK_SIZE` instead of the default
+
+- **Actor:** a repository operator running the loopback transfer benchmark from the repository
+  root in the dev shell.
+- **Boundary:** invocation of `tests/benchmark/run.sh` from the repository root with explicit
+  environment, its exit status, structured stdout row, and stdout/stderr.
+- **Given:** the common fixture with `BENCHMARK_CONCURRENCY=2` applied after the common overrides
+  (bytes `262144`, iterations `1`, chunk `131072`, concurrency `2`, part `131072`, multipart
+  threshold `1048576`), `BENCHMARK_LANE=h2-nonretaining-coalesce`,
+  `BENCHMARK_COALESCE_CHUNK_SIZE=32768`, `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` unset,
+  `BENCHMARK_MODES=leanin`, `BENCHMARK_DIRECTIONS=download`.
+- **When:** the operator invokes `tests/benchmark/run.sh` once from the repository root.
+- **Then:**
+  1. The process exits 0.
+  2. Stdout contains exactly one parsed `BENCHMARK` row with the complete field set including
+     `coalesce`, no duplicate keys, and no malformed tokens.
+  3. Parsed fields bind to the row identity and invocation: `route` exactly
+     `Blob.Transfer.Leanin.download`, `mode` exactly `leanin`, `direction` exactly `download`,
+     `protocol` exactly `http2`, `retain` exactly `false`, and `coalesce` exactly `32768`.
+  4. `verified=PASS` and `status=PASS`; numeric fields satisfy `bytes=262144`, `iterations=1`,
+     `bytes_total = bytes × iterations = 262144`; `wall_ns` is a positive integer; `wall_ms` and
+     `throughput_mib_s` are positive finite decimals; `latency_min_ms ≤ latency_median_ms ≤
+     latency_max_ms`, each a finite nonnegative decimal; `cpu_user_ms` and `cpu_sys_ms` are finite
+     nonnegative decimals; `peak_rss_kib` is a positive integer.
+  5. The decoy credential values `decoy-aws-access-key` and `decoy-aws-secret-key` do not appear
+     in stdout or stderr.
+  6. No minimum throughput, maximum latency, RSS, or other timing or memory threshold is asserted.
+- **Why:** the coalescing lane must honor an explicitly supplied positive coalescing target, not
+  only its `65536` default.
+- **Reachability:** `red` at `08510d76746e532b13625c4868c6be724410ea70`. **Base observation:**
+  base refuses the lane as unknown with the old three-lane line, exits nonzero, and emits no row;
+  `PL22.run.exit_zero`, `PL22.rows.count_one`, and dependent row assertions fail.
+- **Mock shape:** the common loopback RustFS fixture with `BENCHMARK_CONCURRENCY=2`; cleartext
+  h2c; no separate fixture file; no real cloud service, public network, model, or fixed clock; no
+  timing or memory threshold.
+- **Paths:** `tests/benchmark/protocol-contract.sh` (`PL22` block),
+  `tests/benchmark/ProtocolLanes.contract.md` (scenario `PL22`).
+- **Focused command:** `nix develop path:$PWD -c tests/benchmark/protocol-contract.sh`.

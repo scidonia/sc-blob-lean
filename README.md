@@ -69,7 +69,10 @@ runtime.
   both retaining and non-retaining streaming, and `.negotiate` selects cleartext h2c prior
   knowledge or, over HTTPS, one adaptive verified handshake offering `h2` and `http/1.1`.
   `Pooled.Config.retainBody` defaults to `false`; `true` retains the response body, bounded by
-  the stream bound. TLS post-handshake authentication is not used yet.
+  the stream bound. `Pooled.Config.coalesceChunkSize` defaults to `none` (disabled) and opts into
+  upstream HTTP/2 DATA coalescing: `none` and `some 0` stay disabled, a positive value enables
+  merging of already-queued consecutive same-stream H2 DATA events, and HTTP/1.1 streaming and
+  buffered responses ignore it. TLS post-handshake authentication is not used yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
   provider credentials.
 
@@ -155,8 +158,12 @@ bounded by the stream bound), and
 `Pooled.close` drains and closes the client from an unpinned caller with no idle-eviction sweep.
 `Pooled.Config.protocol` defaults to `.http1`; explicit `.http2` serves buffered responses and
 both retaining and non-retaining streaming, and `.negotiate` selects cleartext h2c prior
-knowledge or an adaptive HTTPS `h2`/`http/1.1` handshake. See `packages/transport-leanin/README.md`
-for the pooled API, configuration, error mapping, stop limits, and checks.
+knowledge or an adaptive HTTPS `h2`/`http/1.1` handshake. `Pooled.Config.coalesceChunkSize`
+defaults to `none` (disabled) and is passed unchanged to `StreamOptions.coalesceChunkSize` for
+both `retainBody` modes; a positive value opts into upstream H2 DATA coalescing, `none` and
+`some 0` stay disabled, and HTTP/1.1 streaming and buffered responses ignore it. See
+`packages/transport-leanin/README.md` for the pooled API, configuration, error mapping, stop
+limits, and checks.
 
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
 the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,
@@ -221,18 +228,24 @@ nix develop path:$PWD -c tests/benchmark/run.sh
 
 The default run is loopback-only and uses no cloud endpoint or ambient credential. `BENCHMARK_*`
 variables override bytes, iterations, chunk and part sizes, concurrency, attempts, modes,
-directions, and the LeanIn protocol/body-retention settings (`BENCHMARK_PROTOCOL` default `http1`
-accepting `http1`, `http2`, or `negotiate`; `BENCHMARK_RETAIN` default `0` accepting `0` or `1`).
-`BENCHMARK_LANE` selects a named lane instead: `default` preserves the manual protocol/retain
-settings, while `h2-nonretaining` (`http2`, non-retaining), `h2-retaining` (`http2`, retaining),
-and `negotiate` (`negotiate`, non-retaining) set them themselves and require `BENCHMARK_PROTOCOL`
-and `BENCHMARK_RETAIN` to be unset; `h2-nonretaining` also requires
-`BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535` and `BENCHMARK_CONCURRENCY > 1`. Unknown lanes,
-conflicting settings, and invalid lane geometry are refused before build or server start.
-LeanIn rows bind `protocol=` and `retain=` to the invocation, while std rows carry
-`protocol=std retain=std`. `docs/benchmark.md` records the observed paired HTTP/1.1 non-retaining
-and retained loopback rows, the paired 16 MiB H2 non-retaining and cleartext `negotiate` rows
-against the HTTP/1.1 baseline, and the bounded credit-lane row. The HTTP/2 retaining-response
+directions, and the LeanIn protocol/body-retention/coalescing settings (`BENCHMARK_PROTOCOL`
+default `http1` accepting `http1`, `http2`, or `negotiate`; `BENCHMARK_RETAIN` default `0`
+accepting `0` or `1`; `BENCHMARK_COALESCE_CHUNK_SIZE` unset or `0` disabled, positive integer
+enabled). `BENCHMARK_LANE` selects a named lane instead: `default` preserves the manual
+protocol/retain/coalescing settings, while `h2-nonretaining` (`http2`, non-retaining,
+coalescing off), `h2-nonretaining-coalesce` (`http2`, non-retaining, coalescing on with
+`BENCHMARK_COALESCE_CHUNK_SIZE` when positive else `65536`), `h2-retaining` (`http2`, retaining,
+coalescing off), and `negotiate` (`negotiate`, non-retaining, coalescing off) set them themselves
+and require `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` to be unset; `h2-nonretaining` and
+`h2-nonretaining-coalesce` also require `BENCHMARK_BYTES > BENCHMARK_CHUNK_SIZE > 65535` and
+`BENCHMARK_CONCURRENCY > 1`. Unknown lanes, conflicting settings (including a positive
+coalescing value on the non-coalescing named lanes), and invalid lane geometry are refused before
+build or server start. LeanIn rows bind `protocol=`, `retain=`, and `coalesce=` to the invocation,
+while std rows carry `protocol=std retain=std coalesce=std`. `docs/benchmark.md` records the
+observed paired HTTP/1.1 non-retaining and retained loopback rows, the paired 16 MiB H2
+non-retaining and cleartext `negotiate` rows against the HTTP/1.1 baseline, the bounded
+credit-lane row, and the paired H2 coalescing-off, coalescing-on, and HTTP/1.1 baseline rows
+(report-only). The HTTP/2 retaining-response
 limitation is that non-retaining DATA is exempt from the 1024-frame per-stream response budget
 with per-stream receive credit withheld against the 65535-octet default window, while retaining
 responses count every frame against `maxFramesPerStreamResponse = 1024` so an over-budget
@@ -243,8 +256,9 @@ with no TLS/ALPN observation (no local TLS peer exists and the GCS HTTPS lane is
 credentials). Those rows are report-only, not thresholds. The GCS lane is a manual, explicitly
 gated comparison exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`,
 `BENCHMARK_GCS_ACCESS_KEY`, and `BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`,
-default `https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL` and `BENCHMARK_RETAIN` (or a
-named `BENCHMARK_LANE` resolved into them) forwarded in the clean client environment. The default
+default `https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, and
+`BENCHMARK_COALESCE_CHUNK_SIZE` (or a named `BENCHMARK_LANE` resolved into protocol, retention,
+and coalescing) forwarded in the clean client environment. The default
 run and the repository gate never contact GCS, and no provider result is claimed unless an
 operator runs the lane and records the observed rows.
 The repository gate runs a small loopback benchmark smoke. See `docs/benchmark.md` for the row
