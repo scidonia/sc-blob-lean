@@ -342,10 +342,12 @@ header text), #32 (`TransportStd` connect timeout).
 1. **Streaming uploads. Resolved for the object PUT and multipart part upload.**
    `sc-http-lean` v0.6.0 provides `Request.bodySource` with replayable
    `BodySource`/`BodyReader`; the package was pinned at
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.29.0`,
-   `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated tag object
-   `8d976b36ebe74de3d1b070fb1168aefa09baea40`, with LeanIn `v0.34.0` and `sc_tls` `v0.9.0`;
-   earlier interim pins were `v0.28.0`, `bf55551a257b6e5f16b24fe1b19098efdf725bb9` and `v0.27.0`,
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.30.0`,
+   `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated tag object
+   `01b9ff80e9dc85755c6ed035df37d6139c906bf0`, with LeanIn `v0.34.1` and `sc_tls` `v0.9.0`;
+   earlier interim pins were `v0.29.0`, `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated
+   tag object `8d976b36ebe74de3d1b070fb1168aefa09baea40`, with LeanIn `v0.34.0`, `v0.28.0`,
+   `bf55551a257b6e5f16b24fe1b19098efdf725bb9` and `v0.27.0`,
    `fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`). Those two operations accept either a whole
    `ByteArray` or a source, while other S3 operations remain whole-body only. A source request
    is signed as `UNSIGNED-PAYLOAD` because the builders never open or hash it, its declared
@@ -368,12 +370,14 @@ header text), #32 (`TransportStd` connect timeout).
 5. **`sc-http-lean` pin.** At spike time, `lakefile.lean` required tag `v0.6.0`; the annotated
    tag object was `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, and the Lake-generated manifest
    recorded `inputRev: v0.6.0` and peeled revision
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.29.0`
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.30.0`
+   (`03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated tag object
+   `01b9ff80e9dc85755c6ed035df37d6139c906bf0`), after the interim `v0.29.0`
    (`b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated tag object
-   `8d976b36ebe74de3d1b070fb1168aefa09baea40`), after the interim `v0.28.0`
+   `8d976b36ebe74de3d1b070fb1168aefa09baea40`, with LeanIn `v0.34.0`), `v0.28.0`
    (`bf55551a257b6e5f16b24fe1b19098efdf725bb9`, annotated tag object
    `d686161ad1564aa7f8488767d2a46011c7b78417`) and `v0.27.0`
-   (`fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`) pins, with LeanIn `v0.34.0` and `sc_tls` `v0.9.0`; this section records the spike-time baseline. The
+   (`fba6003f499a8cd7fc6deeeb9bb158f2c369b27b`) pins, with LeanIn `v0.34.1` and `sc_tls` `v0.9.0`; this section records the spike-time baseline. The
    earlier `v0.5.0` pin (`8611f026e4fbac3f0a372322662f8e62bf1a7956` →
    `ef92459f3da8972b062351fa286b85f9a1a5b0f4`), the `v0.4.0` pin
    (`b843d56fc1be36d369307204cf60d8d8726250ee` →

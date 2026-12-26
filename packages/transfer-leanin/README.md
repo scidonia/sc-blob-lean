@@ -69,11 +69,11 @@ buffer, and `LeanIn.FS.File` stays an opaque handle.
 
 - root `blob` package at `../..`
 - `blob-transport-leanin` package at `../transport-leanin`
-- `sc-http-lean` at tag `v0.29.0` (manifest revision `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated tag object `8d976b36ebe74de3d1b070fb1168aefa09baea40`)
-- `LeanIn` at tag `v0.34.0` (manifest revision `49e73fd50da0d53ab2f9dbf07b659b24ef84397d`)
+- `sc-http-lean` at tag `v0.30.0` (manifest revision `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated tag object `01b9ff80e9dc85755c6ed035df37d6139c906bf0`)
+- `LeanIn` at tag `v0.34.1` (manifest revision `8fd028ee28d00368e40c2fcfad1c31258f4ef099`)
 
 The manifest also records the inherited packages: `transport-leanin` (from `sc-http-lean` at
-tag `v0.29.0`), `sc_tls` (tag `v0.9.0`, manifest revision
+tag `v0.30.0`), `sc_tls` (tag `v0.9.0`, manifest revision
 `d6496a88f9a08288b9fb418a40144095175deb86`, annotated tag object
 `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`), `leanin-core` from the LeanIn checkout, and
 `lexpat` and `sc-crypto-ffi` through the root `blob` package.

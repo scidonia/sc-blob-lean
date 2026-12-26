@@ -117,6 +117,8 @@ def clientErrorOf : TransportLeanin.Client.Error → TransportError
   | .connectionLost _ => .failed "the connection was lost while carrying the request"
   | .goAwayUnprocessed _ =>
       .failed "the peer reported GOAWAY leaving the stream unprocessed"
+  | .h2ResponseFrameBudgetExceeded limit =>
+      .failed s!"HTTP/2 response frame budget exceeded: {limit} frames"
   | .signer _ =>
       .failed "the request signer refused before any request byte was written"
 

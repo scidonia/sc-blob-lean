@@ -187,7 +187,9 @@ TLS HTTP/2 is exercised only by an external HTTPS endpoint such as the opt-in GC
 maps to `.protocol .cancelled`, a deadline to `.protocol .deadlineExpired`, and a body over-bound
 to `.protocol (.wire (.bodyTooLarge limit))`; connection loss, busy/closing/closed, drain deadline,
 wrong destination/worker/executor, unbound context, lane/context refusals, signer refusal, GOAWAY,
-and adapter delivery failure map to bounded `.failed` details. No mapped detail interpolates a
+the H2 response frame-budget refusal (`.h2ResponseFrameBudgetExceeded limit`, mapped to
+`HTTP/2 response frame budget exceeded: {limit} frames`), and adapter delivery failure map to
+bounded `.failed` details. No mapped detail interpolates a
 URL, query, header value, request path, body, or credential.
 
 ### Lifecycle and caller stop limits

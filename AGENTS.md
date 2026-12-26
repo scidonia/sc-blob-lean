@@ -75,11 +75,11 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.29.0`, whose annotated tag object is
-`8d976b36ebe74de3d1b070fb1168aefa09baea40` and whose manifest revision (the commit the tag
-names) is `b3e08795ea06af0ec02ef3d3d0487270b57b829f`. The upstream LeanIn adapter pins LeanIn
-at tag `v0.34.0` (lightweight tag), whose manifest revision is
-`49e73fd50da0d53ab2f9dbf07b659b24ef84397d`; both adapters pin `sc_tls` at tag `v0.9.0`, whose
+The package pins `sc-http-lean` at tag `v0.30.0`, whose annotated tag object is
+`01b9ff80e9dc85755c6ed035df37d6139c906bf0` and whose manifest revision (the commit the tag
+names) is `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`. The upstream LeanIn adapter pins LeanIn
+at tag `v0.34.1` (lightweight tag), whose manifest revision is
+`8fd028ee28d00368e40c2fcfad1c31258f4ef099`; both adapters pin `sc_tls` at tag `v0.9.0`, whose
 annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose commit is
 `d6496a88f9a08288b9fb418a40144095175deb86`. At these pins, on its fresh branch,
 `LeanIn.Runtime.run` creates a loop for that call and shuts it down on return, so the LeanIn
@@ -96,7 +96,10 @@ knowledge on cleartext and an adaptive verified TLS handshake offering `h2` and 
 HTTPS.
 `BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller
 request, `failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
-`protocol` class is an HTTP/1.1 engine failure. A tag or revision change requires re-running the
+`protocol` class is an HTTP/1.1 engine failure. On the pooled LeanIn client route,
+`BlobTransportLeanin.Pooled.clientErrorOf` maps the v0.30.0 H2 response frame-budget refusal
+(`.h2ResponseFrameBudgetExceeded limit`) to a bounded `.failed` detail naming the frame limit;
+`BlobTransportStd.errorOf` is unchanged. A tag or revision change requires re-running the
 build, the check executable, the axiom probe, and `tests/transport/manifest-pins.sh`; a result
 belongs to the pinned revision it observed. The sibling path checkout is no longer used.
 

@@ -22,21 +22,21 @@ package «blob-transport-leanin-pooled» where
 runtime-free `Blob.Transport` class. -/
 require blob from "../.."
 
-/-- The shared HTTP package, pinned by the same `v0.29.0` tag the root `blob` package pins, so the
+/-- The shared HTTP package, pinned by the same `v0.30.0` tag the root `blob` package pins, so the
 manifest resolves the pooled pool route from its own pin in a clean tree. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0"
 
-/-- The shared LeanIn adapter, pinned by the same `v0.29.0` tag. Its own `require http from
+/-- The shared LeanIn adapter, pinned by the same `v0.30.0` tag. Its own `require http from
 "../.."` resolves to the `http` package pinned above. -/
-require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.29.0" / "packages/transport-leanin"
+require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0" / "packages/transport-leanin"
 
 /-- The LeanIn adapter library under test. Its import root is `BlobTransportLeanin`. -/
 require «blob-transport-leanin» from "../../packages/transport-leanin"
 
 /-- LeanIn is the concurrency runtime the adapter carries its exchange over, pinned to the
-`v0.34.0` release tag; this package declares it directly so its manifest resolves the inherited
+`v0.34.1` release tag; this package declares it directly so its manifest resolves the inherited
 `leanin-core` package from its own LeanIn checkout in a clean tree. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.34.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.34.1"
 
 /-- The one consumer program: the pooled loopback contract. The scripted peer is passed as its
 argument. LeanIn links libuv and the adapter links TLS/OpenSSL, so the executable carries those
