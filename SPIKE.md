@@ -342,9 +342,9 @@ header text), #32 (`TransportStd` connect timeout).
 1. **Streaming uploads. Resolved for the object PUT and multipart part upload.**
    `sc-http-lean` v0.6.0 provides `Request.bodySource` with replayable
    `BodySource`/`BodyReader`; the package was pinned at
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.33.0`,
-   `55ecb905da71ba356c24df17735f8a45f51f22c6`, annotated tag object
-   `f680641b1b3a249846be1c82561db15001bde656`, with LeanIn `v0.34.1` and `sc_tls` `v0.9.0`;
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9` (now `v0.34.2`,
+   `705c54b8b8ded60cf364067d30e15096d7cffcb0`, annotated tag object
+   `38defa330872417407324cc42a55c709b4b5c90f`, with LeanIn `v0.35.0` and `sc_tls` `v0.9.0`;
    earlier interim pins were `v0.30.0`, `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated
    tag object `01b9ff80e9dc85755c6ed035df37d6139c906bf0`, `v0.29.0`,
    `b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated
@@ -372,11 +372,10 @@ header text), #32 (`TransportStd` connect timeout).
 5. **`sc-http-lean` pin.** At spike time, `lakefile.lean` required tag `v0.6.0`; the annotated
    tag object was `e4fd76b9ff55acfb7ffcb316a68ae347c4df45e3`, and the Lake-generated manifest
    recorded `inputRev: v0.6.0` and peeled revision
-   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.33.0`
-   (`55ecb905da71ba356c24df17735f8a45f51f22c6`, annotated tag object
-   `f680641b1b3a249846be1c82561db15001bde656`), after the interim `v0.30.0`
-   (`03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, annotated tag object
-   `01b9ff80e9dc85755c6ed035df37d6139c906bf0`), `v0.29.0`
+   `d3648cf651880d97af92c22ba94886f9bd43c6f9`. The pin has since moved to `v0.34.2`
+   (`705c54b8b8ded60cf364067d30e15096d7cffcb0`, annotated tag object
+   `38defa330872417407324cc42a55c709b4b5c90f`), after the interim `v0.33.0`, `v0.30.0` (annotated
+   tag object `01b9ff80e9dc85755c6ed035df37d6139c906bf0`), `v0.29.0`
    (`b3e08795ea06af0ec02ef3d3d0487270b57b829f`, annotated tag object
    `8d976b36ebe74de3d1b070fb1168aefa09baea40`, with LeanIn `v0.34.0`), `v0.28.0`
    (`bf55551a257b6e5f16b24fe1b19098efdf725bb9`, annotated tag object

@@ -12,7 +12,8 @@ LeanIn.
 
 ## Current surface
 
-As of the v0.8.0 milestone plus the landed async client-backed Blob transport (`dag/async-client`):
+As of the sc-http-lean v0.34.2 / LeanIn v0.35.0 milestone (`v0.9.0`, including the async
+client-backed Blob transport):
 
 - Bucket/object operations, multipart uploads, presigned URLs, one-key conditional writes.
 - S3-compatible SigV4, Azure Shared Key/service SAS, Google generation preconditions.
@@ -29,7 +30,7 @@ As of the v0.8.0 milestone plus the landed async client-backed Blob transport (`
 - Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live
   Std/LeanIn rows).
 
-## Work DAG: pin sc-http-lean v0.34.1 and LeanIn v0.34.2 for v0.9.0
+## Work DAG: pin sc-http-lean v0.34.2 and LeanIn v0.35.0 for v0.9.0
 
 A second pin step, N1, moves the stack to sc-http-lean v0.34.2 (tag object `38defa33`, commit
 `705c54b8`) and LeanIn v0.35.0 (commit `919801f4`) with no public API or behavior change from

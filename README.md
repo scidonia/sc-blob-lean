@@ -312,7 +312,8 @@ retaining single range fails without a row and reports the typed HTTP/2 response
 `.failed` detail (`HTTP/2 response frame budget exceeded: <limit> frames`) rather than the
 generic connection-lost line. The loopback `negotiate` lane is cleartext `h2c` prior knowledge
 with no TLS/ALPN observation (no local TLS peer exists; TLS and provider rows are the live GCS
-HTTPS rows recorded in `docs/benchmark.md` on the `sc-http-lean` v0.33.0 pin). Those rows are
+HTTPS rows recorded in `docs/benchmark.md` on the `sc-http-lean` v0.33.0 pin, the latest live
+run recorded). Those rows are
 report-only, not thresholds. The GCS lane is a manual, explicitly
 gated comparison exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`,
 `BENCHMARK_GCS_ACCESS_KEY`, and `BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`,
@@ -322,9 +323,10 @@ and coalescing) forwarded in the clean client environment. The GCS lane requires
 `BENCHMARK_GCS_BUCKET` to name a pre-existing bucket and never creates it: it checks the bucket
 with a `HEAD` request before timing and fails loudly with a typed
 `bucket preflight failed: bucket '<bucket>' must pre-exist: <reason>` line (and the existing
-typed object-preparation failure for download rows) rather than creating a bucket. `sc-http-lean`
-v0.33.0 brings upstream #253 (the fix for the `TransportStd` deferred HTTPS `BodySource` upload
-hang), and the recorded live Std upload row confirms Std HTTPS upload now works at 16 MiB. The
+typed object-preparation failure for download rows) rather than creating a bucket. The
+`sc-http-lean` v0.33.0 pin brought upstream #253 (the fix for the `TransportStd` deferred HTTPS
+`BodySource` upload hang), and the recorded live Std upload row confirms Std HTTPS upload now
+works at 16 MiB; the current v0.34.2 pin carries the same fix. The
 default run and the repository gate never contact GCS, and no provider result is claimed unless
 an operator runs the lane and records the observed rows; the observed live rows for std and
 leanin (HTTP/1.1) are recorded in `docs/benchmark.md`.
@@ -408,16 +410,16 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.33.0`:
+The package pins `sc-http-lean` at tag `v0.34.2`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.33.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.34.2"
 ```
 
-`lake-manifest.json` records the commit `55ecb905da71ba356c24df17735f8a45f51f22c6`; the tag is
-annotated (tag object `f680641b1b3a249846be1c82561db15001bde656`), so the revision is the
-commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.1`,
-whose manifest revision is `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, and `sc_tls` at tag
+`lake-manifest.json` records the commit `705c54b8b8ded60cf364067d30e15096d7cffcb0`; the tag is
+annotated (tag object `38defa330872417407324cc42a55c709b4b5c90f`), so the revision is the
+commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.35.0`,
+whose manifest revision is `919801f4aae2acb81992d727fce05d5dc84fe33e`, and `sc_tls` at tag
 `v0.9.0`, whose annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose
 commit is `d6496a88f9a08288b9fb418a40144095175deb86`.
 

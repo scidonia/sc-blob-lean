@@ -382,7 +382,7 @@ recorded in one session on the same host and setup as the HTTP/1.1 rows above, w
 `sc-http-lean` `v0.29.0` (commit `b3e08795ea06af0ec02ef3d3d0487270b57b829f`), on the worktree at
 base revision `b621add1890946a88ce5932404a923c1b5ad2404` with the named lane selector changes.
 They are historical observations on that earlier pin; the v0.30.0 loopback sections below are
-historical on that earlier pin as well, and the current-pin recorded rows are the v0.33.0 live
+historical on that earlier pin as well, and the latest recorded live rows are the v0.33.0 live
 GCS HTTPS observations below.
 
 - **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
@@ -434,7 +434,7 @@ knowledge without a TLS handshake or ALPN, so the negotiate row above is a clear
 and claims no TLS or ALPN observation. No local TLS/HTTPS S3 peer exists in `tests/benchmark`;
 TLS HTTP/2 is reachable only through the opt-in GCS HTTPS lane when credentials are supplied. At
 the time of these v0.29.0 rows that lane was unrun and no TLS HTTP/2 row was claimed; the
-current-pin live GCS HTTPS rows are recorded in the v0.33.0 section below (HTTP/1.1, no HTTPS
+latest live GCS HTTPS rows are recorded in the v0.33.0 section below (HTTP/1.1, no HTTPS
 HTTP/2 row claimed).
 
 Under `sc-http-lean` v0.29.0 non-retaining response DATA is exempt from the 1024-frame per-stream
@@ -452,8 +452,8 @@ single-range retaining control row shows, but a 16 MiB single-range retaining do
 `maxFramesPerStreamResponse = 1024` and fails nonzero with no `BENCHMARK` row and the generic
 connection-lost lines above; the v0.29.0 adapter flattened the upstream refusal
 (`Pooled.clientErrorOf .connectionLost`) to that generic failed class, so a typed too-many-frames
-line was not observable at that pin. That reporting gap is historical: on the pinned
-`sc-http-lean` v0.33.0, the typed retaining-budget refusal maps through
+line was not observable at that pin. That reporting gap is historical: on `sc-http-lean` v0.33.0
+and later (including the current v0.34.2 pin), the typed retaining-budget refusal maps through
 `Pooled.clientErrorOf .h2ResponseFrameBudgetExceeded` to the typed `.failed` detail
 `HTTP/2 response frame budget exceeded: <limit> frames`. No new over-budget row is recorded here
 on the current pin; the over-budget failure lines above are the historical v0.29.0 observation.
@@ -630,8 +630,8 @@ Std rows carry `protocol=std retain=std coalesce=std`; LeanIn rows carry
 `protocol=http1 retain=false coalesce=none`; every row carries
 `bytes=16777216 iterations=3 bytes_total=50331648 verified=PASS status=PASS`.
 
-`sc-http-lean` v0.33.0 brings upstream #253, which fixes the `TransportStd` deferred HTTPS
-`BodySource` upload hang. The live Std upload row confirms Std HTTPS upload now works at 16 MiB
+The `sc-http-lean` v0.33.0 pin brought upstream #253, which fixed the `TransportStd` deferred
+HTTPS `BodySource` upload hang. The live Std upload row confirms Std HTTPS upload now works at 16 MiB
 through the single streaming `PUT` of `Blob.Transfer.Std.uploadFileToObject`; the earlier v0.30.0
 pin's deferred HTTPS `BodySource` upload path was affected by #253.
 
@@ -716,10 +716,10 @@ Run it from the repository root in the dev shell
 The GCS lane is a manual exercise; it is not a repository-gate step, and no GCS result is
 claimed unless an operator runs the lane and records the exact rows. The live GCS HTTPS rows for
 std and leanin (HTTP/1.1) are recorded in the `sc-http-lean` v0.33.0 section above. On the pinned
-`sc-http-lean` v0.33.0 non-retaining HTTP/2 range streaming is supported on the cleartext
-loopback peer, and no HTTPS HTTP/2 row is claimed. `sc-http-lean` v0.33.0 brings upstream #253
-(the `TransportStd` deferred HTTPS `BodySource` upload fix), and the recorded live Std upload row
-confirms Std HTTPS upload now works at 16 MiB.
+`sc-http-lean` v0.34.2 non-retaining HTTP/2 range streaming is supported on the cleartext
+loopback peer, and no HTTPS HTTP/2 row is claimed. The `sc-http-lean` v0.33.0 pin brought
+upstream #253 (the `TransportStd` deferred HTTPS `BodySource` upload fix), and the recorded live
+Std upload row confirms Std HTTPS upload now works at 16 MiB.
 
 ## Comparison matrix
 
