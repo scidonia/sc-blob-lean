@@ -190,4 +190,4 @@ its pattern matches a positive-control `import LeanIn` line piped to it, then as
 `BlobTransportLeanin`, or `TransportLeanin` module. It prints `PASS import detector: ...` on
 success.
 
-The repository gate (`tests/gate/run.sh`) does not currently run this suite.
+The repository gate (`tests/gate/run.sh`) includes this suite.

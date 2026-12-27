@@ -224,4 +224,4 @@ The axiom audit can also be run directly:
 nix develop path:$PWD -c lake env lean tests/transfer-plan/AxiomAudit.lean
 ```
 
-The repository gate (`tests/gate/run.sh`) does not include the transfer-plan suite.
+The repository gate (`tests/gate/run.sh`) includes the transfer-plan suite.

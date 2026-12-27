@@ -21,6 +21,10 @@ As of the sc-http-lean v0.33.0 milestone (`v0.8.0`):
 - Standalone sequential Std transfer in `Blob.Transfer.Std`.
 - Multi-worker LeanIn streaming `Pooled` transport over `TransportLeanin.Client` with protocol,
   retainBody, coalesceChunkSize, maxConnections, pendingLimit, and OriginPool config.
+- Async client-backed `Blob.Transport.Leanin.Async` over `TransportLeanin.Client` on a
+  caller-supplied Executor: lane-owned streams, no sc-blob-owned runtime/carrier loop/executor/
+  background task/blocking bridge, and the same protocol/retain/coalesce/maxConnections/
+  pendingLimit/OriginPool config.
 - LeanIn parallel download and concurrent multipart upload, lossless upload failure types.
 - Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live Std/LeanIn rows).
 
