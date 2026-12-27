@@ -319,7 +319,8 @@ memory, write-count, or piece-count threshold is asserted.
 The rows below are report-only observations, not regression thresholds; no timing assertion uses
 them. They were recorded in one session on the same host, setup, and revision for the paired
 HTTP/1.1 runs. Historical rows recorded before the `coalesce` field was added omit it and are not
-rewritten.
+rewritten. The sections below record loopback observations on earlier pins; the current-pin
+recorded rows are the live GCS HTTPS observations below.
 
 - **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
 - **Revision:** base commit `0ef6e2e67f9b781c39cfaf623c8a79c2808f3140` with the protocol/retain
@@ -380,8 +381,9 @@ The rows below are report-only observations and no timing or memory threshold us
 recorded in one session on the same host and setup as the HTTP/1.1 rows above, with
 `sc-http-lean` `v0.29.0` (commit `b3e08795ea06af0ec02ef3d3d0487270b57b829f`), on the worktree at
 base revision `b621add1890946a88ce5932404a923c1b5ad2404` with the named lane selector changes.
-They are historical observations on that earlier pin and are superseded for the current pin by the
-v0.30.0 coalescing observations below.
+They are historical observations on that earlier pin; the v0.30.0 loopback sections below are
+historical on that earlier pin as well, and the current-pin recorded rows are the v0.33.0 live
+GCS HTTPS observations below.
 
 - **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
 - **Paired settings:** `BENCHMARK_BYTES=16777216 BENCHMARK_CHUNK_SIZE=8388608
@@ -430,8 +432,10 @@ FAIL benchmark run.leanin.download reason=benchmark process failed
 The loopback RustFS peer is cleartext. On a cleartext endpoint `negotiate` selects `h2c` prior
 knowledge without a TLS handshake or ALPN, so the negotiate row above is a cleartext `h2c` result
 and claims no TLS or ALPN observation. No local TLS/HTTPS S3 peer exists in `tests/benchmark`;
-TLS HTTP/2 is reachable only through the opt-in GCS HTTPS lane when credentials are supplied, and
-that lane is unrun here, so no TLS HTTP/2 row is claimed.
+TLS HTTP/2 is reachable only through the opt-in GCS HTTPS lane when credentials are supplied. At
+the time of these v0.29.0 rows that lane was unrun and no TLS HTTP/2 row was claimed; the
+current-pin live GCS HTTPS rows are recorded in the v0.33.0 section below (HTTP/1.1, no HTTPS
+HTTP/2 row claimed).
 
 Under `sc-http-lean` v0.29.0 non-retaining response DATA is exempt from the 1024-frame per-stream
 response budget (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` counts only header-block
@@ -449,24 +453,26 @@ single-range retaining control row shows, but a 16 MiB single-range retaining do
 connection-lost lines above; the v0.29.0 adapter flattened the upstream refusal
 (`Pooled.clientErrorOf .connectionLost`) to that generic failed class, so a typed too-many-frames
 line was not observable at that pin. That reporting gap is historical: on the pinned
-`sc-http-lean` v0.30.0, the typed retaining-budget refusal maps through
+`sc-http-lean` v0.33.0, the typed retaining-budget refusal maps through
 `Pooled.clientErrorOf .h2ResponseFrameBudgetExceeded` to the typed `.failed` detail
-`HTTP/2 response frame budget exceeded: <limit> frames`. No new v0.30.0 over-budget row is
-recorded here; the over-budget failure lines above are the historical v0.29.0 observation.
+`HTTP/2 response frame budget exceeded: <limit> frames`. No new over-budget row is recorded here
+on the current pin; the over-budget failure lines above are the historical v0.29.0 observation.
 
 Under `sc-http-lean` v0.29.0 non-retaining HTTP/2 single-range and multi-range downloads succeed
 (verified `protocol=http2 retain=false` rows above). Earlier observations on v0.28, where
 non-retaining HTTP/2 streaming was refused, single-range retaining HTTP/2 succeeded, and
 multi-range retaining HTTP/2 failed at range 1, are historical and superseded by these rows.
 
-TLS HTTP/2 is exercised only through the opt-in GCS HTTPS lane when credentials are supplied;
-that lane is unrun here and no GCS row is claimed.
+TLS HTTP/2 is exercised only through the opt-in GCS HTTPS lane when credentials are supplied. At
+the time of these v0.29.0 rows that lane was unrun and no GCS row was claimed; the live v0.33.0
+GCS HTTPS rows are recorded in the v0.33.0 section below (HTTP/1.1).
 
-### HTTP/2 DATA coalescing loopback observations (sc-http-lean v0.30.0)
+### HTTP/2 DATA coalescing loopback observations (sc-http-lean v0.30.0, historical)
 
 The rows below are report-only observations, not regression thresholds; no timing threshold is
 asserted. They were recorded in one session on the same host, setup, and revision for the paired
-H2 coalescing-on/off and HTTP/1.1 baseline download runs.
+H2 coalescing-on/off and HTTP/1.1 baseline download runs. These rows were recorded on the earlier
+`sc-http-lean` v0.30.0 pin and remain historical; they make no current-pin claim.
 
 - **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
 - **Revision:** base commit `08510d76746e532b13625c4868c6be724410ea70` with the G2 changes at
@@ -503,11 +509,12 @@ and default-disabled (`Pooled.Config.coalesceChunkSize := none`), is passed thro
 `Http.Session.StreamOptions.coalesceChunkSize`, and is ignored on HTTP/1.1 streaming and buffered
 responses.
 
-### Paired H1/H2 coalescing and batched-write observations (sc-http-lean v0.30.0, LeanIn v0.34.1, sc_tls v0.9.0)
+### Paired H1/H2 coalescing and batched-write observations (sc-http-lean v0.30.0, LeanIn v0.34.1, sc_tls v0.9.0, historical)
 
 The rows below are report-only observations, not regression thresholds; no timing, memory,
 write-count, or piece-count threshold uses them. They were recorded in one session on the same
-host, setup, and revision with the paired harness.
+host, setup, and revision with the paired harness. These rows were recorded on the earlier
+`sc-http-lean` v0.30.0 pin and remain historical; they make no current-pin claim.
 
 - **Host:** Linux `guanyin` 6.18.68 `x86_64`, 32 vCPU AMD Ryzen 9 7950X3D.
 - **Revision:** current tree `c61d2b09da8c78b0e95f4bb914ac5aa1834f4beb` (clean tree; only
@@ -573,6 +580,78 @@ Limitations of these paired rows:
   piece-count threshold. The measurement was taken on the clean `c61d2b09…` code tree; later
   edits to this document and `README.md` do not change the measured code.
 
+### Live GCS HTTPS observations (sc-http-lean v0.33.0, LeanIn v0.34.1, sc_tls v0.9.0)
+
+The four rows below are report-only live observations against Google Cloud Storage over HTTPS;
+no timing, throughput, or memory threshold uses them. They were recorded in one session on the
+clean base tree before any later documentation edits.
+
+- **Host:** `guanyin`, Linux `6.18.71` `x86_64`, kernel
+  `#1-NixOS SMP PREEMPT_DYNAMIC Wed Dec 23 09:42:46 UTC 2026`, 32 vCPU AMD Ryzen 9 7950X3D
+  16-Core Processor.
+- **Revision:** base commit `9c96e31c3116726a97197800cb3784101cd90dc6` pinned to
+  `sc-http-lean` v0.33.0 (annotated tag object
+  `f680641b1b3a249846be1c82561db15001bde656`, commit
+  `55ecb905da71ba356c24df17735f8a45f51f22c6`), `LeanIn` v0.34.1 (commit
+  `8fd028ee28d00368e40c2fcfad1c31258f4ef099`), and `sc_tls` v0.9.0 (annotated tag object
+  `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, commit
+  `d6496a88f9a08288b9fb418a40144095175deb86`).
+- **Endpoint and bucket:** `https://storage.googleapis.com` (the default endpoint) with SigV4
+  region `auto`, on a pre-created bucket shown here as `<bucket>`; the lane never creates the
+  bucket.
+- **Settings:** `BENCHMARK_GCS=1`, `BENCHMARK_MODES=std,leanin`,
+  `BENCHMARK_DIRECTIONS=download,upload`, `BENCHMARK_BYTES=16777216`,
+  `BENCHMARK_ITERATIONS=3`; defaults `BENCHMARK_CHUNK_SIZE=8388608`, `BENCHMARK_CONCURRENCY=4`,
+  `BENCHMARK_PART_SIZE=8388608`, `BENCHMARK_MAX_ATTEMPTS=3`,
+  `BENCHMARK_MULTIPART_THRESHOLD=4194304`; lane `default`, `BENCHMARK_PROTOCOL` default `http1`,
+  `BENCHMARK_RETAIN` default `0` (`retain=false`), and `BENCHMARK_COALESCE_CHUNK_SIZE` unset
+  (`coalesce=none`).
+- **Command:**
+
+```bash
+BENCHMARK_GCS=1 BENCHMARK_GCS_BUCKET=<bucket> \
+  BENCHMARK_GCS_ACCESS_KEY=<access-key> BENCHMARK_GCS_SECRET_KEY=<secret-key> \
+  BENCHMARK_MODES=std,leanin BENCHMARK_DIRECTIONS=download,upload \
+  BENCHMARK_BYTES=16777216 BENCHMARK_ITERATIONS=3 \
+  nix develop path:$PWD -c tests/benchmark/run.sh
+```
+
+- **Observed rows** (exit 0; four `BENCHMARK` rows in emitted order: std download, std upload,
+  leanin download, leanin upload):
+
+```text
+BENCHMARK route=Blob.Transfer.Std.downloadObjectToFile mode=std direction=download bytes=16777216 iterations=3 bytes_total=50331648 wall_ns=12613971072 wall_ms=12613.971 throughput_mib_s=3.805 latency_min_ms=2353.422 latency_median_ms=2595.224 latency_max_ms=7665.324 cpu_user_ms=748.421 cpu_sys_ms=720.071 peak_rss_kib=88444 verified=PASS status=PASS protocol=std retain=std coalesce=std
+BENCHMARK route=Blob.Transfer.Std.uploadFileToObject mode=std direction=upload bytes=16777216 iterations=3 bytes_total=50331648 wall_ns=4661014192 wall_ms=4661.014 throughput_mib_s=10.298 latency_min_ms=1495.418 latency_median_ms=1575.762 latency_max_ms=1589.833 cpu_user_ms=460.623 cpu_sys_ms=440.848 peak_rss_kib=87600 verified=PASS status=PASS protocol=std retain=std coalesce=std
+BENCHMARK route=Blob.Transfer.Leanin.download mode=leanin direction=download bytes=16777216 iterations=3 bytes_total=50331648 wall_ns=4923179857 wall_ms=4923.179 throughput_mib_s=9.749 latency_min_ms=1623.079 latency_median_ms=1630.830 latency_max_ms=1669.270 cpu_user_ms=496.376 cpu_sys_ms=214.869 peak_rss_kib=119396 verified=PASS status=PASS protocol=http1 retain=false coalesce=none
+BENCHMARK route=Blob.Transfer.Leanin.uploadFile mode=leanin direction=upload bytes=16777216 iterations=3 bytes_total=50331648 wall_ns=6397467145 wall_ms=6397.467 throughput_mib_s=7.502 latency_min_ms=2028.408 latency_median_ms=2152.130 latency_max_ms=2216.928 cpu_user_ms=354.133 cpu_sys_ms=160.317 peak_rss_kib=116612 verified=PASS status=PASS protocol=http1 retain=false coalesce=none
+```
+
+Std rows carry `protocol=std retain=std coalesce=std`; LeanIn rows carry
+`protocol=http1 retain=false coalesce=none`; every row carries
+`bytes=16777216 iterations=3 bytes_total=50331648 verified=PASS status=PASS`.
+
+`sc-http-lean` v0.33.0 brings upstream #253, which fixes the `TransportStd` deferred HTTPS
+`BodySource` upload hang. The live Std upload row confirms Std HTTPS upload now works at 16 MiB
+through the single streaming `PUT` of `Blob.Transfer.Std.uploadFileToObject`; the earlier v0.30.0
+pin's deferred HTTPS `BodySource` upload path was affected by #253.
+
+Limitations of these live rows:
+
+- Single host and single session; timings include real network and cloud latency and provider
+  behavior, and every row is a report-only observation with no timing, throughput, or memory
+  threshold.
+- Three iterations on one pre-created bucket, one endpoint, and one region (`auto`); no other
+  provider, pin, region, endpoint, or bucket is claimed.
+- CPU and peak RSS are process-scoped for the whole benchmark child process, as the
+  [Measurement limitations](#measurement-limitations) describe.
+- HTTPS is carried through `sc_tls`/OpenSSL. Both the Std rows and the default LeanIn rows use
+  HTTP/1.1; no HTTPS HTTP/2 or ALPN row is claimed, and the HTTP/2 loopback rows elsewhere in
+  this document remain cleartext `h2c`.
+- The pre-existing bucket is never created by the lane; the bucket name and access/secret keys
+  are not committed to the repository (the command above uses placeholders).
+- The default benchmark run and the repository gate never contact GCS; these rows come only
+  from the manual opt-in lane.
+
 ## GCS opt-in lane
 
 The GCS lane is a manual comparison exercise for a real Google Cloud Storage bucket through its
@@ -634,11 +713,13 @@ BENCHMARK_GCS=1 BENCHMARK_GCS_BUCKET=<bucket> \
 
 Run it from the repository root in the dev shell
 (`nix develop path:$PWD -c bash -c '...'` or with the variables exported inside the shell).
-The GCS lane is a manual exercise; it is not a repository-gate step and an unrun lane provides no
-provider evidence: no GCS result is claimed unless an operator runs the lane and records the
-exact rows. On the pinned `sc-http-lean` v0.30.0 non-retaining HTTP/2 range streaming is
-supported on the cleartext loopback peer; the GCS HTTPS lane remains unrun here and no provider
-or TLS HTTP/2 row is claimed.
+The GCS lane is a manual exercise; it is not a repository-gate step, and no GCS result is
+claimed unless an operator runs the lane and records the exact rows. The live GCS HTTPS rows for
+std and leanin (HTTP/1.1) are recorded in the `sc-http-lean` v0.33.0 section above. On the pinned
+`sc-http-lean` v0.33.0 non-retaining HTTP/2 range streaming is supported on the cleartext
+loopback peer, and no HTTPS HTTP/2 row is claimed. `sc-http-lean` v0.33.0 brings upstream #253
+(the `TransportStd` deferred HTTPS `BodySource` upload fix), and the recorded live Std upload row
+confirms Std HTTPS upload now works at 16 MiB.
 
 ## Comparison matrix
 

@@ -14,7 +14,7 @@ plain `lake build` compiles the library and its theorems only.
 -/
 
 package blob where
-  version := v!"0.7.0"
+  version := v!"0.8.0"
   description := "A blob-storage client for Lean 4 with an S3-compatible core and an Azure Blob backend."
   keywords := #["s3", "blob", "object-storage", "sigv4"]
   license := "Apache-2.0"
@@ -22,12 +22,12 @@ package blob where
   fixedToolchain := true
 
 /-- The shared HTTP package: the exchange as data, the request renderer, the response codecs,
-and the clock-free UTC time spellings. The pin is the `v0.30.0` tag, which carries the
-early-response exchange, the one-shot HTTP/2 and TLS post-handshake work, the LeanIn
-carrier's typed close and deadline outcomes, opt-in HTTP/2 DATA coalescing
-(`Http.Session.StreamOptions.coalesceChunkSize : Option Nat := none`), and the typed HTTP/2
-retaining-budget refusal; `lake-manifest.json` records the commit the tag resolves to. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0"
+and the clock-free UTC time spellings. The pin is the `v0.33.0` tag, which fixes deferred TLS
+`BodySource` uploads above 16 KiB, and carries the `Http.H3` modules, the `Http.Protocol`
+preference helpers, and the TLS server-name override (`TlsConfig.serverName`,
+`TransportStd.Config.tlsServerName`); `lake-manifest.json` records the commit the tag resolves
+to. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.33.0"
 
 /-- SHA-256, HMAC-SHA256, lowercase hex, and base64. The FFI package supplies SHA-256 through
 OpenSSL; HMAC, hex, and base64 are Lean. Its pure sibling is not a dependency. Executables that
