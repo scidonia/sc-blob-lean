@@ -12,7 +12,7 @@ LeanIn.
 
 ## Current surface
 
-As of the sc-http-lean v0.33.0 milestone (`v0.8.0`):
+As of the v0.8.0 milestone plus the landed async client-backed Blob transport (`dag/async-client`):
 
 - Bucket/object operations, multipart uploads, presigned URLs, one-key conditional writes.
 - S3-compatible SigV4, Azure Shared Key/service SAS, Google generation preconditions.
@@ -26,85 +26,57 @@ As of the sc-http-lean v0.33.0 milestone (`v0.8.0`):
   background task/blocking bridge, and the same protocol/retain/coalesce/maxConnections/
   pendingLimit/OriginPool config.
 - LeanIn parallel download and concurrent multipart upload, lossless upload failure types.
-- Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live Std/LeanIn rows).
+- Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live
+  Std/LeanIn rows).
 
-## Dependency pins
+## Work DAG: pin sc-http-lean v0.34.1 and LeanIn v0.34.2 for v0.9.0
 
-- `sc-http-lean` `v0.33.0` (`f680641b` / `55ecb905`), LeanIn `v0.34.1` (`8fd028ee`), `sc_tls` `v0.9.0` (`d6496a88`).
+Upstream sc-http-lean v0.34.1 pins and validates LeanIn v0.34.2 (#332 IoSource cross-carrier
+wake) with sc_tls v0.9.0 unchanged and the v0.34.0 feature surface (#255 H2 receive-window
+scaling, #256 incremental retaining maxBodyBytes, #257 async embedding helpers, #258 typed
+stream protocol errors, #259 HTTPS H2 contracts). This milestone updates every materialized
+manifest and Lake pin, including the new `tests/transport-leanin-async` manifest added with the
+async Blob transport, and extends the manifest-pin contract to cover it.
 
-## Work DAG: async client-backed Blob transport on a caller-owned runtime
-
-The current pooled LeanIn adapter is blocking (`PooledM = ReaderT Pooled IO`), routes through a
-blocking `runLaneIO` bridge, and refuses calls from lanes of its own executor; the native
-`Blob.Transport.Leanin` effect runs over the low-level HTTP/1.1 exchange path. A program running on
-one LeanIn Executor with N lanes/carriers needs a Blob transport that schedules directly on that
-existing runtime with no sc-blob-owned runtime, carrier loop, executor, background task, or
-blocking bridge. `TransportLeanin.Client.run`/`openStream` and stream handles are already async and
-owner-lane aware; this DAG exposes them through an async `Blob.Transport` surface and proves the
-shared-runtime usage.
-
-Kickoff parameters: collector `dag/async-client` from
-`97ebbb2f5b8ce168a3804d681e7afeed14f3b9f3` (v0.7.0); merge method `merge`; default delivery
-`branch`; CI policy `advisory`; default profile `Standard`, workflow `build-first`; repository
-gate `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up
-front.
+Kickoff parameters: collector `dag/v09-pin` from
+`c8cb24c` (dag/async-client tip after L1/L2); merge method `merge`; default delivery `branch`; CI
+policy `advisory`; default profile `Standard`, workflow `build-first`; repository gate
+`nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up front.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/async-client",
-  "base": "97ebbb2f5b8ce168a3804d681e7afeed14f3b9f3",
+  "collector": "dag/v09-pin",
+  "base": "c8cb24c",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop path:$PWD -c tests/gate/run.sh",
   "items": [
     {
-      "id": "L1",
-      "title": "Add async client-backed Blob transport on a caller Executor",
-      "outcome": "A public async Blob.Transport surface wraps TransportLeanin.Client over a caller-supplied LeanIn Executor: create takes Client config (protocol, TLS/limits, recvChunkSize, connectTimeout, resolver, maxBodyBytes, retainBody, coalesceChunkSize, maxConnections, pendingLimit, drainDeadlineMs, OriginPool), starts no runtime/carrier loop/executor/background task, and exposes a Task.EAsync Blob effect whose buffered and streaming calls invoke Client.run/Client.openStream on the caller's current lane; stream handles are driven and closed on their opening lane, close is callable from an unpinned task, and lane-owned concurrency works for H1 maxConnections pools and H2 multiplexing without any blocking bridge.",
+      "id": "M1",
+      "title": "Pin sc-http-lean v0.34.1 and LeanIn v0.34.2",
+      "outcome": "Every materialized manifest (24 manifests, including tests/transport-leanin-async/lake-manifest.json) and declaring lakefile pins sc-http-lean v0.34.1 (tag object 996d98ba, commit f461ebf7), LeanIn v0.34.2 (commit 10af664b), and sc_tls v0.9.0 (commit d6496a88); tests/transport/ManifestPins.lean and pin-contract cover all 24 manifests; manifest-pins contract and full repository gate are green.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-leanin/",
-        "tests/transport-leanin-async/"
+        "lakefile.lean",
+        "lake-manifest.json",
+        "packages/",
+        "tests/",
+        "examples/"
       ],
       "overlap": "advisory",
-      "overlapNote": "Transport package and its async test suite; single item.",
+      "overlapNote": "Pin manifests and tests; single item.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/l1-async-client",
+      "branch": "wi/m1-pin-v0341",
       "evidence": [
-        "packages/transport-leanin check",
-        "tests/transport-leanin-async/run.sh contract suite",
-        "contracts: same-executor tasks, concurrent H1 maxConnections, h2c/TLS-H2 concurrent lanes, retain=false large stream, coalesce, unpinned close, no-runtime-start",
+        "tests/transport/manifest-pins.sh",
+        "tests/transport/pin-contract.md and tests/transport/ManifestPins.lean",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "leanin: add async client-backed Blob transport"
-    },
-    {
-      "id": "L2",
-      "title": "Document and prove the shared-Executor runtime shape",
-      "outcome": "Reader-facing docs describe the async client-backed Blob surface, its lane-owned stream rules, H1 maxConnections vs H2 multiplexing behavior, no sc-blob-owned runtime/background-task guarantee, and usage with one shared Executor; a contract exercises Blob and REST-style requests together on one caller Executor with N lanes.",
-      "dependsOn": ["L1"],
-      "ownedPaths": [
-        "docs/",
-        "README.md",
-        "packages/transport-leanin/README.md",
-        "tests/transport-leanin-async/"
-      ],
-      "overlap": "advisory",
-      "overlapNote": "Documentation and shared-runtime contract; dependsOn L1.",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "branch",
-      "branch": "wi/l2-async-runtime-docs",
-      "evidence": [
-        "shared-Executor Blob + REST contract on one Executor with N lanes",
-        "docs claims checked against code and contracts",
-        "nix develop path:$PWD -c tests/gate/run.sh"
-      ],
-      "commit": "docs: document async client runtime surface"
+      "commit": "build: pin sc-http-lean v0.34.1 and LeanIn v0.34.2"
     }
   ]
 }
