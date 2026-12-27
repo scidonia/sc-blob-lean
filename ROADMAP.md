@@ -12,7 +12,7 @@ LeanIn.
 
 ## Current surface
 
-As of the completed sc-http-lean v0.30.0 H2 coalescing and batched-write milestone (`v0.7.0`):
+As of the sc-http-lean v0.33.0 milestone (`v0.8.0`):
 
 - Bucket/object operations, multipart uploads, presigned URLs, one-key conditional writes.
 - S3-compatible SigV4, Azure Shared Key/service SAS, Google generation preconditions.
@@ -22,11 +22,11 @@ As of the completed sc-http-lean v0.30.0 H2 coalescing and batched-write milesto
 - Multi-worker LeanIn streaming `Pooled` transport over `TransportLeanin.Client` with protocol,
   retainBody, coalesceChunkSize, maxConnections, pendingLimit, and OriginPool config.
 - LeanIn parallel download and concurrent multipart upload, lossless upload failure types.
-- Reproducible transfer benchmark harness (loopback default, opt-in GCS lane).
+- Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live Std/LeanIn rows).
 
 ## Dependency pins
 
-- `sc-http-lean` `v0.30.0`, LeanIn `v0.34.1`, `sc_tls` `v0.9.0`.
+- `sc-http-lean` `v0.33.0` (`f680641b` / `55ecb905`), LeanIn `v0.34.1` (`8fd028ee`), `sc_tls` `v0.9.0` (`d6496a88`).
 
 ## Work DAG: async client-backed Blob transport on a caller-owned runtime
 
