@@ -14,7 +14,7 @@ The explicit provider targets are:
 
 ## Current surface
 
-As of the sc-http-lean v0.30.0 H2 coalescing and batched-write milestone (`v0.7.0`):
+As of the sc-http-lean v0.33.0 milestone (`v0.8.0`):
 
 - Bucket listing, object listing with prefix and continuation, object get/head/put/delete.
 - Multipart uploads with a contiguous part plan.
@@ -32,13 +32,14 @@ As of the sc-http-lean v0.30.0 H2 coalescing and batched-write milestone (`v0.7.
   shared `OriginPool`, plus `BlobTransferLeanin` download and upload routes.
 - Lossless upload plan and part failure representation in `Blob.Transfer`.
 - Reproducible transfer benchmark harness (loopback S3 default, opt-in GCS lane) under
-  `tests/benchmark/` and comparison controls documented in `docs/benchmark.md`.
+  `tests/benchmark/`, a live GCS benchmark with Std and LeanIn rows, and comparison controls
+  documented in `docs/benchmark.md`.
 
 ## Dependency pins
 
-- `sc-http-lean` `v0.30.0`, annotated tag object
-  `01b9ff80e9dc85755c6ed035df37d6139c906bf0`, peeled commit
-  `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`, with LeanIn `v0.34.1` (commit
+- `sc-http-lean` `v0.33.0`, annotated tag object
+  `f680641b1b3a249846be1c82561db15001bde656`, peeled commit
+  `55ecb905da71ba356c24df17735f8a45f51f22c6`, with LeanIn `v0.34.1` (commit
   `8fd028ee28d00368e40c2fcfad1c31258f4ef099`) and `sc_tls` `v0.9.0` (annotated tag object
   `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`, commit
   `d6496a88f9a08288b9fb418a40144095175deb86`).

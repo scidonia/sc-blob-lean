@@ -35,7 +35,10 @@ The 7 additional manifests under check are `packages/transfer-leanin/lake-manife
 `tests/transport-leanin-pooled/lake-manifest.json`, and
 `tests/benchmark/lake-manifest.json`.
 
-### D1P1 — Materialized manifests resolve the upgraded transport stack
+### D1P1 — Materialized manifests resolve the upgraded transport stack (v0.30.0, superseded)
+
+Historical scenario: its v0.30.0 expectations are superseded by `PIN4` below for the current
+v0.33.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -156,7 +159,10 @@ stack`; it emits no parse, required-package, pin, co-presence, or old-pin rows f
 manifest paths, so the D7P1 assertions on those rows and on the 23-manifest final line fail at the
 assertion.
 
-### D7P1 — Transfer and benchmark manifests resolve the transport stack
+### D7P1 — Transfer and benchmark manifests resolve the transport stack (v0.30.0, superseded)
+
+Historical scenario: its v0.30.0 expectations are superseded by `PIN4` below for the current
+v0.33.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
