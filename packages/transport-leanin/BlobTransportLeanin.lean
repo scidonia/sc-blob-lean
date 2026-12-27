@@ -56,10 +56,28 @@
   retaining and non-retaining streaming are served over HTTP/2. `Pooled.close` drains and
   closes the client from an unpinned caller and returns its typed close failure; there is no
   idle-eviction sweep. `errorOf`, `clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf`
-  map adapter and client failures onto `Blob.TransportError`; `errorOf` lives there so both LeanIn
-  transports share one failure classification.
+  map adapter and client failures onto `Blob.TransportError`; `errorOf` lives there so the LeanIn
+  routes share one failure classification.
+
+  This root also exports the async client-backed route in `BlobTransportLeanin.Async`: `Async`,
+  `Async.Config`, `Async.create`, `Async.close`, `Async.workerCount`, `Async.maxConnections`,
+  `Async.retainBody`, `Async.coalesceChunkSize`, `AsyncM`, `runAsync`, and its
+  `Blob.Transport AsyncM` instance over the multi-worker `TransportLeanin.Client` on a
+  caller-owned executor. The caller owns the executor and starts its carriers; no runtime, carrier
+  loop, executor, background task, timer, or blocking bridge is started here, and each operation
+  runs on the caller's current owner lane. Buffered responses use `Client.run` under
+  `Async.Config.maxBodyBytes`; streaming uses `Client.openStream` with a `.streaming` request,
+  pulls the response head before returning the stream, and calls the owner-checked
+  `StreamHandle.next?` and `cancel` on the opening lane for `next` and `close`.
+  `Async.Config.retainBody` and `Async.Config.coalesceChunkSize` are passed
+  through to the stream options; `Async.Config.protocol` is passed unchanged to the client and
+  defaults to HTTP/1.1. `Async.close` delegates to `Client.close` from an unpinned task and leaves
+  the caller's carriers running; the route adds no stop-task racing, so cancellation is caller task
+  cancellation, and there is no idle-eviction sweep. It shares `sessionFailureOf` and
+  `streamPolicyErrorOf` with the pooled route for `Blob.TransportError` mapping.
 -/
 import Blob.Transport
+import BlobTransportLeanin.Async
 import BlobTransportLeanin.Pooled
 import Http.Wire.BodyAccumulator
 import TransportLeanin
