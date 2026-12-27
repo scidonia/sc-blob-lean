@@ -443,6 +443,128 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transport-leani
   `tests/transport-leanin-async/peer.c`.
 - **Focused command:** same as ASYNC1.
 
+### ASYNC10 — Blob and REST-style requests share one caller Executor across two lanes with no extra runtime
+
+- **Actor:** a LeanIn program that owns one caller `LeanIn.Runtime.Executor` with two worker
+  lanes and its carriers started once with `LeanIn.Runtime.startCarriersFrom executor 0 2`,
+  imports `BlobTransportLeanin` and `TransportLeanin.Client`, runs tasks placed on the executor
+  lanes with `LeanIn.Runtime.Spawn.spawnOn`, and whose unpinned driver thread owns the loopback
+  peer, the gates, and a dedicated foreign-thread control.
+- **Boundary:** public `Blob.Transport.Leanin.Async` surface (`Async.create`, `Async.Config`,
+  `Async.workerCount`, `Async.maxConnections`, `Async.retainBody`, `Async.coalesceChunkSize`,
+  `runAsync`, `Blob.Transport.buffered`, `Blob.Transport.streaming`, `Blob.Stream.next`,
+  `Blob.Stream.close`, `Async.close`), public `TransportLeanin.Client.Client.new`/`Client.run`/
+  `Client.close`, public caller-runtime seam (`Spawn.spawnOn`, `Carriers.tids`,
+  `Carriers.anyFinished`, `Carriers.stop`/`join` at scenario end, `IO.getTID`, and one stock
+  `IO.asTask ... Task.Priority.dedicated` foreign-thread control), and the scripted loopback
+  HTTP/1.1 peer `peer.c` with its structured stdout records. No private field, client state,
+  per-worker queue, lane queue, or bridge is named or observed.
+- **Given:** a fresh caller executor with two workers and carriers started once with
+  `startCarriersFrom executor 0 2`; a fresh `peer.c` HTTP/1.1 peer serving `/fixed`, `/streamed`,
+  and `/rest`; one `Async` transport created over that executor with `Async.Config`
+  `{ protocol := .http1, maxConnections := 1, retainBody := false, coalesceChunkSize := none }`
+  and live `TransportLeanin.Controls`; one `TransportLeanin.Client.Client` created over the
+  **same** executor with `TransportLeanin.Client.Config`
+  `{ connection := { protocol := .http1 }, retry := { maxAttempts := 1 }, redirectLimits :=
+  { maxRedirects := 0 } }` and live controls; two trivial lane control tasks on workers 0 and 1
+  report `IO.getTID`, `carrierTids ← Carriers.tids carriers` holds two distinct ids that contain
+  both reported TIDs and are distinct from each other, and `Carriers.anyFinished carriers = false`;
+  the unpinned driver runs one dedicated stock task `IO.asTask (IO.getTID) Task.Priority.dedicated`
+  whose `controlTid` is not in `carrierTids`; the driver creates both handles while the carriers
+  run.
+- **When:**
+  1. **Lane 0 Blob task:** a task placed on worker 0 records its start lane and `tidBefore`, awaits
+     `runAsync transport (Blob.Transport.buffered (GET /fixed))` and records
+     `tidAfterBuffered`, status, and body; awaits
+     `runAsync transport (Blob.Transport.streaming (GET /streamed))` and records `tidAfterOpen`
+     and the stream head status; pulls the first `next` piece and records `tidAfterFirstNext`;
+     reports the partial result through the first-ready join and waits on the driver's gate join;
+     after the gate resolves, drains the remaining pieces to `none` and records `tidAfterDrain`
+     and the piece/trailer sequence; closes the stream on lane 0 with
+     `runAsync transport stream.close` and records `tidAfterStreamClose` and the close outcome;
+     records its end lane.
+  2. **Driver waits** for the lane 0 first-ready join, so `/fixed` and the `/streamed` head plus
+     the first piece `hello` have been observed and lane 0 is parked at the gate while the peer
+     still withholds the rest of `/streamed` until `NEXT`.
+  3. **Lane 1 REST task:** a task placed on worker 1 after first-ready records its start lane and
+     `tidBeforeRest`, builds a `POST http://127.0.0.1:<peer.port>/rest` request with header
+     `Content-Type: application/json` (via public `Request.withHeader?`/`Header.of?`) and body
+     `{"id":1}`, awaits `TransportLeanin.Client.Client.run restClient request` directly on lane 1,
+     and records `tidAfterRest`, the outcome, response status, parsed `Content-Type` header,
+     response body, and end lane.
+  4. **Driver awaits** the lane 1 REST task result, so the peer has emitted the `/rest` `REQUEST`
+     and `REST` rows and replied `201`; then writes `NEXT` to the peer's stdin, resolves the
+     lane 0 gate on worker 0, and awaits the lane 0 task result.
+  5. **Driver closes both handles unpinned** while the carriers still run: `Async.close transport`
+     and then `TransportLeanin.Client.Client.close restClient`.
+  6. **Post-close lane 0 task:** the driver places one trivial `IO.getTID` task on worker 0 and
+     awaits it, stops and joins the carriers only at scenario end, and drains the peer events.
+- **Then:**
+  - **Creation/sharing:** `Async.create` returns `.ok`; `Async.workerCount transport = 2`,
+    `Async.maxConnections transport = 1`, `Async.retainBody transport = false`, and
+    `Async.coalesceChunkSize transport = none`; `Client.new` returns `.ok`; both are created over
+    the one caller executor variable with no second executor or `startCarriersFrom` call.
+  - **Detector control:** `carrierTids` holds two distinct ids; the worker 0 and worker 1 control
+    task TIDs are distinct and each is in `carrierTids`; the dedicated foreign `controlTid` is
+    not in `carrierTids`; `Carriers.anyFinished carriers = false` at the control point.
+  - **Blob lane 0 results:** buffered `/fixed` returns `.ok` with status `200` and body byte-equal
+    to `hello`; the `/streamed` stream opens with head status `200` before any body pull; the
+    first `next` is `.data` whose bytes equal `hello`; after `NEXT` the remaining data pieces
+    concatenate to ` world`, exactly one trailer section follows the data and carries the field
+    `X-Trailer=yes`, the stream terminates with `none`, and stream close returns `.ok ()`.
+  - **REST lane 1 results:** `Client.run` returns `.ok` with status `201`; the parsed response
+    header `Content-Type` (via `Response.header? "Content-Type"`) equals `application/json`; the
+    parsed response body is valid JSON (via `Json.parse`) binding object field `id` to the number
+    `1` and field `ok` to the boolean `true`.
+  - **Peer record relations:** exactly one `REQUEST` row exists for each of `/fixed`, `/streamed`,
+    and `/rest`, and every `REQUEST` row's accept id binds an existing `ACCEPT` row. The lane 0
+    `/fixed` and `/streamed` requests bind by accept id: if they share an accept id, `/fixed` has
+    ordinal `1` and `/streamed` has ordinal `2`; if they have distinct accept ids, each has
+    ordinal `1`. The `/rest` `REQUEST` row binds to exactly one `REST` row with equal accept id
+    and equal ordinal; that `REST` row's method is `POST` and its body equals the exact request
+    body `{"id":1}` sent by lane 1. The `/rest` accept id is distinct from the accept ids of both
+    lane 0 async-client requests, and the `/rest` request has ordinal `1` on its distinct new
+    connection. No extra `REQUEST` or `REST` row exists.
+  - **Carrier thread identity:** lane 0's `tidBefore`, `tidAfterBuffered`, `tidAfterOpen`,
+    `tidAfterFirstNext`, `tidAfterDrain`, and `tidAfterStreamClose` all equal the worker 0 control
+    TID and are each in `carrierTids`; lane 1's `tidBeforeRest` and `tidAfterRest` equal the
+    worker 1 control TID and are in `carrierTids`; the lane 0 task starts and finishes on worker 0
+    and the lane 1 task starts and finishes on worker 1, so every Blob buffered, streaming,
+    next, drain, and close step and the REST `Client.run` step execute on the caller's carrier
+    thread for that lane.
+  - **No extra runtime / carrier state:** `Carriers.tids carriers` equals `carrierTids` and
+    `Carriers.anyFinished carriers = false` after creating both handles, after both lane
+    operations complete, after each unpinned close (`Async.close` and `Client.close`), and after
+    the post-close trivial lane task. `Async.close` returns `none` and `Client.close` returns
+    `none`, both called from the unpinned driver; neither stops a carrier. The post-close trivial
+    task on worker 0 completes and its TID is in `carrierTids`.
+- **Why:** prove that one caller Executor with N lanes and carriers runs both the async
+  client-backed `Blob.Transport` operations (buffered and streaming on lane 0) and a REST-style
+  request through `TransportLeanin.Client` (on lane 1) together on the same runtime, with every
+  transport step on a caller carrier thread, carrier identity and running state unchanged, a
+  foreign-thread control rejected, and both handles closed unpinned without stopping carriers —
+  so no sc-blob-owned runtime, carrier loop, executor, background task/timer, or blocking bridge
+  is started.
+- **Mock shape:** the existing scripted loopback `peer.c` (HTTP/1.1 only, bound only to
+  `127.0.0.1` on an ephemeral port, poll-driven, no sleeps, no clock assertion), extended with one
+  route `POST /rest` that parses the method and path from the request head, performs a
+  case-insensitive `Content-Length` lookup, preserves body bytes arriving after the head, reads the
+  declared body bounded by `HEAD_CAP` (closing that connection on a malformed or oversized body),
+  emits one `REST <acceptId> <ordinal> <method> <body>` row once the body is complete while still
+  emitting the head `REQUEST` row with the same accept id and ordinal, replies `201 Created`,
+  `Content-Type: application/json`, `Content-Length: 18`, `Connection: keep-alive` with body
+  `{"id":1,"ok":true}`, and keeps the connection alive; existing routes `/fixed`, `/large`,
+  `/streamed`, `/abandon`, `/hold-a`, `/hold-b`, control lines `NEXT`/`RELEASE`, and event
+  formats `ACCEPT`/`REQUEST`/`RELEASED`/`CLOSED` are unchanged. `PeerEvent`/`parseEvent` parse the
+  new `REST` row structurally; no h2c peer is started or used.
+- **Paths:** `tests/transport-leanin-async/AsyncContract.lean`,
+  `tests/transport-leanin-async/AsyncContract.contract.md`,
+  `tests/transport-leanin-async/peer.c`.
+- **Focused command:**
+```bash
+flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transport-leanin-async/run.sh
+```
+
 ## Structural inspection (focused non-BDD evidence)
 
 At `packages/transport-leanin/BlobTransportLeanin/Async.lean`, the public `Async` type is the

@@ -319,6 +319,21 @@ thread; after it, later operations fail with the closed refusal without touching
 There is no idle-eviction sweep (`Client` and its HTTP/1.1 pool expose no whole-pool idle-expiry
 pass), so no `sweep` operation exists and no timer or background task is created.
 
+### Shared-Executor Blob and REST usage
+
+One caller `LeanIn.Runtime.Executor` with N worker lanes can carry both the async Blob route and
+REST-style requests: start the carriers once with
+`LeanIn.Runtime.startCarriersFrom executor 0 (LeanIn.Sched.Executor.workerCount executor)` and keep
+them running until after both handles are closed. `Async.create executor config controls` and
+`TransportLeanin.Client.Client.new` share that executor; place lane tasks with
+`LeanIn.Runtime.Spawn.spawnOn`, run Blob operations through `runAsync transport (...)` on a lane,
+and run a REST-style request through `TransportLeanin.Client.Client.run` on a caller lane. Close
+the `Async` transport with `Async.close` and the REST `Client` with `Client.close` from an unpinned
+task before stopping and joining the carriers. The async route starts no extra runtime, carrier
+loop, executor, thread, background task, timer, or blocking bridge; `ASYNC10` in
+`tests/transport-leanin-async/AsyncContract.contract.md` covers this combined usage over one
+two-worker executor.
+
 `buffered` invokes `TransportLeanin.Client.run`, and `streaming` invokes
 `TransportLeanin.Client.openStream` with a `.streaming` request on that owner lane. `streaming`
 pulls the response head before returning `Blob.Stream AsyncM`; a head-pull failure or a non-head
@@ -400,17 +415,22 @@ nix develop path:$PWD -c tests/transport-leanin-async/run.sh
 
 That suite runs in the repository gate (`tests/gate/run.sh`) and prints one `PASS` or `FAIL` line
 per assertion, exiting nonzero on any mismatch; `tests/transport-leanin-async/AsyncContract.contract.md`
-and `tests/transport-leanin-async/AsyncContract.lean` record the `ASYNC1`–`ASYNC9` loopback
-coverage (215 checks passed). The peers bind only `127.0.0.1` on an ephemeral port; no case
-resolves a name or contacts the public network. `ASYNC1` covers same-lane buffered and streaming
-with the response head before body; `ASYNC2` two concurrent HTTP/1.1 connections on one lane;
-`ASYNC3` per-lane h2c connection and two-stream multiplexing; `ASYNC4` a large non-retaining
-stream under a small buffered bound and keep-alive reuse; `ASYNC5` `coalesceChunkSize` storage,
-pass-through, and h2c delivery; `ASYNC6` idempotent unpinned close, closed refusal, running
-carriers, and on-lane `.busy`; `ASYNC7` wrong-lane `next`/`close` refusal and opening-lane
-completion; `ASYNC8` caller carrier-thread execution with no runtime, carrier loop, background
-task, timer, or blocking bridge; `ASYNC9` buffered over-bound and unsupported-destination error
-mapping without request detail leakage.
+and `tests/transport-leanin-async/AsyncContract.lean` record the `ASYNC1`–`ASYNC10` loopback
+coverage (282 checks passed: the 215 existing checks plus 67 `ASYNC10` checks). The peers bind
+only `127.0.0.1` on an ephemeral port; no case resolves a name or contacts the public network.
+`ASYNC1` covers same-lane buffered and streaming with the response head before body; `ASYNC2` two
+concurrent HTTP/1.1 connections on one lane; `ASYNC3` per-lane h2c connection and two-stream
+multiplexing; `ASYNC4` a large non-retaining stream under a small buffered bound and keep-alive
+reuse; `ASYNC5` `coalesceChunkSize` storage, pass-through, and h2c delivery; `ASYNC6` idempotent
+unpinned close, closed refusal, running carriers, and on-lane `.busy`; `ASYNC7` wrong-lane
+`next`/`close` refusal and opening-lane completion; `ASYNC8` caller carrier-thread execution with
+no runtime, carrier loop, background task, timer, or blocking bridge; `ASYNC9` buffered
+over-bound and unsupported-destination error mapping without request detail leakage; `ASYNC10`
+one caller Executor with two worker lanes/carriers running Blob buffered and streaming operations
+through the async route and a REST `POST /rest` through `TransportLeanin.Client` on the same
+executor, with parsed peer `REQUEST`/`REST` records and response JSON, carrier TID membership
+with a foreign-thread control, unchanged carrier list and running state, and clean unpinned
+closes.
 
 ## Limits
 
