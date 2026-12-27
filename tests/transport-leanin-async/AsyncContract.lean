@@ -43,15 +43,24 @@
     `.protocol (.wire (.bodyTooLarge 1024))`, and a buffered request to an `ftp` URL returns a
     typed `.unsupported` detail that does not interpolate the request host or path; the peer
     records only the `/large` request.
+  * ASYNC10: one caller-owned two-worker Executor and its carriers run Blob buffered `/fixed`
+    and streaming `/streamed` operations through the async transport on worker 0 while a
+    REST-style `POST /rest` request through `TransportLeanin.Client` runs on worker 1; every
+    Blob and REST step stays on that lane's caller carrier TID, the peer records bind the
+    `/fixed`, `/streamed`, and `/rest` requests and the `REST` row's method and body, a dedicated
+    foreign-thread control is rejected, both handles close unpinned without stopping carriers,
+    and a post-close lane task still runs on a carrier.
 
-  The peers' structured `ACCEPT`/`REQUEST`/`RELEASED`/`CLOSED` and
+  The peers' structured `ACCEPT`/`REQUEST`/`REST`/`RELEASED`/`CLOSED` and
   `ACCEPT`/`HEADERS`/`PING_ACK`/`CLOSED` records are parsed and bound by connection id, ordinal,
-  stream id, and path; assertions compare parsed values, not tokens in concatenated text. The
-  peers' stdin control lines (`NEXT`, `RELEASE`) and stdout barriers (`PING_ACK`) are the
-  synchronisation points; timeouts are watchdogs only and no assertion depends on elapsed time.
+  stream id, path, method, and body; assertions compare parsed values, not tokens in concatenated
+  text. The peers' stdin control lines (`NEXT`, `RELEASE`) and stdout barriers (`PING_ACK`) are
+  the synchronisation points; timeouts are watchdogs only and no assertion depends on elapsed
+  time.
 -/
 import Blob.S3
 import BlobTransportLeanin
+import Lean.Data.Json
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Sched.Executor
@@ -222,6 +231,8 @@ structure PeerEvent where
   acceptId : Nat
   ordinal : Nat := 0
   path : String := ""
+  method : String := ""
+  body : String := ""
 
 private def parseEvent (line : String) : Option PeerEvent :=
   let fields := (line.trimAscii.toString).splitOn " "
@@ -233,6 +244,11 @@ private def parseEvent (line : String) : Option PeerEvent :=
   | ["REQUEST", id, ordinal, path] =>
       match id.toNat?, ordinal.toNat? with
       | some acceptId, some ordinal => some { kind := "REQUEST", acceptId, ordinal, path }
+      | _, _ => none
+  | ["REST", id, ordinal, method, body] =>
+      match id.toNat?, ordinal.toNat? with
+      | some acceptId, some ordinal =>
+          some { kind := "REST", acceptId, ordinal, method, body }
       | _, _ => none
   | ["RELEASED", id] =>
       match id.toNat? with
@@ -461,6 +477,23 @@ private def expectCloseNone (reporter : Reporter) (label : String) (transport : 
   | none => reporter.pass label
   | some error => reporter.fail label s!"expected none, got some {reprStr error}"
 
+private def createRestClient (reporter : Reporter) (label : String) (executor : CheckExecutor)
+    (config : TransportLeanin.Client.Config) :
+    IO (Option TransportLeanin.Client.Client) := do
+  match ← TransportLeanin.Client.Client.new executor config liveControls with
+  | .error error =>
+      reporter.fail (label ++ ": Client.new") (reprStr error)
+      pure none
+  | .ok client =>
+      reporter.pass (label ++ " Client.new returns ok")
+      pure (some client)
+
+private def expectClientCloseNone (reporter : Reporter) (label : String)
+    (client : TransportLeanin.Client.Client) : IO Unit := do
+  match ← TransportLeanin.Client.Client.close client with
+  | none => reporter.pass label
+  | some error => reporter.fail label s!"expected none, got some {reprStr error}"
+
 /-! ## Request, stream, and value helpers -/
 
 private def textOf (bytes : ByteArray) : String :=
@@ -477,6 +510,19 @@ deriving BEq, Repr
 private def requestFor (port : Nat) (path : String) : Http.Request :=
   { method := .get
     url := { scheme := "http", host := "127.0.0.1", port := some port, path } }
+
+private def restRequestFor (port : Nat) : Option Http.Request :=
+  let base : Http.Request :=
+    { method := .post
+      url := { scheme := "http", host := "127.0.0.1", port := some port, path := "/rest" }
+      body := "{\"id\":1}".toUTF8 }
+  match Http.Request.withHeader? base "Content-Type" "application/json" with
+  | .ok request => some request
+  | .error _ => none
+
+private def tidMatchesControl (carrierTids : List UInt64) (controlTid : UInt64)
+    (actual : Option UInt64) : Bool :=
+  actual == some controlTid && carrierTids.contains controlTid
 
 private def largeBody : ByteArray :=
   ByteArray.mk ((List.range 65536).toArray.map fun i => UInt8.ofNat (i % 251))
@@ -1935,6 +1981,483 @@ private def checkAsync9 (reporter : Reporter) (executable : String) : IO Unit :=
           reporter.fail "ASYNC9 peer request records"
             s!"expected one request, got {requests.size}"
 
+/-! ## ASYNC10 -/
+
+private structure Async10First where
+  startLane : Option Nat := none
+  tidBefore : Option UInt64 := none
+  tidAfterBuffered : Option UInt64 := none
+  tidAfterOpen : Option UInt64 := none
+  tidAfterFirstNext : Option UInt64 := none
+  bufferedError : Option String := none
+  bufferedStatus : Nat := 0
+  bufferedBody : String := ""
+  openError : Option String := none
+  headStatus : Nat := 0
+  firstError : Option String := none
+  firstPiece : String := ""
+  firstIsData : Bool := false
+  ready : Bool := false
+
+private structure Async10Opened where
+  info : Async10First := {}
+  stream? : Option (Blob.Stream AsyncM) := none
+
+private structure Async10Lane0Result where
+  first : Async10First := {}
+  endLane : Option Nat := none
+  tidAfterDrain : Option UInt64 := none
+  tidAfterStreamClose : Option UInt64 := none
+  drainError : Option String := none
+  closeError : Option String := none
+  remainingData : String := ""
+  trailers : Array (Array TrailerPair) := #[]
+  tags : Array String := #[]
+  terminated : Bool := false
+
+private structure Async10RestResult where
+  startLane : Option Nat := none
+  endLane : Option Nat := none
+  tidBeforeRest : Option UInt64 := none
+  tidAfterRest : Option UInt64 := none
+  requestError : Option String := none
+  outcomeError : Option String := none
+  status : Nat := 0
+  contentType : Option String := none
+  bodyText : String := ""
+  jsonId : Option Nat := none
+  jsonOk : Option Bool := none
+  jsonError : Option String := none
+
+private def async10Open (transport : Async) (port : Nat) :
+    LeanIn.Task.Async Async10Opened := do
+  let startLane ← laneWorker?
+  let tidBefore ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+  let base : Async10First := { startLane := startLane, tidBefore := some tidBefore }
+  let fixed ← bufferedTask transport (requestFor port "/fixed")
+  let tidAfterBuffered ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+  let afterBuffered := { base with tidAfterBuffered := some tidAfterBuffered }
+  match fixed with
+  | .error error =>
+      pure { info := { afterBuffered with bufferedError := some (reprStr error) } }
+  | .ok response => do
+      let afterFixed := { afterBuffered with
+        bufferedStatus := response.status.code,
+        bufferedBody := textOf response.body }
+      let opened ← streamingTask transport (requestFor port "/streamed")
+      let tidAfterOpen ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+      let afterOpen := { afterFixed with tidAfterOpen := some tidAfterOpen }
+      match opened with
+      | .error error =>
+          pure { info := { afterOpen with openError := some (reprStr error) } }
+      | .ok stream => do
+          let headStatus := stream.response.status.code
+          let first ← nextTask transport stream
+          let tidAfterFirstNext ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+          let afterFirst := { afterOpen with
+            tidAfterFirstNext := some tidAfterFirstNext,
+            headStatus := headStatus }
+          match first with
+          | .error error =>
+              pure { info := { afterFirst with firstError := some (reprStr error) } }
+          | .ok none =>
+              pure { info := { afterFirst with
+                firstError := some "the streamed exchange ended before any data piece" } }
+          | .ok (some (.trailers _)) =>
+              pure { info := { afterFirst with
+                firstError := some "the streamed exchange delivered trailers before any data piece" } }
+          | .ok (some (.data bytes)) =>
+              let readyInfo := { afterFirst with
+                firstPiece := textOf bytes,
+                firstIsData := true,
+                ready := true }
+              pure { info := readyInfo, stream? := some stream }
+
+private def async10Lane0Task (executor : CheckExecutor) (transport : Async) (port : Nat)
+    (firstReady : LeanIn.Task.Join Async10First) (gate : LeanIn.Task.Join Unit) :
+    LeanIn.Task.Async Async10Lane0Result := do
+  let opened ← async10Open transport port
+  let _ ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) opened.info)
+  match opened.stream? with
+  | none => do
+      let endLane ← laneWorker?
+      pure { first := opened.info, endLane := endLane }
+  | some stream =>
+      if opened.info.ready then do
+        let _ ← awaitJoinCell gate
+        let drained ← drainStream transport stream {}
+        let tidAfterDrain ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+        let closed ← closeTask transport stream
+        let tidAfterStreamClose ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+        let endLane ← laneWorker?
+        let closeError? : Option String :=
+          match closed with
+          | .error error => some (reprStr error)
+          | .ok () => none
+        match drained with
+        | .error error =>
+            pure { first := opened.info, endLane := endLane,
+                   tidAfterDrain := some tidAfterDrain,
+                   tidAfterStreamClose := some tidAfterStreamClose,
+                   drainError := some (reprStr error), closeError := closeError? }
+        | .ok result =>
+            pure { first := opened.info, endLane := endLane,
+                   tidAfterDrain := some tidAfterDrain,
+                   tidAfterStreamClose := some tidAfterStreamClose,
+                   closeError := closeError?,
+                   remainingData := textOf (result.data.foldl (· ++ ·) ByteArray.empty),
+                   trailers := result.trailers, tags := result.tags,
+                   terminated := result.terminated }
+      else do
+        let endLane ← laneWorker?
+        pure { first := opened.info, endLane := endLane }
+
+private def async10RestTask (restClient : TransportLeanin.Client.Client) (port : Nat) :
+    LeanIn.Task.Async Async10RestResult := do
+  let startLane ← laneWorker?
+  let tidBeforeRest ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+  let base : Async10RestResult :=
+    { startLane := startLane, tidBeforeRest := some tidBeforeRest }
+  match restRequestFor port with
+  | none =>
+      let tidAfterRest ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+      let endLane ← laneWorker?
+      pure { base with
+        endLane := endLane,
+        tidAfterRest := some tidAfterRest,
+        requestError := some "the /rest POST request could not be built" }
+  | some request => do
+      let outcome ← TransportLeanin.Client.Client.run restClient request
+      let tidAfterRest ← LeanIn.Task.Async.ofIO (IO.getTID : IO UInt64)
+      let endLane ← laneWorker?
+      let afterRest := { base with
+        endLane := endLane,
+        tidAfterRest := some tidAfterRest }
+      match outcome with
+      | .error failure => pure { afterRest with outcomeError := some (reprStr failure) }
+      | .ok response => do
+          let bodyText := textOf response.body
+          let contentType := response.header? "Content-Type"
+          match Lean.Json.parse bodyText with
+          | .error detail =>
+              pure { afterRest with
+                status := response.status.code,
+                contentType := contentType,
+                bodyText := bodyText,
+                jsonError := some detail }
+          | .ok json => do
+              let idOutcome := json.getObjValAs? Nat "id"
+              let okOutcome := json.getObjValAs? Bool "ok"
+              let jsonId? : Option Nat :=
+                match idOutcome with
+                | .ok value => some value
+                | .error _ => none
+              let jsonOk? : Option Bool :=
+                match okOutcome with
+                | .ok value => some value
+                | .error _ => none
+              let jsonError? : Option String :=
+                match idOutcome, okOutcome with
+                | .ok _, .ok _ => none
+                | .error detail, _ => some detail
+                | _, .error detail => some detail
+              pure { afterRest with
+                status := response.status.code,
+                contentType := contentType,
+                bodyText := bodyText,
+                jsonId := jsonId?,
+                jsonOk := jsonOk?,
+                jsonError := jsonError? }
+
+private def checkAsync10 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 2
+  withPeer reporter "ASYNC10 peer" executable fun peer => do
+    let carriers ← LeanIn.Runtime.startCarriersFrom executor 0 2
+    try
+      match ← runOnLane reporter "ASYNC10 carrier control task 0" executor 0 trivialTidTask with
+      | none => reporter.fail "ASYNC10 carrier control task 0" "no TID reported"
+      | some tid0 => do
+        match ← runOnLane reporter "ASYNC10 carrier control task 1" executor 1 trivialTidTask with
+        | none => reporter.fail "ASYNC10 carrier control task 1" "no TID reported"
+        | some tid1 => do
+          let carrierTids ← LeanIn.Runtime.Carriers.tids carriers
+          let carriersFinished ← LeanIn.Runtime.Carriers.anyFinished carriers
+          reporter.checkEq "ASYNC10 two carrier TIDs recorded" 2 carrierTids.length
+          reporter.check "ASYNC10 carrier TIDs are distinct"
+            (match carrierTids with
+             | [first, second] => first != second
+             | _ => false)
+          reporter.check "ASYNC10 worker 0 control TID is a carrier TID"
+            (carrierTids.contains tid0)
+          reporter.check "ASYNC10 worker 1 control TID is a carrier TID"
+            (carrierTids.contains tid1)
+          reporter.check "ASYNC10 trivial lane tasks observe distinct TIDs" (tid0 != tid1)
+          reporter.check "ASYNC10 no carrier finished after the control tasks"
+            (!carriersFinished)
+          let controlTask ← IO.asTask (IO.getTID : IO UInt64) _root_.Task.Priority.dedicated
+          match ← IO.wait controlTask with
+          | .error error =>
+              reporter.fail "ASYNC10 foreign dedicated control thread" (toString error)
+          | .ok controlTid => do
+            reporter.check "ASYNC10 foreign dedicated task TID is not a carrier TID"
+              (!carrierTids.contains controlTid)
+            let asyncConfig : Async.Config :=
+              { protocol := .http1, maxConnections := 1, retainBody := false,
+                coalesceChunkSize := none }
+            match ← Async.create executor asyncConfig liveControls with
+            | .error error =>
+                reporter.fail "ASYNC10 Async.create" (reprStr error)
+            | .ok transport => do
+              reporter.pass "ASYNC10 Async.create returns ok"
+              reporter.checkEq "ASYNC10 workerCount is 2" 2
+                (Async.workerCount transport)
+              reporter.checkEq "ASYNC10 maxConnections is 1" 1
+                (Async.maxConnections transport)
+              reporter.checkEq "ASYNC10 retainBody is false" false
+                (Async.retainBody transport)
+              reporter.checkEq "ASYNC10 coalesceChunkSize is none" (none : Option Nat)
+                (Async.coalesceChunkSize transport)
+              let clientConfig : TransportLeanin.Client.Config :=
+                { connection := { protocol := .http1 },
+                  retry := { maxAttempts := 1 },
+                  redirectLimits := { maxRedirects := 0 } }
+              match ← createRestClient reporter "ASYNC10" executor clientConfig with
+              | none => pure ()
+              | some restClient => do
+                let tidsAfterCreate ← LeanIn.Runtime.Carriers.tids carriers
+                let finishedAfterCreate ← LeanIn.Runtime.Carriers.anyFinished carriers
+                reporter.checkEq
+                  "ASYNC10 carrier TIDs unchanged after Async.create and Client.new"
+                  carrierTids tidsAfterCreate
+                reporter.checkEq
+                  "ASYNC10 anyFinished false after Async.create and Client.new"
+                  false finishedAfterCreate
+                let firstReady ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Async10First))
+                let gate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+                match ← spawnLane reporter "ASYNC10 task placement" executor 0
+                    (async10Lane0Task executor transport peer.port firstReady gate) with
+                | none => pure ()
+                | some task0 => do
+                  match ← awaitCellValue reporter "ASYNC10 first ready" firstReady with
+                  | none => pure ()
+                  | some info => do
+                    let restResult? ←
+                      match ← spawnLane reporter "ASYNC10 REST task placement" executor 1
+                          (async10RestTask restClient peer.port) with
+                      | none => pure none
+                      | some restTask =>
+                          awaitCellValue reporter "ASYNC10 REST task result" restTask.cell
+                    if info.ready then do
+                      writeControlLine peer "NEXT"
+                      resolveOnLane executor 0 gate ()
+                    match ← awaitCellValue reporter "ASYNC10 task result" task0.cell with
+                    | none => pure ()
+                    | some result => do
+                      let tidsAfterOps ← LeanIn.Runtime.Carriers.tids carriers
+                      let finishedAfterOps ← LeanIn.Runtime.Carriers.anyFinished carriers
+                      reporter.checkEq
+                        "ASYNC10 carrier TIDs unchanged after the lane operations"
+                        carrierTids tidsAfterOps
+                      reporter.checkEq
+                        "ASYNC10 anyFinished false after the lane operations"
+                        false finishedAfterOps
+                      reporter.checkEq "ASYNC10 task starts on worker 0"
+                        (some 0 : Option Nat) info.startLane
+                      reporter.checkEq "ASYNC10 task finishes on worker 0"
+                        (some 0 : Option Nat) result.endLane
+                      reporter.check
+                        "ASYNC10 start thread is worker 0's carrier TID"
+                        (tidMatchesControl carrierTids tid0 info.tidBefore)
+                      reporter.check
+                        "ASYNC10 buffered step runs on lane 0's carrier thread"
+                        (tidMatchesControl carrierTids tid0 info.tidAfterBuffered)
+                      reporter.check
+                        "ASYNC10 stream open step runs on lane 0's carrier thread"
+                        (tidMatchesControl carrierTids tid0 info.tidAfterOpen)
+                      reporter.check
+                        "ASYNC10 first next step runs on lane 0's carrier thread"
+                        (tidMatchesControl carrierTids tid0 info.tidAfterFirstNext)
+                      reporter.check
+                        "ASYNC10 drain step runs on lane 0's carrier thread"
+                        (tidMatchesControl carrierTids tid0 result.tidAfterDrain)
+                      reporter.check
+                        "ASYNC10 stream close step runs on lane 0's carrier thread"
+                        (tidMatchesControl carrierTids tid0 result.tidAfterStreamClose)
+                      match info.bufferedError with
+                      | some detail =>
+                          reporter.fail "ASYNC10 buffered /fixed exchange" detail
+                      | none => do
+                          reporter.checkEq "ASYNC10 buffered status is 200" 200
+                            info.bufferedStatus
+                          reporter.checkEq "ASYNC10 buffered body is hello" "hello"
+                            info.bufferedBody
+                      match info.openError with
+                      | some detail =>
+                          reporter.fail "ASYNC10 streaming /streamed open" detail
+                      | none =>
+                          reporter.checkEq
+                            "ASYNC10 stream head status is 200 before a body pull" 200
+                            info.headStatus
+                      match info.firstError with
+                      | some detail => reporter.fail "ASYNC10 first data piece" detail
+                      | none => do
+                          reporter.check "ASYNC10 first piece is a data piece"
+                            info.firstIsData
+                          reporter.checkEq "ASYNC10 first piece before NEXT is hello"
+                            "hello" info.firstPiece
+                      match result.drainError with
+                      | some detail => reporter.fail "ASYNC10 streamed drain" detail
+                      | none => do
+                          reporter.checkEq
+                            "ASYNC10 remaining data concatenates to space-world" " world"
+                            result.remainingData
+                          reporter.checkEq "ASYNC10 exactly one trailer section" 1
+                            result.trailers.size
+                          let trailerFields := result.trailers.toList.flatMap (·.toList)
+                          reporter.checkEq "ASYNC10 trailer fields are X-Trailer=yes"
+                            [({ name := "X-Trailer", value := "yes" } : TrailerPair)]
+                            trailerFields
+                          reporter.check "ASYNC10 trailer arrives after the remaining data"
+                            (match result.tags.back? with
+                             | some tag => tag == "trailers:X-Trailer=yes"
+                             | none => false)
+                          reporter.check "ASYNC10 stream terminates with none"
+                            result.terminated
+                      match result.closeError with
+                      | some detail =>
+                          reporter.fail "ASYNC10 stream close returns ok" detail
+                      | none =>
+                          reporter.pass "ASYNC10 stream close returns ok"
+                      match restResult? with
+                      | none => pure ()
+                      | some rest => do
+                          reporter.checkEq "ASYNC10 REST task starts on worker 1"
+                            (some 1 : Option Nat) rest.startLane
+                          reporter.checkEq "ASYNC10 REST task finishes on worker 1"
+                            (some 1 : Option Nat) rest.endLane
+                          reporter.check
+                            "ASYNC10 REST start runs on worker 1's carrier thread"
+                            (tidMatchesControl carrierTids tid1 rest.tidBeforeRest)
+                          reporter.check
+                            "ASYNC10 REST run step runs on worker 1's carrier thread"
+                            (tidMatchesControl carrierTids tid1 rest.tidAfterRest)
+                          match rest.requestError with
+                          | some detail => reporter.fail "ASYNC10 REST request" detail
+                          | none =>
+                            match rest.outcomeError with
+                            | some detail =>
+                                reporter.fail "ASYNC10 REST response" detail
+                            | none => do
+                                reporter.checkEq "ASYNC10 REST status is 201" 201
+                                  rest.status
+                                reporter.checkEq
+                                  "ASYNC10 REST Content-Type header is application/json"
+                                  (some "application/json") rest.contentType
+                                match rest.jsonError with
+                                | some detail =>
+                                    reporter.fail "ASYNC10 REST body parses as JSON"
+                                      detail
+                                | none => do
+                                    reporter.checkEq "ASYNC10 REST JSON id field is 1"
+                                      (some 1 : Option Nat) rest.jsonId
+                                    reporter.checkEq "ASYNC10 REST JSON ok field is true"
+                                      (some true : Option Bool) rest.jsonOk
+                      expectCloseNone reporter "ASYNC10 Async.close returns none" transport
+                      let tidsAfterAsyncClose ← LeanIn.Runtime.Carriers.tids carriers
+                      let finishedAfterAsyncClose ←
+                        LeanIn.Runtime.Carriers.anyFinished carriers
+                      reporter.checkEq
+                        "ASYNC10 carrier TIDs unchanged after Async.close"
+                        carrierTids tidsAfterAsyncClose
+                      reporter.checkEq
+                        "ASYNC10 anyFinished false after Async.close"
+                        false finishedAfterAsyncClose
+                      expectClientCloseNone reporter "ASYNC10 Client.close returns none"
+                        restClient
+                      let tidsAfterClientClose ← LeanIn.Runtime.Carriers.tids carriers
+                      let finishedAfterClientClose ←
+                        LeanIn.Runtime.Carriers.anyFinished carriers
+                      reporter.checkEq
+                        "ASYNC10 carrier TIDs unchanged after Client.close"
+                        carrierTids tidsAfterClientClose
+                      reporter.checkEq
+                        "ASYNC10 anyFinished false after Client.close"
+                        false finishedAfterClientClose
+                      match ← runOnLane reporter "ASYNC10 after-close task" executor 0
+                          trivialTidTask with
+                      | none =>
+                          reporter.fail "ASYNC10 after-close task" "no TID reported"
+                      | some tidAfterCloseTask => do
+                          reporter.check
+                            "ASYNC10 after-close task TID is a carrier TID"
+                            (carrierTids.contains tidAfterCloseTask)
+                          let tidsAfterCloseTask ← LeanIn.Runtime.Carriers.tids carriers
+                          let finishedAfterCloseTask ←
+                            LeanIn.Runtime.Carriers.anyFinished carriers
+                          reporter.checkEq
+                            "ASYNC10 carrier TIDs unchanged after the after-close task"
+                            carrierTids tidsAfterCloseTask
+                          reporter.checkEq
+                            "ASYNC10 anyFinished false after the after-close task"
+                            false finishedAfterCloseTask
+                      let events ← stopAndDrainEvents reporter "ASYNC10 peer drain" peer
+                      let accepts := events.filter fun event => event.kind == "ACCEPT"
+                      let requests := events.filter fun event => event.kind == "REQUEST"
+                      let restRecords := events.filter fun event => event.kind == "REST"
+                      reporter.checkEq "ASYNC10 peer records three requests" 3
+                        requests.size
+                      reporter.checkEq "ASYNC10 peer records one REST row" 1
+                        restRecords.size
+                      reporter.check "ASYNC10 every request binds an ACCEPT row"
+                        (requests.all fun request =>
+                          accepts.any fun accept => accept.acceptId == request.acceptId)
+                      let requestList := requests.toList
+                      let fixedRequests :=
+                        requestList.filter fun request => request.path == "/fixed"
+                      let streamedRequests :=
+                        requestList.filter fun request => request.path == "/streamed"
+                      let restRequests :=
+                        requestList.filter fun request => request.path == "/rest"
+                      reporter.checkEq "ASYNC10 peer records one /fixed request" 1
+                        fixedRequests.length
+                      reporter.checkEq "ASYNC10 peer records one /streamed request" 1
+                        streamedRequests.length
+                      reporter.checkEq "ASYNC10 peer records one /rest request" 1
+                        restRequests.length
+                      match fixedRequests, streamedRequests, restRequests,
+                          restRecords.toList with
+                      | [fixedReq], [streamedReq], [restReq], [restRecord] => do
+                          let sharedAccept := streamedReq.acceptId == fixedReq.acceptId
+                          reporter.checkEq "ASYNC10 /fixed request ordinal is 1" 1
+                            fixedReq.ordinal
+                          let expectedStreamedOrdinal :=
+                            if sharedAccept then 2 else 1
+                          reporter.checkEq
+                            "ASYNC10 /streamed request ordinal matches accept reuse"
+                            expectedStreamedOrdinal streamedReq.ordinal
+                          reporter.checkEq "ASYNC10 REST row binds the /rest accept id"
+                            restReq.acceptId restRecord.acceptId
+                          reporter.checkEq "ASYNC10 REST row binds the /rest ordinal"
+                            restReq.ordinal restRecord.ordinal
+                          reporter.checkEq "ASYNC10 REST row method is POST" "POST"
+                            restRecord.method
+                          reporter.checkEq
+                            "ASYNC10 REST row body is the request body" "{\"id\":1}"
+                            restRecord.body
+                          reporter.check
+                            "ASYNC10 /rest accept is distinct from lane 0 accept ids"
+                            (restReq.acceptId != fixedReq.acceptId &&
+                             restReq.acceptId != streamedReq.acceptId)
+                          reporter.checkEq "ASYNC10 /rest request ordinal is 1" 1
+                            restReq.ordinal
+                      | _, _, _, _ =>
+                          reporter.fail "ASYNC10 peer record binding"
+                            s!"expected one /fixed, /streamed, /rest and REST row; got {fixedRequests.length}, {streamedRequests.length}, {restRequests.length}, {restRecords.size}"
+    finally
+      try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
+      try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -1958,6 +2481,7 @@ def run (args : List String) : IO UInt32 := do
   checkAsync7 reporter httpPeer
   checkAsync8 reporter httpPeer
   checkAsync9 reporter httpPeer
+  checkAsync10 reporter httpPeer
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

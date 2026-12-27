@@ -95,6 +95,13 @@ defaults to `none`, disabled). On that pooled client route, explicit `.http2` se
 buffered responses and both retaining and non-retaining streaming; `.negotiate` selects h2c prior
 knowledge on cleartext and an adaptive verified TLS handshake offering `h2` and `http/1.1` on
 HTTPS.
+The async LeanIn `BlobTransportLeanin.Async.Config` route passes `protocol` to the same
+multi-worker `TransportLeanin.Client` with the same `.http1` default, `retainBody := false`, and
+`coalesceChunkSize := none` defaults and the same `.http2`/`.negotiate` protocol pass-through; it
+runs on the caller-owned executor and lanes and starts no sc-blob-owned runtime, carrier loop,
+executor, background task, timer, or blocking bridge, and it shares the failure mapping from
+`BlobTransportLeanin/Pooled.lean` (`sessionFailureOf` and `streamPolicyErrorOf`, alongside the
+pooled `clientErrorOf` mapping).
 `BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller
 request, `failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
 `protocol` class is an HTTP/1.1 engine failure. On the pooled LeanIn client route,

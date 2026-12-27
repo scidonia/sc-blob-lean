@@ -6,6 +6,7 @@
  *
  *   ACCEPT <acceptId>
  *   REQUEST <acceptId> <ordinal> <path>
+ *   REST <acceptId> <ordinal> <method> <body>
  *   RELEASED <acceptId>
  *   CLOSED <acceptId>
  *
@@ -24,6 +25,12 @@
  *              `RELEASE` line on standard input.
  *   /hold-b    200 with Content-Length 6 and body "hold-b"; the response is withheld until a
  *              `RELEASE` line on standard input.
+ *   /rest      201 Created with Content-Type application/json, Content-Length 18 and body
+ *              `{"id":1,"ok":true}`; reads the declared Content-Length request body (bounded by
+ *              `HEAD_CAP`; a malformed or oversized body closes that connection), emits one
+ *              `REST <acceptId> <ordinal> <method> <body>` row after the body is complete (the
+ *              `REQUEST` row is still emitted at the head with the same accept id and ordinal),
+ *              and keeps the connection alive.
  *
  * Control lines on standard input:
  *   NEXT       releases one pending `/streamed` exchange, in connection order.
@@ -106,6 +113,14 @@ static const char hold_b_response[] =
     "\r\n"
     "hold-b";
 
+static const char rest_response[] =
+    "HTTP/1.1 201 Created\r\n"
+    "Content-Type: application/json\r\n"
+    "Content-Length: 18\r\n"
+    "Connection: keep-alive\r\n"
+    "\r\n"
+    "{\"id\":1,\"ok\":true}";
+
 static void emit(const char *format, ...) {
   va_list args;
   va_start(args, format);
@@ -136,6 +151,7 @@ static int send_all(int fd, const void *data, size_t length) {
 
 typedef enum {
   CONN_READING_HEAD,
+  CONN_REST_BODY,
   CONN_STREAMED_GATED,
   CONN_ABANDONED,
   CONN_HELD,
@@ -150,6 +166,8 @@ typedef struct {
   int hold_route;
   unsigned char head[HEAD_CAP];
   size_t head_length;
+  char rest_method[32];
+  size_t rest_expected;
   unsigned char large_out[LARGE_BODY_CAP];
   size_t large_len;
   size_t large_off;
@@ -174,8 +192,127 @@ static void close_conn(int index, int report) {
   conn->ordinal = 0;
   conn->hold_route = 0;
   conn->head_length = 0;
+  conn->rest_method[0] = '\0';
+  conn->rest_expected = 0;
   conn->large_len = 0;
   conn->large_off = 0;
+}
+
+/* Extract the request method token from a complete head. */
+static int request_method(const Conn *conn, char *method, size_t capacity) {
+  size_t i = 0;
+  const unsigned char *head = conn->head;
+  size_t length = conn->head_length;
+  while (i < length && head[i] != ' ' && head[i] != '\r' && head[i] != '\n') {
+    i++;
+  }
+  if (i == 0 || i >= length || head[i] != ' ' || i + 1 > capacity) {
+    return -1;
+  }
+  memcpy(method, head, i);
+  method[i] = '\0';
+  return 0;
+}
+
+static int ascii_case_insensitive_equal(const char *left, size_t left_length,
+                                        const char *right) {
+  size_t right_length = strlen(right);
+  if (left_length != right_length) {
+    return 0;
+  }
+  for (size_t i = 0; i < left_length; i++) {
+    char a = left[i];
+    char b = right[i];
+    if (a >= 'A' && a <= 'Z') {
+      a = (char)(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = (char)(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Parse a declared Content-Length from the /rest request head. A missing header declares an
+ * empty body; a duplicate, non-numeric, or over-cap count is malformed. */
+static int parse_rest_content_length(const Conn *conn, size_t head_end, size_t *declared) {
+  const char *head = (const char *)conn->head;
+  size_t cursor = 0;
+  while (cursor < head_end && head[cursor] != '\n') {
+    cursor++;
+  }
+  if (cursor >= head_end) {
+    return -1;
+  }
+  cursor++;
+  int found = 0;
+  size_t value = 0;
+  while (cursor < head_end) {
+    size_t line_start = cursor;
+    while (cursor < head_end && head[cursor] != '\n') {
+      cursor++;
+    }
+    if (cursor >= head_end) {
+      return -1;
+    }
+    size_t line_end = cursor;
+    cursor++;
+    if (line_end > line_start && head[line_end - 1] == '\r') {
+      line_end--;
+    }
+    if (line_end == line_start) {
+      break;
+    }
+    const char *line = head + line_start;
+    size_t line_length = line_end - line_start;
+    size_t colon = 0;
+    while (colon < line_length && line[colon] != ':') {
+      colon++;
+    }
+    if (colon == line_length) {
+      continue;
+    }
+    size_t name_end = colon;
+    while (name_end > 0 && (line[name_end - 1] == ' ' || line[name_end - 1] == '\t')) {
+      name_end--;
+    }
+    if (!ascii_case_insensitive_equal(line, name_end, "Content-Length")) {
+      continue;
+    }
+    if (found) {
+      return -1;
+    }
+    size_t value_start = colon + 1;
+    while (value_start < line_length &&
+           (line[value_start] == ' ' || line[value_start] == '\t')) {
+      value_start++;
+    }
+    size_t value_end = line_length;
+    while (value_end > value_start &&
+           (line[value_end - 1] == ' ' || line[value_end - 1] == '\t')) {
+      value_end--;
+    }
+    if (value_end == value_start) {
+      return -1;
+    }
+    size_t parsed = 0;
+    for (size_t i = value_start; i < value_end; i++) {
+      if (line[i] < '0' || line[i] > '9') {
+        return -1;
+      }
+      parsed = parsed * 10 + (size_t)(line[i] - '0');
+      if (parsed > HEAD_CAP) {
+        return -1;
+      }
+    }
+    found = 1;
+    value = parsed;
+  }
+  *declared = found ? value : 0;
+  return 0;
 }
 
 /* Extract the request target from a complete head, into `path` when it fits. */
@@ -199,6 +336,82 @@ static int request_path(const Conn *conn, char *path, size_t capacity) {
   memcpy(path, head + start, size);
   path[size] = '\0';
   return 0;
+}
+
+/* Emit the completed /rest record and its fixed 201 response, keeping the connection alive. */
+static void finish_rest(int index) {
+  Conn *conn = &conns[index];
+  emit("REST %d %d %s %.*s\n", conn->accept_id, conn->ordinal, conn->rest_method,
+       (int)conn->rest_expected, (const char *)conn->head);
+  if (send_all(conn->fd, rest_response, sizeof rest_response - 1) != 0) {
+    close_conn(index, 1);
+    return;
+  }
+  conn->state = CONN_READING_HEAD;
+  conn->head_length = 0;
+  conn->rest_expected = 0;
+  conn->rest_method[0] = '\0';
+}
+
+/* Handle the head of a /rest request: emit its REQUEST row, parse Content-Length, preserve any
+ * trailing body bytes already read, and either finish immediately or wait for the rest. */
+static void handle_rest(int index, const char *method, size_t head_end) {
+  Conn *conn = &conns[index];
+  conn->ordinal += 1;
+  emit("REQUEST %d %d /rest\n", conn->accept_id, conn->ordinal);
+  size_t declared = 0;
+  if (parse_rest_content_length(conn, head_end, &declared) != 0) {
+    close_conn(index, 1);
+    return;
+  }
+  if (conn->head_length < head_end) {
+    close_conn(index, 1);
+    return;
+  }
+  size_t trailing = conn->head_length - head_end;
+  if (trailing > declared) {
+    close_conn(index, 1);
+    return;
+  }
+  memmove(conn->head, conn->head + head_end, trailing);
+  conn->head_length = trailing;
+  conn->rest_expected = declared;
+  size_t method_length = strlen(method);
+  if (method_length + 1 > sizeof conn->rest_method) {
+    close_conn(index, 1);
+    return;
+  }
+  memcpy(conn->rest_method, method, method_length + 1);
+  if (trailing == declared) {
+    finish_rest(index);
+  } else {
+    conn->state = CONN_REST_BODY;
+  }
+}
+
+/* Read the remaining declared /rest body bytes and finish once complete. */
+static void read_rest_body(int index) {
+  Conn *conn = &conns[index];
+  while (conn->head_length < conn->rest_expected) {
+    size_t remaining = conn->rest_expected - conn->head_length;
+    ssize_t got = recv(conn->fd, conn->head + conn->head_length, remaining, MSG_DONTWAIT);
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return;
+      }
+      close_conn(index, 1);
+      return;
+    }
+    if (got == 0) {
+      close_conn(index, 1);
+      return;
+    }
+    conn->head_length += (size_t)got;
+  }
+  finish_rest(index);
 }
 
 /* Prepare the deterministic chunked /large body into the connection's output buffer. */
@@ -352,6 +565,15 @@ static void read_head(int index) {
           close_conn(index, 1);
           return;
         }
+        if (strcmp(path, "/rest") == 0) {
+          char method[32];
+          if (request_method(conn, method, sizeof method) != 0) {
+            close_conn(index, 1);
+            return;
+          }
+          handle_rest(index, method, i + 1);
+          return;
+        }
         /* Requests in this contract carry no body; discard any head bytes after the head. */
         conn->head_length = 0;
         handle_request(index, path);
@@ -442,6 +664,8 @@ int main(void) {
     conns[i].state = CONN_READING_HEAD;
     conns[i].hold_route = 0;
     conns[i].head_length = 0;
+    conns[i].rest_method[0] = '\0';
+    conns[i].rest_expected = 0;
     conns[i].large_len = 0;
     conns[i].large_off = 0;
   }
@@ -573,6 +797,10 @@ int main(void) {
         if (state == CONN_READING_HEAD) {
           if (revents & (POLLIN | POLLHUP)) {
             read_head(target);
+          }
+        } else if (state == CONN_REST_BODY) {
+          if (revents & (POLLIN | POLLHUP)) {
+            read_rest_body(target);
           }
         } else if (state == CONN_LARGE_WRITING) {
           if (revents & POLLOUT) {

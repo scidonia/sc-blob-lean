@@ -5,7 +5,7 @@ This scenario states what a repository operator observes at the public boundary 
 library and check executables, runs the axiom audits and IAM vector, runs the existing loopback
 suites (`tests/{azure-auth,azure,driver,provider,s3-list,s3-multipart,s3-object,transport,xml}/run.sh`,
 with `tests/driver/run.sh --all`), then runs `packages/transfer-leanin/check/run.sh`, the transfer
-suites `tests/{transfer-plan,transfer-std,transfer-leanin-download,transfer-leanin-upload,transport-leanin-pooled}/run.sh`,
+suites `tests/{transfer-plan,transfer-std,transfer-leanin-download,transfer-leanin-upload,transport-leanin-pooled,transport-leanin-async}/run.sh`,
 and the loopback benchmark smoke with small bounded overrides
 `BENCHMARK_BYTES=262144 BENCHMARK_ITERATIONS=1 BENCHMARK_CHUNK_SIZE=131072
 BENCHMARK_CONCURRENCY=1 BENCHMARK_PART_SIZE=131072 BENCHMARK_MULTIPART_THRESHOLD=1048576`.

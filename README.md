@@ -74,7 +74,18 @@ runtime.
   the stream bound. `Pooled.Config.coalesceChunkSize` defaults to `none` (disabled) and opts into
   upstream HTTP/2 DATA coalescing: `none` and `some 0` stay disabled, a positive value enables
   merging of already-queued consecutive same-stream H2 DATA events, and HTTP/1.1 streaming and
-  buffered responses ignore it. TLS post-handshake authentication is not used yet.
+  buffered responses ignore it. The async client-backed route `Blob.Transport.Leanin.Async`
+  passes `Async.Config.protocol` (default `.http1`) to the same `TransportLeanin.Client`:
+  `.http2` serves buffered responses and both retaining and non-retaining streaming, and
+  `.negotiate` selects cleartext h2c prior knowledge or, over HTTPS, one adaptive verified
+  handshake offering `h2` and `http/1.1`. `Async.Config.retainBody` defaults to `false`; `true`
+  retains the response body, bounded by the stream bound. `Async.Config.coalesceChunkSize`
+  defaults to `none` (disabled) and opts into upstream HTTP/2 DATA coalescing with the same
+  `none`/`some 0`/positive and HTTP/1.1-ignored behavior. `Async.Config` carries the same
+  defaults and pass-through as `Pooled.Config`, including the optional caller-owned shared
+  `OriginPool`, and `Async.create` maps it to `TransportLeanin.Client.Config` with one request
+  attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`),
+  no profile or signer, and `now := pure 0`. TLS post-handshake authentication is not used yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
   provider credentials.
 
@@ -170,12 +181,40 @@ both `retainBody` modes; a positive value opts into upstream H2 DATA coalescing,
 `packages/transport-leanin/README.md` for the pooled API, configuration, error mapping, stop
 limits, and checks.
 
+The same LeanIn transport adapter also exports the async client-backed route in namespace
+`Blob.Transport.Leanin` (`Async`, `Async.Config`, `AsyncM`, `runAsync`, `Async.create`,
+`Async.close`, `Async.workerCount`, `Async.maxConnections`, `Async.retainBody`,
+`Async.coalesceChunkSize`, and `instance : Blob.Transport AsyncM`) over the multi-worker
+`TransportLeanin.Client` on a caller-supplied executor. The caller owns the executor and starts
+its carriers once; the route starts no sc-blob-owned runtime, carrier loop, executor, thread,
+background task, timer, or blocking bridge. `AsyncM` operations run as
+`LeanIn.Task.EAsync TransportError` computations on the task's current owner lane, and `runAsync`
+applies the transport so the task can await the result. `Async.create` maps the configured
+protocol preference, limits, connection settings, body bound, connection limit, pending limit,
+drain deadline, and optional shared `OriginPool` onto `TransportLeanin.Client.Config` with one
+attempt and no redirects; retention and coalescing are passed unchanged to the streaming
+`StreamOptions`. `.http1` is the default, `.http2` serves buffered responses and both streaming
+modes, and `.negotiate` selects cleartext h2c prior knowledge or an adaptive verified HTTPS
+`h2`/`http/1.1` handshake. `Async.Config.maxConnections` bounds the per-worker HTTP/1.1 connection
+pool, while HTTP/2 multiplexes concurrent streams over one connection per worker and origin.
+`streaming` pulls the response head before returning; `next` and `close` are owner-lane
+operations (a wrong-lane `next` is a typed `.failed` refusal and a wrong-lane `close` raises the
+mapped failure through the effect error channel). Unpinned `Async.close` drains and closes
+idempotently, refuses an on-lane call as `.busy`, stops no carrier, and has no idle-eviction
+sweep. A program using one shared `LeanIn.Runtime.Executor` with N worker lanes and carriers can
+run Blob operations through `runAsync` on its lanes and REST-style requests through
+`TransportLeanin.Client` on the same lanes, closing both the `Async` transport and the REST
+`Client` unpinned before stopping the carriers. See `packages/transport-leanin/README.md` for the
+async API, configuration, rules, and checks, and `tests/transport-leanin-async/run.sh` for the
+loopback suite.
+
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
 the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,
 `tests/transfer-std/run.sh`), the LeanIn download and upload loopback suites
 (`tests/transfer-leanin-download/run.sh`, `tests/transfer-leanin-upload/run.sh`), the pooled
-loopback suite (`tests/transport-leanin-pooled/run.sh`), and a loopback benchmark smoke. Each
-check or suite can also be run on its own from the repository root in the dev shell.
+loopback suite (`tests/transport-leanin-pooled/run.sh`), the async loopback suite
+(`tests/transport-leanin-async/run.sh`), and a loopback benchmark smoke. Each check or suite can
+also be run on its own from the repository root in the dev shell.
 
 ## Standalone Std file transfers
 
