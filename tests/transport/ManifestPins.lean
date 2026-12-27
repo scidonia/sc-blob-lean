@@ -15,7 +15,7 @@ import Lean.Data.Json
   target `url`, `rev`, and `inputRev`; each `leanin` manifest carries a sibling `«leanin-core»`
   path object (type `path`, inherited, dir `.lake/packages/leanin/leanin-core`); each manifest
   carries its required package objects; and no retired pin revision, inputRev, or raw literal
-  remains, after an affirmative control shows the raw-text detector finds all twenty-one literals in
+  remains, after an affirmative control shows the raw-text detector finds all twenty-four literals in
   a synthetic string carrying them.
   Why: the materialized manifests are the resolution artifact every package and executable in
   the repository builds from; binding each package object's revision fields by name ensures
@@ -36,20 +36,20 @@ private structure PinSpec where
 private def httpPin : PinSpec :=
   { name := "http",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "f461ebf71a2f27a98aa57d7d94a9e51f393d353a",
-    inputRev := "v0.34.1" }
+    rev := "705c54b8b8ded60cf364067d30e15096d7cffcb0",
+    inputRev := "v0.34.2" }
 
 private def transportStdPin : PinSpec :=
   { name := "«transport-std»",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "f461ebf71a2f27a98aa57d7d94a9e51f393d353a",
-    inputRev := "v0.34.1" }
+    rev := "705c54b8b8ded60cf364067d30e15096d7cffcb0",
+    inputRev := "v0.34.2" }
 
 private def transportLeaninPin : PinSpec :=
   { name := "«transport-leanin»",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "f461ebf71a2f27a98aa57d7d94a9e51f393d353a",
-    inputRev := "v0.34.1" }
+    rev := "705c54b8b8ded60cf364067d30e15096d7cffcb0",
+    inputRev := "v0.34.2" }
 
 private def scTlsPin : PinSpec :=
   { name := "sc_tls",
@@ -60,8 +60,8 @@ private def scTlsPin : PinSpec :=
 private def leaninPin : PinSpec :=
   { name := "leanin",
     url := "https://github.com/scidonia/leanin",
-    rev := "10af664b9d93b25d63bb23b7f5d16472c01a5964",
-    inputRev := "v0.34.2" }
+    rev := "919801f4aae2acb81992d727fce05d5dc84fe33e",
+    inputRev := "v0.35.0" }
 
 private def leaninCoreDir : String := ".lake/packages/leanin/leanin-core"
 
@@ -76,11 +76,13 @@ private def oldRevs : List String :=
     "49e73fd50da0d53ab2f9dbf07b659b24ef84397d",
     "03b56b41dd8a80ef58566ed564f51e43c2d3ef3d",
     "55ecb905da71ba356c24df17735f8a45f51f22c6",
-    "8fd028ee28d00368e40c2fcfad1c31258f4ef099" ]
+    "8fd028ee28d00368e40c2fcfad1c31258f4ef099",
+    "f461ebf71a2f27a98aa57d7d94a9e51f393d353a",
+    "10af664b9d93b25d63bb23b7f5d16472c01a5964" ]
 
 private def oldInputRevs : List String :=
   [ "v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0", "v0.29.0", "v0.34.0",
-    "v0.30.0", "v0.33.0" ]
+    "v0.30.0", "v0.33.0", "v0.34.1" ]
 
 private def oldLiterals : List String := oldRevs ++ oldInputRevs
 
@@ -253,7 +255,7 @@ private def oldLiteralsFound (text : String) : List String :=
 def main : IO Unit := do
   let failures ← IO.mkRef (0 : Nat)
 
-  -- Affirmative control: the raw-text detector finds all twenty-one literals in a synthetic string
+  -- Affirmative control: the raw-text detector finds all twenty-four literals in a synthetic string
   -- carrying them, before it scans the manifests.
   let synthetic := String.intercalate " " oldLiterals
   let controlFound := oldLiteralsFound synthetic
