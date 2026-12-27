@@ -90,7 +90,7 @@ The same import root `BlobTransportLeanin` also exports a pooled route over the 
 `PooledM`, `runPooled`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`,
 `Pooled.maxConnections`, and `instance : Blob.Transport PooledM`, plus the error-mapping entries
 `errorOf`, `clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf`. `errorOf` is defined in
-`BlobTransportLeanin/Pooled.lean` and re-exported by the root module, so both LeanIn transports
+`BlobTransportLeanin/Pooled.lean` and re-exported by the root module, so the LeanIn routes
 share one failure classification.
 
 | Entry point | Purpose |
@@ -252,13 +252,174 @@ the actual H2 DATA coalescing on/off observation are covered by the benchmark ha
 lanes (`h2-nonretaining`, `h2-nonretaining-coalesce`, `h2-retaining`), not by this loopback
 suite.
 
+## Async client-backed transport
+
+The same import root `BlobTransportLeanin` also exports an async client-backed route over the
+multi-worker `TransportLeanin.Client` on a caller-supplied executor. Its names live in
+`Blob.Transport.Leanin`: `Async`, `Async.Config`, `AsyncM`, `runAsync`, `Async.create`,
+`Async.close`, `Async.workerCount`, `Async.maxConnections`, `Async.retainBody`,
+`Async.coalesceChunkSize`, and `instance : Blob.Transport AsyncM`. `buffered` maps client
+failures through the shared `sessionFailureOf`, and `streaming`, `next`, and `close` map through
+the shared `streamPolicyErrorOf`; both mappers are defined in `BlobTransportLeanin/Pooled.lean`
+and reachable from the root module, so the async route keeps the same seam classification as the
+other LeanIn routes.
+
+| Entry point | Purpose |
+| --- | --- |
+| `Async` | Opaque async transport; carries the upstream client, worker count, and resolved configuration. No public constructor or eliminator exposes the client or configuration. |
+| `Async.Config` | Connection, bounds, and client configuration (13 fields below). |
+| `AsyncM : Type → Type` | `ReaderT Async (LeanIn.Task.EAsync TransportError)`, the async transport effect. |
+| `runAsync : Async → AsyncM α → LeanIn.Task.EAsync TransportError α` | Apply the transport to one `AsyncM` action so a task on a caller lane can await it. |
+| `Async.create {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : Async.Config) (controls : IO TransportLeanin.Controls) : IO (Except TransportLeanin.Client.Error Async)` | Builds the client over the caller's executor and controls, or returns the client's typed create error. No carrier is started. |
+| `Async.close : Async → IO (Option TransportLeanin.Client.Error)` | Calls `Client.close` from an unpinned task; drains and closes every per-worker backend up to the configured drain deadline, releases shared origin-pool references, and returns its first typed close failure or `none` idempotently. |
+| `Async.workerCount : Async → Nat` | Number of worker lanes in the transport's executor. |
+| `Async.maxConnections : Async → Nat` | Configured per-worker HTTP/1.1 connection limit. |
+| `Async.retainBody : Async → Bool` | Configured body-retention setting for streaming. |
+| `Async.coalesceChunkSize : Async → Option Nat` | Configured HTTP/2 DATA coalescing target. |
+| `instance : Blob.Transport AsyncM` | `buffered` runs `Client.run`; `streaming` opens a stream through `Client.openStream` with the configured retention and coalescing settings and pulls the response head before returning. |
+
+`Async.Config` carries the client's connection, bounds, and lifecycle settings, with the same
+defaults as `Pooled.Config`:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `protocol : Http.Protocol.Preference` | `.http1` | Protocol preference passed unchanged to the client; HTTP/1.1 by default. |
+| `tls : Http.Client.TlsConfig` | `{}` | Connection-level TLS/mTLS/verification settings. |
+| `limits : Http.Wire.Limits` | `{}` | Wire head and trailer limits. |
+| `recvChunkSize : UInt64` | `65536` | Most plaintext bytes one TLS read asks for. |
+| `connectTimeout : Std.Time.Millisecond.Offset` | `10000 ms` | Total connect budget. |
+| `resolver : LeanIn.Net.Resolver` | `LeanIn.Net.Resolver.default` | Host resolver. |
+| `maxBodyBytes : Nat` | `Http.Wire.defaultMaxBodyBytes` | Whole-response body bound for buffered `Client.run` responses. |
+| `retainBody : Bool` | `false` | Whether a streamed response body is retained. `false` streams non-retaining; `true` retains the body, bounded by the configured stream bound. |
+| `coalesceChunkSize : Option Nat` | `none` | Optional HTTP/2 DATA coalescing target in payload octets, passed unchanged to `StreamOptions.coalesceChunkSize`. `none` (the default) and `some 0` are disabled; a positive value enables upstream coalescing of already-queued consecutive same-stream H2 DATA events. HTTP/1.1 streaming and buffered responses ignore it. |
+| `maxConnections : Nat` | `1` | Most HTTP/1.1 connections one worker opens per destination. |
+| `pendingLimit : Nat` | `64` | Bounded pending queue length per worker and destination. |
+| `drainDeadlineMs : Nat` | `5000` | Finite drain deadline for `Async.close`. |
+| `pool : Option TransportLeanin.Client.OriginPool` | `none` | Optional caller-owned shared origin pool; its executor and lifetime must match. |
+
+`Async.create` maps the configuration onto `TransportLeanin.Client.Config` with one request
+attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`), no
+profile or signer, `now := pure 0`, the configured connection/TLS/wire settings, body bound,
+connection limit, pending limit, drain deadline, and optional shared origin pool unchanged, then
+builds the client with `TransportLeanin.Client.new` over the caller's executor and controls.
+
+### Caller-owned carriers and owner lanes
+
+The caller owns the executor and starts its carriers (for example
+`LeanIn.Runtime.startCarriersFrom executor 0 (LeanIn.Sched.Executor.workerCount executor)`); the
+async transport opens no runtime, carrier loop, executor, thread, background task, timer, or
+blocking bridge. Keep the carriers running until after `Async.close`, then stop them. `AsyncM`
+operations run inside tasks placed on one of the executor's worker lanes, and every buffered,
+streaming, `next`, and stream-close step executes as a `Task.EAsync TransportError` computation
+on the task's current owner lane; `runAsync` applies the transport so the task can await the
+result. `Async.close` must run on an unpinned task, never on a lane of the transport's executor,
+which is refused typed as `.busy` and leaves the client open. An unpinned `Async.close` is
+idempotent, releases idle connections and shared origin-pool references, and stops no carrier
+thread; after it, later operations fail with the closed refusal without touching the network.
+There is no idle-eviction sweep (`Client` and its HTTP/1.1 pool expose no whole-pool idle-expiry
+pass), so no `sweep` operation exists and no timer or background task is created.
+
+`buffered` invokes `TransportLeanin.Client.run`, and `streaming` invokes
+`TransportLeanin.Client.openStream` with a `.streaming` request on that owner lane. `streaming`
+pulls the response head before returning `Blob.Stream AsyncM`; a head-pull failure or a non-head
+first event cancels the handle best-effort on the same lane without replacing the typed failure.
+`next` calls the owner-checked `StreamHandle.next?` and yields non-empty data pieces and trailer
+sections in wire order and `none` at completion; a repeated head or an unexpected message payload
+is a bounded `.failed` exchange. `close` calls the owner-checked `StreamHandle.cancel` on the
+opening lane. A wrong-lane `next` returns a typed `.failed` refusal (`the stream operation ran on
+a different worker lane than its owner`); a wrong-lane `close` raises the mapped failure through
+the effect error channel, which is the seam's only close failure channel, and does not close the
+handle.
+
+Unlike the pooled route, the async route performs no `Controls.stop` checking or racing of its
+own: `controls` is passed once to `Client.new`, and `buffered`, `streaming`, `next`, and `close`
+await the client operation directly. Cancellation is the caller task's cancellation. There is no
+pre-flight stop refusal and no per-pull stop race, and the transport wrapper does not preempt an
+in-flight `Client.run` or `Client.openStream`; a caller that abandons work cancels its task and
+closes an opened stream on its opening lane.
+
+### Concurrency and streaming configuration
+
+`Async.Config.maxConnections` bounds the per-worker HTTP/1.1 connection pool, which grows to the
+configured limit on the current lane as concurrent operations need connections; two concurrent
+buffered operations on one lane with `maxConnections := 2` occupy two connections (ASYNC2). With
+HTTP/2, one connection per worker and origin multiplexes concurrent streams on that lane, and each
+active worker lane has its own connection; two concurrent streams on each of two lanes use two
+connections with stream ids `1` and `3` (ASYNC3).
+
+`Async.Config.protocol` is passed unchanged to the client and defaults to `.http1`, so HTTP/1.1
+is the default on cleartext and TLS. Explicit `.http2` selects HTTP/2 (cleartext h2c prior
+knowledge on `http`); `.negotiate` selects cleartext h2c prior knowledge on `http` and an
+adaptive verified TLS handshake offering `h2` and `http/1.1` on `https`, as on the pooled client
+route. The async loopback suite exercises HTTP/1.1 and cleartext `h2c` with
+`protocol := .http2`; it has no TLS or HTTP/2-over-TLS peer, so the adoption boundary there is the
+pinned upstream `TransportLeanin.Client`.
+
+`buffered` dispatches through `Client.run`, so `Async.Config.maxBodyBytes` bounds the assembled
+response and an over-limit response is refused with `.protocol (.wire (.bodyTooLarge limit))`
+without returning a partial response (ASYNC9). `streaming` dispatches through `Client.openStream`
+with `.streaming` and `StreamOptions := { followRedirects := false, maxBodyBytes := some
+streamingBodyBound, retainBody := Async.Config.retainBody,
+coalesceChunkSize := Async.Config.coalesceChunkSize }`, where `streamingBodyBound := 2^63 - 1`
+(`9223372036854775807`). The practical streaming cap is separate from `Async.Config.maxBodyBytes`
+because upstream's non-retaining policy counts every delivered body octet against the stream's
+`maxBodyBytes` even when it retains none, and a retaining stream bounds its retained body by the
+same option; `StreamOptions` has no unbounded choice. A non-retaining 65536-byte stream under
+`maxBodyBytes := 1024` is therefore delivered whole, and the completed stream returns its
+keep-alive carrier to the same lane's pool for a later buffered request (ASYNC4); a streamed body
+larger than the finite cap is refused typed as `.protocol (.wire (.bodyTooLarge limit))`.
+
+With the default `retainBody := false` the stream is non-retaining; `retainBody := true` makes the
+engine retain the response body, bounded by the stream bound above. `coalesceChunkSize` is passed
+unchanged to `StreamOptions.coalesceChunkSize`: `none` (the default) and `some 0` are disabled, a
+positive value enables upstream coalescing of already-queued consecutive same-stream H2 DATA
+events, and HTTP/1.1 streaming and buffered responses ignore it. The loopback suite reads the
+default `none` and a configured `some 65536` through `Async.coalesceChunkSize` and observes one
+coalesced `alphaomega` piece with coalescing enabled versus separate `alpha` and `omega` pieces
+by default (ASYNC5).
+
+Mapped failure details are bounded; no detail interpolates a URL, query, header value, request
+path, body, or credential. An unsupported scheme or destination maps to `.unsupported` with a
+bounded detail (ASYNC9), and a closed client refuses later work with a bounded `.failed` detail
+before opening a connection (ASYNC6).
+
+### Async checks
+
+Build the package from the repository root:
+
+```bash
+nix develop path:$PWD -c bash -c 'cd packages/transport-leanin && lake build'
+```
+
+The async loopback suite compiles `peer.c` (HTTP/1.1) and `h2c_peer.c` (plaintext HTTP/2 prior
+knowledge), builds the check executable, and runs it:
+
+```bash
+nix develop path:$PWD -c tests/transport-leanin-async/run.sh
+```
+
+That suite runs in the repository gate (`tests/gate/run.sh`) and prints one `PASS` or `FAIL` line
+per assertion, exiting nonzero on any mismatch; `tests/transport-leanin-async/AsyncContract.contract.md`
+and `tests/transport-leanin-async/AsyncContract.lean` record the `ASYNC1`–`ASYNC9` loopback
+coverage (215 checks passed). The peers bind only `127.0.0.1` on an ephemeral port; no case
+resolves a name or contacts the public network. `ASYNC1` covers same-lane buffered and streaming
+with the response head before body; `ASYNC2` two concurrent HTTP/1.1 connections on one lane;
+`ASYNC3` per-lane h2c connection and two-stream multiplexing; `ASYNC4` a large non-retaining
+stream under a small buffered bound and keep-alive reuse; `ASYNC5` `coalesceChunkSize` storage,
+pass-through, and h2c delivery; `ASYNC6` idempotent unpinned close, closed refusal, running
+carriers, and on-lane `.busy`; `ASYNC7` wrong-lane `next`/`close` refusal and opening-lane
+completion; `ASYNC8` caller carrier-thread execution with no runtime, carrier loop, background
+task, timer, or blocking bridge; `ASYNC9` buffered over-bound and unsupported-destination error
+mapping without request detail leakage.
+
 ## Limits
 
-- HTTP/1.1 over `http` and verified `https` (the pooled route defaults to `.http1`); explicit
-  HTTP/2 through `Pooled.Config.protocol` serves buffered responses and both retaining and
-  non-retaining streaming, and `.negotiate` selects h2c prior knowledge on cleartext or an
-  adaptive `h2`/`http/1.1` handshake on HTTPS. `Pooled.Config.coalesceChunkSize` applies only to
-  HTTP/2 streaming responses and is ignored on HTTP/1.1 and buffered responses. Proxies and
+- HTTP/1.1 over `http` and verified `https` (the pooled and async routes default to `.http1`);
+  explicit HTTP/2 through `Pooled.Config.protocol` or `Async.Config.protocol` serves buffered
+  responses and both retaining and non-retaining streaming, and `.negotiate` selects h2c prior
+  knowledge on cleartext or an adaptive `h2`/`http/1.1` handshake on HTTPS.
+  `Pooled.Config.coalesceChunkSize` and `Async.Config.coalesceChunkSize` apply only to HTTP/2
+  streaming responses and are ignored on HTTP/1.1 and buffered responses. Proxies and
   compression negotiation are out of scope.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
@@ -266,7 +427,9 @@ suite.
   the carrier release; it is idempotent. A second close finds the exchange terminal and reports
   success; a close failure is raised through the effect's own error channel. On the pooled route,
   `Blob.Stream.close` cancels the `StreamHandle` on its opening worker lane idempotently and has no
-  error channel.
+  error channel. On the async route, `Blob.Stream.close` calls the owner-checked
+  `StreamHandle.cancel` on the opening lane; a wrong-lane close raises the mapped failure through
+  the effect error channel.
 - A final response that wins against an in-flight source step leaves that step running; its
   result is discarded and never written. An admitted step and a native write already issued
   cannot be preempted, so a peer may observe at most the octets of a write that was already on

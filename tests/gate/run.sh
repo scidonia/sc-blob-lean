@@ -29,7 +29,7 @@ done
 
 bash packages/transfer-leanin/check/run.sh
 
-for suite in tests/{transfer-plan,transfer-std,transfer-leanin-download,transfer-leanin-upload,transport-leanin-pooled}/run.sh; do
+for suite in tests/{transfer-plan,transfer-std,transfer-leanin-download,transfer-leanin-upload,transport-leanin-pooled,transport-leanin-async}/run.sh; do
   "$suite"
 done
 
