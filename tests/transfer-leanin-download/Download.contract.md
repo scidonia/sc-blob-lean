@@ -19,10 +19,10 @@ range field is `-` when absent, otherwise the exact `Range` header value), `CLOS
 `QUIT` line on its standard input. The consumer binds parsed accept ids, ordinals, method, path,
 Range pairs, census counts, and file bytes by parsing these records rather than matching tokens in
 concatenated text. The peer's records are the mock; no model, clock, or public network is
-involved, and no assertion depends on elapsed time. The package pins `sc-http-lean` at `v0.33.0`
-(manifest revision `55ecb905da71ba356c24df17735f8a45f51f22c6`, annotated tag object
-`f680641b1b3a249846be1c82561db15001bde656`), LeanIn at `v0.34.1` (manifest revision
-`8fd028ee28d00368e40c2fcfad1c31258f4ef099`), and `sc_tls` at `v0.9.0` (manifest revision
+involved, and no assertion depends on elapsed time. The package pins `sc-http-lean` at `v0.34.1`
+(manifest revision `f461ebf71a2f27a98aa57d7d94a9e51f393d353a`, annotated tag object
+`996d98bacab34ffc113741d4f10770b18e049c49`), LeanIn at `v0.34.2` (manifest revision
+`10af664b9d93b25d63bb23b7f5d16472c01a5964`), and `sc_tls` at `v0.9.0` (manifest revision
 `d6496a88f9a08288b9fb418a40144095175deb86`, annotated tag object
 `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`).
 

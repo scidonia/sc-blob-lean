@@ -193,13 +193,17 @@ exercised only by an external HTTPS endpoint such as the opt-in GCS lane.
 
 `clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf` map the client's failure types onto
 `Blob.TransportError` and keep the seam's classes distinguishable: `transport` delegates to
-`errorOf`; an unsupported scheme, preference, or stream kind maps to `.unsupported`; cancellation
+`errorOf`; an unsupported scheme, preference, or stream kind maps to `.unsupported`, and an
+invalid HTTP/2 receive-window configuration (`.invalidH2ReceiveWindow detail`) maps to
+`.unsupported` with the bounded config detail
+`invalid HTTP/2 receive window settings: {detail}`; cancellation
 maps to `.protocol .cancelled`, a deadline to `.protocol .deadlineExpired`, and a body over-bound
 to `.protocol (.wire (.bodyTooLarge limit))`; connection loss, busy/closing/closed, drain deadline,
 wrong destination/worker/executor, unbound context, lane/context refusals, signer refusal, GOAWAY,
 the H2 response frame-budget refusal (`.h2ResponseFrameBudgetExceeded limit`, mapped to
-`HTTP/2 response frame budget exceeded: {limit} frames`), and adapter delivery failure map to
-bounded `.failed` details. No mapped detail interpolates a
+`HTTP/2 response frame budget exceeded: {limit} frames`), the peer's HTTP/2 protocol refusal
+(`.streamProtocol _`, mapped to `the peer sent an invalid HTTP/2 protocol response`), and adapter
+delivery failure map to bounded `.failed` details. No mapped detail interpolates a
 URL, query, header value, request path, body, or credential.
 
 ### Lifecycle and caller stop limits

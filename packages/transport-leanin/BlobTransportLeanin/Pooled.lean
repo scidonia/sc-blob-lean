@@ -102,6 +102,8 @@ def clientErrorOf : TransportLeanin.Client.Error → TransportError
             s!"protocol preference {reprStr preference} is unsupported over {reprStr security}"
       | .reserved preference =>
           .unsupported s!"protocol preference {reprStr preference} is reserved"
+  | .invalidH2ReceiveWindow detail =>
+      .unsupported s!"invalid HTTP/2 receive window settings: {detail}"
   | .unresolvedDestination _ =>
       .unsupported "the request URL has no canonical http or https origin"
   | .wrongDestination _ _ =>
@@ -121,6 +123,8 @@ def clientErrorOf : TransportLeanin.Client.Error → TransportError
       .failed "the peer reported GOAWAY leaving the stream unprocessed"
   | .h2ResponseFrameBudgetExceeded limit =>
       .failed s!"HTTP/2 response frame budget exceeded: {limit} frames"
+  | .streamProtocol _ =>
+      .failed "the peer sent an invalid HTTP/2 protocol response"
   | .signer _ =>
       .failed "the request signer refused before any request byte was written"
 
