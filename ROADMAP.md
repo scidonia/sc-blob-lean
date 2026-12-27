@@ -31,6 +31,10 @@ As of the v0.8.0 milestone plus the landed async client-backed Blob transport (`
 
 ## Work DAG: pin sc-http-lean v0.34.1 and LeanIn v0.34.2 for v0.9.0
 
+A second pin step, N1, moves the stack to sc-http-lean v0.34.2 (tag object `38defa33`, commit
+`705c54b8`) and LeanIn v0.35.0 (commit `919801f4`) with no public API or behavior change from
+v0.34.1, matching leanin-fuse v0.6.2 for the v0.9.0 release.
+
 Upstream sc-http-lean v0.34.1 pins and validates LeanIn v0.34.2 (#332 IoSource cross-carrier
 wake) with sc_tls v0.9.0 unchanged and the v0.34.0 feature surface (#255 H2 receive-window
 scaling, #256 incremental retaining maxBodyBytes, #257 async embedding helpers, #258 typed
@@ -77,6 +81,32 @@ policy `advisory`; default profile `Standard`, workflow `build-first`; repositor
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
       "commit": "build: pin sc-http-lean v0.34.1 and LeanIn v0.34.2"
+    },
+    {
+      "id": "N1",
+      "title": "Pin sc-http-lean v0.34.2 and LeanIn v0.35.0",
+      "outcome": "Every materialized manifest (24 manifests) and declaring lakefile pins sc-http-lean v0.34.2 (tag object 38defa33, commit 705c54b8), LeanIn v0.35.0 (commit 919801f4), and sc_tls v0.9.0 (commit d6496a88); tests/transport/ManifestPins.lean and pin-contract cover all 24 manifests; manifest-pins contract and full repository gate are green.",
+      "dependsOn": ["M1"],
+      "ownedPaths": [
+        "lakefile.lean",
+        "lake-manifest.json",
+        "packages/",
+        "tests/",
+        "examples/"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "Pin manifests and tests shared with M1, which lands first; pin bumps cannot merge concurrently.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/n1-pin-v0342",
+      "evidence": [
+        "tests/transport/manifest-pins.sh",
+        "tests/transport/pin-contract.md and tests/transport/ManifestPins.lean",
+        "nix develop path:$PWD -c tests/gate/run.sh"
+      ],
+      "commit": "build: pin sc-http-lean v0.34.2 and LeanIn v0.35.0"
     }
   ]
 }
