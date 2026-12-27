@@ -15,7 +15,7 @@ import Lean.Data.Json
   target `url`, `rev`, and `inputRev`; each `leanin` manifest carries a sibling `«leanin-core»`
   path object (type `path`, inherited, dir `.lake/packages/leanin/leanin-core`); each manifest
   carries its required package objects; and no retired pin revision, inputRev, or raw literal
-  remains, after an affirmative control shows the raw-text detector finds all sixteen literals in
+  remains, after an affirmative control shows the raw-text detector finds all eighteen literals in
   a synthetic string carrying them.
   Why: the materialized manifests are the resolution artifact every package and executable in
   the repository builds from; binding each package object's revision fields by name ensures
@@ -36,20 +36,20 @@ private structure PinSpec where
 private def httpPin : PinSpec :=
   { name := "http",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "03b56b41dd8a80ef58566ed564f51e43c2d3ef3d",
-    inputRev := "v0.30.0" }
+    rev := "55ecb905da71ba356c24df17735f8a45f51f22c6",
+    inputRev := "v0.33.0" }
 
 private def transportStdPin : PinSpec :=
   { name := "«transport-std»",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "03b56b41dd8a80ef58566ed564f51e43c2d3ef3d",
-    inputRev := "v0.30.0" }
+    rev := "55ecb905da71ba356c24df17735f8a45f51f22c6",
+    inputRev := "v0.33.0" }
 
 private def transportLeaninPin : PinSpec :=
   { name := "«transport-leanin»",
     url := "https://github.com/scidonia/sc-http-lean.git",
-    rev := "03b56b41dd8a80ef58566ed564f51e43c2d3ef3d",
-    inputRev := "v0.30.0" }
+    rev := "55ecb905da71ba356c24df17735f8a45f51f22c6",
+    inputRev := "v0.33.0" }
 
 private def scTlsPin : PinSpec :=
   { name := "sc_tls",
@@ -73,10 +73,12 @@ private def oldRevs : List String :=
     "bf55551a257b6e5f16b24fe1b19098efdf725bb9",
     "766d720d0cc55416b634772b192f807265c2e6c2",
     "b3e08795ea06af0ec02ef3d3d0487270b57b829f",
-    "49e73fd50da0d53ab2f9dbf07b659b24ef84397d" ]
+    "49e73fd50da0d53ab2f9dbf07b659b24ef84397d",
+    "03b56b41dd8a80ef58566ed564f51e43c2d3ef3d" ]
 
 private def oldInputRevs : List String :=
-  [ "v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0", "v0.29.0", "v0.34.0" ]
+  [ "v0.15.1", "v0.9.2", "v0.6.0", "v0.27.0", "v0.28.0", "v0.8.0", "v0.29.0", "v0.34.0",
+    "v0.30.0" ]
 
 private def oldLiterals : List String := oldRevs ++ oldInputRevs
 
@@ -247,7 +249,7 @@ private def oldLiteralsFound (text : String) : List String :=
 def main : IO Unit := do
   let failures ← IO.mkRef (0 : Nat)
 
-  -- Affirmative control: the raw-text detector finds all sixteen literals in a synthetic string
+  -- Affirmative control: the raw-text detector finds all eighteen literals in a synthetic string
   -- carrying them, before it scans the manifests.
   let synthetic := String.intercalate " " oldLiterals
   let controlFound := oldLiteralsFound synthetic
