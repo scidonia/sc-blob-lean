@@ -75,9 +75,9 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.30.0`, whose annotated tag object is
-`01b9ff80e9dc85755c6ed035df37d6139c906bf0` and whose manifest revision (the commit the tag
-names) is `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`. The upstream LeanIn adapter pins LeanIn
+The package pins `sc-http-lean` at tag `v0.33.0`, whose annotated tag object is
+`f680641b1b3a249846be1c82561db15001bde656` and whose manifest revision (the commit the tag
+names) is `55ecb905da71ba356c24df17735f8a45f51f22c6`. The upstream LeanIn adapter pins LeanIn
 at tag `v0.34.1` (lightweight tag), whose manifest revision is
 `8fd028ee28d00368e40c2fcfad1c31258f4ef099`; both adapters pin `sc_tls` at tag `v0.9.0`, whose
 annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose commit is
@@ -98,7 +98,7 @@ HTTPS.
 `BlobTransportStd.errorOf` maps an H2 refusal by class (`unsupported` for a caller
 request, `failed` for carrier, peer-protocol, and header-compression refusals) because the seam's
 `protocol` class is an HTTP/1.1 engine failure. On the pooled LeanIn client route,
-`BlobTransportLeanin.Pooled.clientErrorOf` maps the v0.30.0 H2 response frame-budget refusal
+`BlobTransportLeanin.Pooled.clientErrorOf` maps the v0.33.0 H2 response frame-budget refusal
 (`.h2ResponseFrameBudgetExceeded limit`) to a bounded `.failed` detail naming the frame limit;
 `BlobTransportStd.errorOf` is unchanged. A tag or revision change requires re-running the
 build, the check executable, the axiom probe, and `tests/transport/manifest-pins.sh`; a result

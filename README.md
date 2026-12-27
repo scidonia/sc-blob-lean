@@ -49,10 +49,12 @@ runtime.
 ### Not verified
 
 - Conditional-write enforcement is unverified for every named provider: AWS S3 was not exercised,
-  and the Google Cloud Storage and Azure Blob Storage live paths stayed gated and unavailable in
-  this release. The route contracts, the descriptor capability values, and the local RustFS smoke
-  establish the client's side — the condition it sends, the token it returns, the typed lost race,
-  and the fail-closed refusal before a request is built — not a provider's enforcement.
+  the live Google Cloud Storage benchmark transfer rows are download and upload observations only
+  and leave conditional-write enforcement unverified, and the Azure Blob Storage live path stayed
+  gated and unavailable in this release. The route contracts, the descriptor capability values,
+  and the local RustFS smoke establish the client's side — the condition it sends, the token it
+  returns, the typed lost race, and the fail-closed refusal before a request is built — not a
+  provider's enforcement.
 - AWS S3 has descriptors and request surface but no live runs in v0.1.1.
 - Google Cloud Storage customer-provided keys are `unverified`: the signature-valid PUT returns
   a generic 400 `ExcessHeaderValues`, which establishes neither support nor refusal. Azure
@@ -270,8 +272,9 @@ responses count every frame against `maxFramesPerStreamResponse = 1024` so an ov
 retaining single range fails without a row and reports the typed HTTP/2 response frame-budget
 `.failed` detail (`HTTP/2 response frame budget exceeded: <limit> frames`) rather than the
 generic connection-lost line. The loopback `negotiate` lane is cleartext `h2c` prior knowledge
-with no TLS/ALPN observation (no local TLS peer exists and the GCS HTTPS lane is unrun without
-credentials). Those rows are report-only, not thresholds. The GCS lane is a manual, explicitly
+with no TLS/ALPN observation (no local TLS peer exists; TLS and provider rows are the live GCS
+HTTPS rows recorded in `docs/benchmark.md` on the `sc-http-lean` v0.33.0 pin). Those rows are
+report-only, not thresholds. The GCS lane is a manual, explicitly
 gated comparison exercise: set `BENCHMARK_GCS=1` plus `BENCHMARK_GCS_BUCKET`,
 `BENCHMARK_GCS_ACCESS_KEY`, and `BENCHMARK_GCS_SECRET_KEY` (optional `BENCHMARK_GCS_ENDPOINT`,
 default `https://storage.googleapis.com`), with `BENCHMARK_PROTOCOL`, `BENCHMARK_RETAIN`, and
@@ -280,9 +283,12 @@ and coalescing) forwarded in the clean client environment. The GCS lane requires
 `BENCHMARK_GCS_BUCKET` to name a pre-existing bucket and never creates it: it checks the bucket
 with a `HEAD` request before timing and fails loudly with a typed
 `bucket preflight failed: bucket '<bucket>' must pre-exist: <reason>` line (and the existing
-typed object-preparation failure for download rows) rather than creating a bucket. The default
-run and the repository gate never contact GCS, and no provider result is claimed unless an
-operator runs the lane and records the observed rows.
+typed object-preparation failure for download rows) rather than creating a bucket. `sc-http-lean`
+v0.33.0 brings upstream #253 (the fix for the `TransportStd` deferred HTTPS `BodySource` upload
+hang), and the recorded live Std upload row confirms Std HTTPS upload now works at 16 MiB. The
+default run and the repository gate never contact GCS, and no provider result is claimed unless
+an operator runs the lane and records the observed rows; the observed live rows for std and
+leanin (HTTP/1.1) are recorded in `docs/benchmark.md`.
 The repository gate runs a small loopback benchmark smoke. See `docs/benchmark.md` for the row
 schema, measurement method, configuration defaults, recorded results, GCS gating, limitations,
 and the optional comparison matrix for rclone, s5cmd, the AWS CLI, and gcloud storage.
@@ -363,14 +369,14 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.30.0`:
+The package pins `sc-http-lean` at tag `v0.33.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.30.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.33.0"
 ```
 
-`lake-manifest.json` records the commit `03b56b41dd8a80ef58566ed564f51e43c2d3ef3d`; the tag is
-annotated (tag object `01b9ff80e9dc85755c6ed035df37d6139c906bf0`), so the revision is the
+`lake-manifest.json` records the commit `55ecb905da71ba356c24df17735f8a45f51f22c6`; the tag is
+annotated (tag object `f680641b1b3a249846be1c82561db15001bde656`), so the revision is the
 commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.34.1`,
 whose manifest revision is `8fd028ee28d00368e40c2fcfad1c31258f4ef099`, and `sc_tls` at tag
 `v0.9.0`, whose annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose
