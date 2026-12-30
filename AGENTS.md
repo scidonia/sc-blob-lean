@@ -97,7 +97,16 @@ knowledge on cleartext and an adaptive verified TLS handshake offering `h2` and 
 HTTPS.
 The async LeanIn `BlobTransportLeanin.Async.Config` route passes `protocol` to the same
 multi-worker `TransportLeanin.Client` with the same `.http1` default, `retainBody := false`, and
-`coalesceChunkSize := none` defaults and the same `.http2`/`.negotiate` protocol pass-through; it
+`coalesceChunkSize := none` defaults and the same `.http2`/`.negotiate` protocol pass-through.
+Both `Pooled.Config` and `Async.Config` carry `telemetry : Http.Telemetry.Observer := {}`
+(inert default, excluded from pool keys) forwarded into `TransportLeanin.Client.Config`, and
+`destinationRole : Option Http.Telemetry.DestinationRole := none` forwarded into every client
+call's `CallOptions`; upstream ambient `Task.Local` capture supplies the trace parent, and the
+pooled route additionally offers additive `Pooled.withParent`/`Pooled.destinationRole` for
+explicit per-call parenting. A separate runtime-agnostic `Blob.Telemetry` observer seam (inert
+by default) is accepted by the pooled LeanIn download and upload routes and emits transfer
+observations that parent the HTTP attempts; `TransportStd` and the legacy direct
+`openExchange`/`openStream` routes stay untelemetried. The async config route
 runs on the caller-owned executor and lanes and starts no sc-blob-owned runtime, carrier loop,
 executor, background task, timer, or blocking bridge, and it shares the failure mapping from
 `BlobTransportLeanin/Pooled.lean` (`sessionFailureOf` and `streamPolicyErrorOf`, alongside the

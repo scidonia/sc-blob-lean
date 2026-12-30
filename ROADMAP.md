@@ -12,8 +12,8 @@ LeanIn.
 
 ## Current surface
 
-As of the sc-http-lean v0.34.2 / LeanIn v0.35.0 milestone (`v0.9.0`, including the async
-client-backed Blob transport):
+As of the sc-http-lean v0.36.0 / LeanIn v0.36.0 milestone (`v0.10.0`, including the async
+client-backed Blob transport and the telemetry seams):
 
 - Bucket/object operations, multipart uploads, presigned URLs, one-key conditional writes.
 - S3-compatible SigV4, Azure Shared Key/service SAS, Google generation preconditions.
@@ -27,6 +27,14 @@ client-backed Blob transport):
   background task/blocking bridge, and the same protocol/retain/coalesce/maxConnections/
   pendingLimit/OriginPool config.
 - LeanIn parallel download and concurrent multipart upload, lossless upload failure types.
+- HTTP telemetry passthrough on the pooled and async LeanIn transport configs: `telemetry :
+  Http.Telemetry.Observer := {}` and `destinationRole : Option Http.Telemetry.DestinationRole`
+  forwarded into `TransportLeanin.Client` config and per-call options, with ambient
+  `Task.Local` parenting; Std and legacy direct routes stay untelemetried.
+- Separate runtime-agnostic `Blob.Telemetry` observer seam, inert by default, with pooled LeanIn
+  download and upload transfer observations (start/complete, range/part attempts, retries,
+  payload bytes, failure class) parenting the HTTP attempts; async transport carries HTTP
+  telemetry only.
 - Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live
   Std/LeanIn rows).
 
@@ -44,9 +52,12 @@ adopts the upstream telemetry seam in two steps:
   the upstream capture path; `TransportStd` and legacy direct `openExchange`/`openStream` routes
   stay untelemetried.
 - **B1** adds a separate `Blob.Telemetry` observer seam in the root package (runtime-agnostic,
-  inert by default) and emits transfer-level observations from the LeanIn pooled and async
-  download and upload paths: transfer start/complete, per-range/part attempts, retries, payload
-  bytes, protocol, and failure class. Transfer observations parent the HTTP attempts.
+  inert by default) and emits transfer-level observations from the existing pooled LeanIn
+  download and upload paths (there are no async transfer routes at this base; async transport
+  keeps the A1 HTTP telemetry): transfer start/complete, per-range/part attempts, retries,
+  payload bytes, protocol, and failure class. Transfer observations parent the HTTP attempts
+  through the additive `Pooled.withParent`/`Pooled.destinationRole` API (conductor scope grant
+  extending B1 to `packages/transport-leanin/`).
 
 Kickoff parameters: collector `dag/v010-telemetry` from
 `f7644c6` (main, v0.9.0); merge method `merge`; default delivery `branch`; CI policy
