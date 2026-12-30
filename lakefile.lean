@@ -22,9 +22,9 @@ package blob where
   fixedToolchain := true
 
 /-- The shared HTTP package: the exchange as data, the request renderer, the response codecs,
-and the clock-free UTC time spellings. The pin is the `v0.34.2` tag; `lake-manifest.json`
+and the clock-free UTC time spellings. The pin is the `v0.36.0` tag; `lake-manifest.json`
 records the commit the tag resolves to. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.34.2"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.36.0"
 
 /-- SHA-256, HMAC-SHA256, lowercase hex, and base64. The FFI package supplies SHA-256 through
 OpenSSL; HMAC, hex, and base64 are Lean. Its pure sibling is not a dependency. Executables that

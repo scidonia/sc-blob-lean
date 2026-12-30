@@ -39,8 +39,8 @@ The 8 additional manifests under check are `packages/transfer-leanin/lake-manife
 
 ### D1P1 — Materialized manifests resolve the upgraded transport stack (v0.30.0, superseded)
 
-Historical scenario: its v0.30.0 expectations are superseded by `PIN6` below for the current
-v0.34.2 pin.
+Historical scenario: its v0.30.0 expectations are superseded by `PIN7` below for the current
+v0.36.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -110,7 +110,7 @@ package resolves the three target pins and carries no old pin.
 (historical)
 
 This records the earlier manifest-coverage slice's base observation and does not describe the
-current v0.34.2 pin expectations, whose base observation is under "v0.34.2 base revision
+current v0.36.0 pin expectations, whose base observation is under "v0.36.0 base revision
 observation" below.
 
 The scenario invocation boundary `tests/transport/manifest-pins.sh` exists at the pre-slice base
@@ -163,8 +163,8 @@ assertion.
 
 ### D7P1 — Transfer and benchmark manifests resolve the transport stack (v0.30.0, superseded)
 
-Historical scenario: its v0.30.0 expectations are superseded by `PIN6` below for the current
-v0.34.2 pin.
+Historical scenario: its v0.30.0 expectations are superseded by `PIN7` below for the current
+v0.36.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -229,8 +229,8 @@ fails.
   original manifests' assertions remain intact.
 - **Reachability:** `red` at base revision
   `b11120f4ce7c23dff3613b3a6c5d1170b33409a9`; base observation under "v0.30.0 base revision
-  observation" (historical; the current expectations are under "v0.34.2 base revision
-  observation" and `PIN6` below). Historical: the earlier v0.29.0 pin expectations were `red` at base
+  observation" (historical; the current expectations are under "v0.36.0 base revision
+  observation" and `PIN7` below). Historical: the earlier v0.29.0 pin expectations were `red` at base
   `253f60b263b577b33ca3b541f73bec3eed98014f` under "v0.29.0 base revision observation
   (historical)"; the v0.28.0 pin expectations were `red` at the E1 base
   `a85e1442a0b81c3c36ad81db4f75f07c27a51eaa` under "E1 base revision observation (historical)",
@@ -267,7 +267,7 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive a85e1442a0b81c3c
 ### PIN1 — Materialized manifests resolve the upgraded transport stack (v0.28.0, superseded)
 
 This prior scenario records the v0.28.0 pin expectations and their base observation; the current
-expectations are under "v0.34.2 base revision observation" and `PIN6` below.
+expectations are under "v0.36.0 base revision observation" and `PIN7` below.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -349,7 +349,7 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 253f60b263b577b3
 ### PIN2 — Materialized manifests resolve the upgraded transport stack (v0.29.0, superseded)
 
 This prior scenario records the v0.29.0 pin expectations and their base observation; the current
-expectations are under "v0.34.2 base revision observation" and `PIN6` below.
+expectations are under "v0.36.0 base revision observation" and `PIN7` below.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the 23 manifests a checkout ships.
@@ -441,7 +441,7 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive b11120f4ce7c23df
 ### PIN3 — Materialized manifests resolve the upgraded transport stack (v0.30.0, superseded)
 
 This prior scenario records the v0.30.0 pin expectations and their base observation; the current
-expectations are under "v0.34.2 base revision observation" and `PIN6` below.
+expectations are under "v0.36.0 base revision observation" and `PIN7` below.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the 23 manifests a checkout ships.
@@ -540,8 +540,8 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 97ebbb2f5b8ce168
 
 ### PIN4 — Materialized manifests resolve the upgraded transport stack (v0.33.0, superseded)
 
-Historical scenario: its v0.33.0 expectations are superseded by `PIN6` below for the current
-v0.34.2 pin.
+Historical scenario: its v0.33.0 expectations are superseded by `PIN7` below for the current
+v0.36.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -661,8 +661,8 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive c8cb24c21524a086
 
 ### PIN5 — Materialized manifests resolve the upgraded transport stack (v0.34.1, historical)
 
-Historical scenario: its v0.34.1 expectations are superseded by `PIN6` below for the current
-v0.34.2 pin.
+Historical scenario: its v0.34.1 expectations are superseded by `PIN7` below for the current
+v0.36.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -770,7 +770,10 @@ revision and runs the checker through its dev shell:
 nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 7a619e72da07ceef0848b399d279fef72956eb4e | tar -x -C "$tmp"; cp tests/transport/ManifestPins.lean "$tmp/tests/transport/ManifestPins.lean"; (cd "$tmp" && lean --run tests/transport/ManifestPins.lean); s=$?; rm -rf "$tmp"; exit $s'
 ```
 
-### PIN6 — Materialized manifests resolve the upgraded transport stack (v0.34.2)
+### PIN6 — Materialized manifests resolve the upgraded transport stack (v0.34.2, historical)
+
+Historical scenario: its v0.34.2 expectations are superseded by `PIN7` below for the current
+v0.36.0 pin.
 
 - **Actor:** a repository operator or downstream consumer of the materialized Lake package
   graph, reading the manifests a checkout ships.
@@ -842,3 +845,104 @@ nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 7a619e72da07ceef
   in the repository builds from; binding each package object's revision fields by name ensures
   every package resolves the v0.34.2 transport stack, LeanIn v0.35.0, and sc_tls v0.9.0 pins and
   carries no retired pin, including the newly retired v0.34.1 revision and LeanIn v0.34.2.
+
+## v0.36.0 base revision observation
+
+The scenario invocation boundary `tests/transport/manifest-pins.sh` exists at the base revision
+`829ecd30512b331826ef48471e506fa0616c7f8f`, and all 24 manifest inputs exist there. The base
+checker carries the v0.34.2 expectations (`http`, `«transport-std»`, and `«transport-leanin»` at
+`rev = 705c54b8b8ded60cf364067d30e15096d7cffcb0`, `inputRev = v0.34.2`; `leanin` at
+`rev = 919801f4aae2acb81992d727fce05d5dc84fe33e`, `inputRev = v0.35.0`; `sc_tls` at
+`rev = d6496a88f9a08288b9fb418a40144095175deb86`, `inputRev = v0.9.0`), and the base manifests
+carry those old pins. Running the updated `ManifestPins.lean` copied into an isolated
+`git archive 829ecd…` copy therefore fails its own pin assertions and its own old-pin assertions.
+This is changed behavior at an existing boundary, not `new surface`, not `boundary-hang`, and not
+vacuous; the reachability is `red`.
+
+Expected failure at base: nonzero exit; per-manifest `FAIL http pin <path>`, `FAIL «transport-std»
+pin <path>`, and/or `FAIL «transport-leanin» pin <path>` rows reporting observed
+`(rev=705c54b8…, inputRev=v0.34.2)` expected `(rev=fa1034d2…, inputRev=v0.36.0)`; `FAIL leanin pin
+<path>` rows reporting observed `(rev=919801f4…, inputRev=v0.35.0)` expected
+`(rev=02b5feb5…, inputRev=v0.36.0)`; `FAIL no old pin rev/inputRev <path>` rows naming the retired
+`705c54b8…`, `919801f4…`, `v0.34.2`, `v0.35.0` hits; `FAIL no old literal in raw text <path>` rows
+naming those literals; the affirmative-control row passes (all 28 literals); and the final line is
+`FAIL manifest pins: <N> assertion(s) failed` instead of the all-24 PASS line.
+
+The reconstruction takes the updated `tests/transport/ManifestPins.lean` with unchanged
+`tests/transport/manifest-pins.sh` into an isolated throwaway copy extracted from the base
+revision and runs the checker through its dev shell:
+
+```bash
+nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 829ecd30512b331826ef48471e506fa0616c7f8f | tar -x -C "$tmp"; cp tests/transport/ManifestPins.lean "$tmp/tests/transport/ManifestPins.lean"; (cd "$tmp" && lean --run tests/transport/ManifestPins.lean); s=$?; rm -rf "$tmp"; exit $s'
+```
+
+### PIN7 — Materialized manifests resolve the upgraded transport stack (v0.36.0)
+
+- **Actor:** a repository operator or downstream consumer of the materialized Lake package
+  graph, reading the manifests a checkout ships.
+- **Boundary:** `tests/transport/manifest-pins.sh`, which runs
+  `lean --run tests/transport/ManifestPins.lean` over all 24 `lake-manifest.json` files as
+  structured JSON. No Lake resolution, build, network, model, clock, or external service is
+  involved.
+- **Given:** the checkout contains all 24 manifests listed above, including
+  `tests/transport-leanin-async/lake-manifest.json` and
+  `tests/transport-leanin-pooled/lake-manifest.json`.
+- **When:** the actor runs `nix develop path:$PWD -c tests/transport/manifest-pins.sh`, which
+  parses each manifest as JSON and binds its package objects by `name`.
+- **Then:**
+  1. The command exits 0, and each of the 24 manifests parses as a JSON object carrying a
+     `packages` array.
+  2. Each manifest carries its required package objects per the inventory table above; a dropped
+     entry fails its presence row.
+  3. Every package object whose own `name` is `http`, `«transport-std»`, or `«transport-leanin»`
+     binds `url = "https://github.com/scidonia/sc-http-lean.git"`,
+     `rev = "fa1034d25435b1f7f0cae1ead1d8fc0f149908b0"`, `inputRev = "v0.36.0"`.
+  4. Every `sc_tls` object binds `url = "https://github.com/scidonia/sc-tls-lean.git"`,
+     `rev = "d6496a88f9a08288b9fb418a40144095175deb86"`, `inputRev = "v0.9.0"`.
+  5. Every `leanin` object binds `url = "https://github.com/scidonia/leanin"`,
+     `rev = "02b5feb520ee03e2a33eef7cb38591c84be6e70a"`, `inputRev = "v0.36.0"`, and has the
+     sibling `«leanin-core»` object in the same `packages` array with `type = "path"`,
+     `inherited = true`, `dir = ".lake/packages/leanin/leanin-core"`.
+  6. No package object's own `rev` is in the retired rev set of 15 literals — the existing 13
+     plus `705c54b8b8ded60cf364067d30e15096d7cffcb0` and
+     `919801f4aae2acb81992d727fce05d5dc84fe33e` — and no `inputRev` is in the retired inputRev
+     set of 13 literals — the existing 11 plus `v0.34.2` and `v0.35.0`. Neither set of 28
+     literals appears in any manifest's raw text, after an affirmative control shows the
+     raw-text detector finds all 28 literals in a synthetic string carrying them. Neither
+     `v0.36.0` nor the new revs is in the retired sets.
+  7. The final line is
+     `PASS manifest pins: all 24 materialized manifests resolve the transport stack`.
+  Each relational value is read from the named package object's own field in the same manifest (a
+  token-preserving near-miss under another name, or a `leanin` without its sibling, fails).
+- **Reachability:** `red` at base revision `829ecd30512b331826ef48471e506fa0616c7f8f`.
+- **Base observation:** the boundary (`tests/transport/manifest-pins.sh` and
+  `tests/transport/ManifestPins.lean`) and all 24 manifest inputs exist at the base (see
+  "v0.36.0 base revision observation" above). The base checker carries the v0.34.2 expectations
+  (`http`/`«transport-std»`/`«transport-leanin»` at `rev = 705c54b8…`, `inputRev = v0.34.2`;
+  `sc_tls` at `rev = d6496a88…`, `inputRev = v0.9.0`; `leanin` at `rev = 919801f4…`,
+  `inputRev = v0.35.0`), and the base manifests carry those old pins. Running the updated
+  `ManifestPins.lean` copied into an isolated `git archive 829ecd…` copy therefore fails its own
+  pin assertions and its old-pin assertions. Changed behavior at an existing boundary, not
+  `new surface`, not `boundary-hang`, not vacuous.
+- **Expected failure at base (isolated reconstruction):** nonzero exit; per-manifest `FAIL http
+  pin <path>`, `FAIL «transport-std» pin <path>`, and/or `FAIL «transport-leanin» pin <path>`
+  rows reporting observed `(rev=705c54b8…, inputRev=v0.34.2)` expected
+  `(rev=fa1034d2…, inputRev=v0.36.0)`; `FAIL leanin pin <path>` rows reporting observed
+  `(rev=919801f4…, inputRev=v0.35.0)` expected `(rev=02b5feb5…, inputRev=v0.36.0)`; `FAIL no old
+  pin rev/inputRev <path>` rows naming the retired `705c54b8…`, `919801f4…`, `v0.34.2`, `v0.35.0`
+  hits; `FAIL no old literal in raw text <path>` rows naming those literals; the
+  affirmative-control row passes (all 28 literals); and the final line is
+  `FAIL manifest pins: <N> assertion(s) failed` instead of the all-24 PASS line.
+- **Mock shape:** none; pure file/JSON/Lean check with no external system. The synthetic string
+  is the raw-text detector's affirmative control, not a mock of an external system.
+- **Paths:** `tests/transport/ManifestPins.lean`, `tests/transport/pin-contract.md`,
+  `tests/transport/manifest-pins.sh` (unchanged invocation and bytes); reader pin paragraph in
+  `tests/transfer-leanin-download/Download.contract.md` lines 22–27.
+- **Focused commands:**
+  - Red reconstruction (isolated copy of base `829ecd…` with updated checker):
+    `nix develop path:$PWD -c bash -c 'tmp=$(mktemp -d); git archive 829ecd30512b331826ef48471e506fa0616c7f8f | tar -x -C "$tmp"; cp tests/transport/ManifestPins.lean "$tmp/tests/transport/ManifestPins.lean"; (cd "$tmp" && lean --run tests/transport/ManifestPins.lean); s=$?; rm -rf "$tmp"; exit $s'`
+  - Green on worktree: `nix develop path:$PWD -c tests/transport/manifest-pins.sh`
+- **Why:** the materialized manifests are the resolution artifact every package and executable
+  in the repository builds from; binding each package object's revision fields by name ensures
+  every package resolves the v0.36.0 transport stack, LeanIn v0.36.0, and sc_tls v0.9.0 pins and
+  carries no retired pin, including the newly retired v0.34.2 and v0.35.0 pins.

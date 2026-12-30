@@ -453,7 +453,7 @@ single-range retaining control row shows, but a 16 MiB single-range retaining do
 connection-lost lines above; the v0.29.0 adapter flattened the upstream refusal
 (`Pooled.clientErrorOf .connectionLost`) to that generic failed class, so a typed too-many-frames
 line was not observable at that pin. That reporting gap is historical: on `sc-http-lean` v0.33.0
-and later (including the current v0.34.2 pin), the typed retaining-budget refusal maps through
+and later (including the current v0.36.0 pin), the typed retaining-budget refusal maps through
 `Pooled.clientErrorOf .h2ResponseFrameBudgetExceeded` to the typed `.failed` detail
 `HTTP/2 response frame budget exceeded: <limit> frames`. No new over-budget row is recorded here
 on the current pin; the over-budget failure lines above are the historical v0.29.0 observation.
@@ -716,7 +716,7 @@ Run it from the repository root in the dev shell
 The GCS lane is a manual exercise; it is not a repository-gate step, and no GCS result is
 claimed unless an operator runs the lane and records the exact rows. The live GCS HTTPS rows for
 std and leanin (HTTP/1.1) are recorded in the `sc-http-lean` v0.33.0 section above. On the pinned
-`sc-http-lean` v0.34.2 non-retaining HTTP/2 range streaming is supported on the cleartext
+`sc-http-lean` v0.36.0 non-retaining HTTP/2 range streaming is supported on the cleartext
 loopback peer, and no HTTPS HTTP/2 row is claimed. The `sc-http-lean` v0.33.0 pin brought
 upstream #253 (the `TransportStd` deferred HTTPS `BodySource` upload fix), and the recorded live
 Std upload row confirms Std HTTPS upload now works at 16 MiB.

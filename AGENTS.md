@@ -75,11 +75,11 @@ the two ran.
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.34.2`, whose annotated tag object is
-`38defa330872417407324cc42a55c709b4b5c90f` and whose manifest revision (the commit the tag
-names) is `705c54b8b8ded60cf364067d30e15096d7cffcb0`. The upstream LeanIn adapter pins LeanIn
-at tag `v0.35.0` (lightweight tag), whose manifest revision is
-`919801f4aae2acb81992d727fce05d5dc84fe33e`; both adapters pin `sc_tls` at tag `v0.9.0`, whose
+The package pins `sc-http-lean` at tag `v0.36.0`, whose annotated tag object is
+`2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c` and whose manifest revision (the commit the tag
+names) is `fa1034d25435b1f7f0cae1ead1d8fc0f149908b0`. The upstream LeanIn adapter pins LeanIn
+at tag `v0.36.0`, whose manifest revision is
+`02b5feb520ee03e2a33eef7cb38591c84be6e70a`; both adapters pin `sc_tls` at tag `v0.9.0`, whose
 annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose commit is
 `d6496a88f9a08288b9fb418a40144095175deb86`. At these pins, on its fresh branch,
 `LeanIn.Runtime.run` creates a loop for that call and shuts it down on return, so the LeanIn

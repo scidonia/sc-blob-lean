@@ -326,7 +326,7 @@ with a `HEAD` request before timing and fails loudly with a typed
 typed object-preparation failure for download rows) rather than creating a bucket. The
 `sc-http-lean` v0.33.0 pin brought upstream #253 (the fix for the `TransportStd` deferred HTTPS
 `BodySource` upload hang), and the recorded live Std upload row confirms Std HTTPS upload now
-works at 16 MiB; the current v0.34.2 pin carries the same fix. The
+works at 16 MiB; the current v0.36.0 pin carries the same fix. The
 default run and the repository gate never contact GCS, and no provider result is claimed unless
 an operator runs the lane and records the observed rows; the observed live rows for std and
 leanin (HTTP/1.1) are recorded in `docs/benchmark.md`.
@@ -410,16 +410,16 @@ The `ScCrypto` module (SHA-256, HMAC-SHA256, hex, and base64) comes from the
 
 ## Dependencies
 
-The package pins `sc-http-lean` at tag `v0.34.2`:
+The package pins `sc-http-lean` at tag `v0.36.0`:
 
 ```lean
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.34.2"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.36.0"
 ```
 
-`lake-manifest.json` records the commit `705c54b8b8ded60cf364067d30e15096d7cffcb0`; the tag is
-annotated (tag object `38defa330872417407324cc42a55c709b4b5c90f`), so the revision is the
-commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.35.0`,
-whose manifest revision is `919801f4aae2acb81992d727fce05d5dc84fe33e`, and `sc_tls` at tag
+`lake-manifest.json` records the commit `fa1034d25435b1f7f0cae1ead1d8fc0f149908b0`; the tag is
+annotated (tag object `2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c`), so the revision is the
+commit the tag names. The transport adapters' dependency chain pins LeanIn at tag `v0.36.0`,
+whose manifest revision is `02b5feb520ee03e2a33eef7cb38591c84be6e70a`, and `sc_tls` at tag
 `v0.9.0`, whose annotated tag object is `784ccd30a9c99d6d81b90dce89d148e4ee5d7503` and whose
 commit is `d6496a88f9a08288b9fb418a40144095175deb86`.
 

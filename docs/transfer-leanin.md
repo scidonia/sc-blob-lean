@@ -76,13 +76,13 @@ revisions are not hand-edited. It directly requires:
 
 - the root `blob` package at `../..`
 - the `blob-transport-leanin` package at `../transport-leanin`
-- `sc-http-lean` at tag `v0.34.2`, manifest revision
-  `705c54b8b8ded60cf364067d30e15096d7cffcb0`, annotated tag object
-  `38defa330872417407324cc42a55c709b4b5c90f`
-- `LeanIn` at tag `v0.35.0`, manifest revision `919801f4aae2acb81992d727fce05d5dc84fe33e`
+- `sc-http-lean` at tag `v0.36.0`, manifest revision
+  `fa1034d25435b1f7f0cae1ead1d8fc0f149908b0`, annotated tag object
+  `2b4cad14c54c363a599429e3ad9f8c34c8ca9c3c`
+- `LeanIn` at tag `v0.36.0`, manifest revision `02b5feb520ee03e2a33eef7cb38591c84be6e70a`
 
 It also records the inherited packages: `leanin-core` from the LeanIn checkout, `transport-leanin`
-(from `sc-http-lean` at tag `v0.34.2`) and `sc_tls` (tag `v0.9.0`, manifest revision
+(from `sc-http-lean` at tag `v0.36.0`) and `sc_tls` (tag `v0.9.0`, manifest revision
 `d6496a88f9a08288b9fb418a40144095175deb86`, annotated tag object
 `784ccd30a9c99d6d81b90dce89d148e4ee5d7503`) through `blob-transport-leanin`, and `lexpat` and
 `sc-crypto-ffi` through the root `blob` package.
