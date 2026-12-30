@@ -757,3 +757,291 @@ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
   `tests/transport-leanin-pooled/PooledContract.contract.md`; fixture
   `tests/transport-leanin-pooled/peer.c` unchanged.
 - **Focused command:** same as POOL11.
+
+## Slice 1 telemetry and destination-role base revision observation (POOL17–POOL20)
+
+Observed at base revision `4b3ac4933094c094ecbe95a242ab515f646ac658` in an isolated
+`git archive` copy outside the repository. The intended external boundary — configuring a
+telemetry observer and a destination role on `Blob.Transport.Leanin.Pooled.Config` and observing
+the client telemetry seam through the pooled `Blob.Transport` route — is absent at the base
+revision under any name. Base `Pooled.Config` has no `telemetry` or `destinationRole` field, no
+pooled function or parameter exposes either, `Pooled.create` does not forward an observer into
+`TransportLeanin.Client.Config`, and the pooled `Client.run`/`Client.openStream` calls pass no
+`CallOptions`. Compiling a scenario that names the new fields against the base fails on unknown
+fields; no runtime assertion is reached and no cut is staged.
+
+### Absence evidence (search detector on the base revision)
+
+Searching the base pooled implementation, pooled contract, and documentation surfaces for the new
+field names produces no output and exits 1:
+
+```bash
+$ grep -rn -E 'telemetry|destinationRole' packages/transport-leanin/BlobTransportLeanin/Pooled.lean tests/transport-leanin-pooled/PooledContract.lean docs/transfer-leanin.md packages/transport-leanin/README.md
+exit 1
+```
+
+Base anchors show `Pooled.Config` exists without either field and without forwarding:
+
+```bash
+$ grep -n -E '^structure Config|^def create|Client\.run|Client\.openStream' packages/transport-leanin/BlobTransportLeanin/Pooled.lean
+195:structure Config where
+266:def create {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+520:    match ← TransportLeanin.Client.Client.openStream client request .streaming options with
+565:                  match ← TransportLeanin.Client.Client.run impl.client request with
+```
+
+### Detector-validity control (same search detector, present fields on the same base path)
+
+The same search detector on the same base path reports existing pooled config fields and their
+threaded call sites (15 matching lines, exit 0; first 20 shown):
+
+```bash
+$ grep -rn -E 'retainBody|coalesceChunkSize' packages/transport-leanin/BlobTransportLeanin/Pooled.lean | head -n 20
+packages/transport-leanin/BlobTransportLeanin/Pooled.lean:21:  `StreamOptions.retainBody := Pooled.Config.retainBody`, and
+...
+packages/transport-leanin/BlobTransportLeanin/Pooled.lean:213:  retainBody : Bool := false
+packages/transport-leanin/BlobTransportLeanin/Pooled.lean:217:  coalesceChunkSize : Option Nat := none
+packages/transport-leanin/BlobTransportLeanin/Pooled.lean:646:                    impl.config.retainBody impl.config.coalesceChunkSize) with
+exit 0
+```
+
+`grep -rc -E 'retainBody|coalesceChunkSize' packages/transport-leanin/BlobTransportLeanin/Pooled.lean`
+reports `15`, exit 0. The detector thus finds existing pooled config fields and their call sites
+on the same path where the absence search finds nothing.
+
+### Equivalent-exposure check under another name
+
+Across every tracked base Lean source, no `Telemetry.Observer` or `DestinationRole` exposure
+exists, and no relationship between `Pooled.Config` and telemetry exists under another name:
+
+```bash
+$ grep -rn -E 'Telemetry\.Observer|DestinationRole' --include='*.lean' .
+exit 1
+
+$ grep -rn -E 'Pooled\.Config.*(telemetry|destinationRole)|telemetry.*Pooled\.Config' --include='*.lean' .
+exit 1
+```
+
+The base pooled boundary therefore cannot configure an observer or destination role under any
+other name. `TransportLeanin.Client.Config.telemetry` and `Client.CallOptions` exist only in the
+pinned upstream package outside this repository's tracked source, and the base pooled adapter
+does not expose or forward them, so the caller-visible pooled boundary is genuinely absent.
+
+Because the classification is `new surface`, no pre-fix assertion red is required and no
+reconstructed cut or waiver is staged. The contract is accepted only when its approved bytes are
+pinned and green on the final worktree bytes.
+
+### Worktree observation
+
+#### Pre-finalization observation
+
+This earlier failing run, retained as the pre-finalization observation that exposed the pooled
+streaming lifecycle gap, was made on the worktree at `wi/a1-telemetry-passthrough` (base revision
+`4b3ac4933094c094ecbe95a242ab515f646ac658` with the pooled telemetry/destination-role slice and
+these scenarios drafted). The focused command builds and runs all existing POOL1–POOL16 and new
+POOL17–POOL20 checks:
+
+```bash
+$ nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+...
+PASS POOL18 onClientComplete bytes
+PASS POOL19 fixture role is some storage.read
+PASS POOL19 head status is 200 before any body pull
+PASS POOL19 first piece before NEXT is hello
+PASS POOL19 full body concatenation is hello-world
+PASS POOL19 exactly one trailer section
+PASS POOL19 trailer fields are exactly X-Trailer=yes
+PASS POOL19 trailer section arrives after remaining data
+FAIL POOL19 close adds no lifecycle callbacks: expected 3, got 4
+PASS POOL19 repeated close adds no lifecycle callbacks
+PASS POOL19 peer records exactly one ACCEPT
+PASS POOL19 peer records exactly one REQUEST
+PASS POOL19 request accept id
+PASS POOL19 request ordinal
+PASS POOL19 request path
+PASS POOL19: exactly one onClientStart
+PASS POOL19: exactly one prepareHop
+PASS POOL19: exactly one prepareAttempt
+FAIL POOL19: exactly one onAttempt: expected 1, got 0
+PASS POOL19: exactly one onClientComplete
+FAIL POOL19: lifecycle callback order: expected ["onClientStart", "prepareHop", "prepareAttempt", "onAttempt", "onClientComplete"], got ["onClientStart", "prepareHop", "prepareAttempt", "onClientComplete"]
+PASS POOL19: lifecycle requestId is nonzero
+PASS POOL19: every lifecycle record has the same requestId
+PASS POOL19: every lifecycle record carries the configured destinationRole
+PASS POOL19: every lifecycle record carries parent none
+...
+FAIL POOL19 onClientComplete outcome: expected some (Http.Telemetry.Outcome.response { code := 200 }), got some (Http.Telemetry.Outcome.failure (Http.Telemetry.FailureKind.cancelled))
+...
+4 of 292 checks failed
+exit status 1
+```
+
+POOL17, POOL18, and POOL20 pass every assertion. POOL19's streaming lifecycle assertions fail
+against the current pooled streaming route: the pooled adapter drains the stream through
+`StreamHandle.next?` and closes through `StreamHandle.cancel`, without calling `StreamHandle.await`
+or `StreamHandle.complete`; upstream emits `onAttempt` and the terminal `.response` lifecycle from
+`policyAwait`, while `policyCancel` emits `onClientComplete` with `.failure .cancelled`.
+
+#### Post-finalization observation (green)
+
+On the worktree at `wi/a1-telemetry-passthrough` with HEAD at
+`4b3ac4933094c094ecbe95a242ab515f646ac658` and `Pooled.lean`, `PooledContract.lean`, and
+`PooledContract.contract.md` dirty (the production amendment drained pooled streams finalize
+with `StreamHandle.await` and a finalized flag, so a drained stream takes the `.response`
+lifecycle path rather than `.cancel`; `peer.c` is unchanged with sha256
+`a82dc9429bdb32cdd5c40a7c75439cc40d39030ca723fc00dc4330a469df6cc1`), the focused command was:
+
+```bash
+$ cd /home/maren/.omp/agent/work-dag/sc-blob-lean-v010/wt/A1 && flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+...
+295 checks passed
+0 FAIL
+exit status 0
+```
+
+POOL17–POOL20 are all green (128 PASS / 0 FAIL across them), including every POOL19 streaming
+lifecycle assertion that failed in the pre-finalization observation above. The contract now
+passes against the final worktree bytes.
+
+### POOL17 — Pooled.Config telemetry and destinationRole defaults are inert, behavior unchanged
+
+- **Actor:** a downstream LeanIn caller importing `BlobTransportLeanin` and `Http.Telemetry`,
+  with a one-worker started-carrier executor, live `TransportLeanin.Controls`, and one default
+  `Pooled.create` transport.
+- **Boundary:** public `Blob.Transport.Leanin.Pooled.Config.telemetry` and `.destinationRole`,
+  public `Pooled.create`, public `Blob.Transport.buffered` in `PooledM` on the scripted loopback
+  peer; parsed peer `ACCEPT`/`REQUEST` records.
+- **Given:** a fresh loopback peer serving keep-alive `/fixed` (`200`, body `hello`); the
+  type-level default config `({} : Pooled.Config)` and a default-config pool created from it.
+- **When:** the caller reads the default fields; checks the default observer's callback results
+  (`prepareHop` and `prepareAttempt` return empty header arrays for a sample request/context, and
+  the other callbacks are the inert defaults); issues one buffered GET `/fixed` through the
+  default pool; then issues a control buffered GET `/fixed` through a pool built with explicit
+  `{ telemetry := {}, destinationRole := none }`.
+- **Then:** the default `destinationRole` is `none`; the default telemetry callbacks are inert
+  (empty header arrays, no callback-observed effect); both buffered responses are field-equal
+  `.ok` with status `200` and body exactly `hello`; the peer records two requests for `/fixed`
+  whose ordinals and accept binding are consistent with keep-alive reuse, with byte-equal request
+  paths and no telemetry headers injected by the default observer.
+- **Why:** an omitted telemetry observer and destination role default to inert values and leave
+  the pooled transport's request, response, and connection behavior unchanged.
+- **Reachability:** `new surface`. Base observation: base `Pooled.Config` has no
+  `telemetry`/`destinationRole` fields and the search detector finds neither name (exit 1;
+  control `retainBody|coalesceChunkSize` exits 0 with 15 matches); equivalent-exposure searches
+  across all tracked Lean sources exit 1; no runtime assertion is reached at base.
+- **Mock shape:** shared scripted loopback `peer.c` `/fixed`; in-process inert default observer;
+  no clock or elapsed-time assertion.
+- **Paths:** `tests/transport-leanin-pooled/PooledContract.lean`,
+  `tests/transport-leanin-pooled/PooledContract.contract.md`; fixture
+  `tests/transport-leanin-pooled/peer.c` unchanged.
+- **Focused command:**
+```bash
+nix develop path:$PWD -c tests/transport-leanin-pooled/run.sh
+```
+
+### POOL18 — Buffered pooled exchange observes lifecycle callbacks with stable requestId and destinationRole
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and one
+  `Pooled` created with `Pooled.Config{ telemetry := recording observer, destinationRole := some
+  role }`, where the role is a valid `DestinationRole` (`storage.read` obtained via
+  `DestinationRole.of?`).
+- **Boundary:** public `Pooled.Config.telemetry`/`.destinationRole`, `Pooled.create`,
+  `Blob.Transport.buffered` in `PooledM`; observer callbacks recorded into an `IO.Ref` log;
+  parsed peer records.
+- **Given:** a fresh loopback peer serving keep-alive `/fixed`; a recording observer whose
+  callbacks log `ClientStart`, `HopContext`, `AttemptContext`, `AttemptObservation`, and
+  `ClientLifecycle` records (with their method/url, hop/attempt, requestId, parent,
+  destinationRole, outcome, bytes) plus callback order into the `IO.Ref`; configured role
+  `some (DestinationRole.of? "storage.read").get!` (the scenario asserts the role value is
+  `some`).
+- **When:** the caller issues one buffered GET `http://127.0.0.1:<port>/fixed` through
+  `runPooled`/`Blob.Transport.buffered` and then reads the observer log and peer records.
+- **Then:** the buffered result is `.ok` status `200` body `hello`; the peer records one
+  `ACCEPT` and one bound `REQUEST` ordinal 1 path `/fixed`; the log has exactly one
+  `onClientStart`, one `prepareHop` at hop 0, one `prepareAttempt` at hop 0 attempt 1, one
+  `onAttempt` at hop 0 attempt 1, and one `onClientComplete`; callback order is `onClientStart`
+  before `prepareHop` before `prepareAttempt` before `onAttempt` before `onClientComplete`;
+  `onClientStart` method/URL equal the request's method and URL; every lifecycle record carries
+  one identical nonzero `requestId`, `destinationRole = some "storage.read"`, and `parent = none`;
+  `onClientComplete` reports `.response 200`, `retries = 0`, `redirects = 0`, and attempt/lifecycle
+  byte totals consistent with the observed `/fixed` exchange; returned `prepareHop`/`prepareAttempt`
+  headers are empty and the peer records the unchanged `/fixed` path.
+- **Why:** a caller supplying an observer and destination role on the pooled config observes the
+  complete client lifecycle with a stable lifecycle token and the configured role on every
+  start/hop/attempt/complete record, while request bytes are unchanged.
+- **Reachability:** `new surface`. Base observation: as POOL17 — the config fields are absent at
+  base under any name and no runtime assertion is reached; the same absence/control searches
+  establish the boundary.
+- **Mock shape:** shared scripted loopback `peer.c` `/fixed`; in-process `IO.Ref` recording
+  observer; no model, clock, or elapsed-time assertion.
+- **Paths:** same suite files; fixture `peer.c` unchanged.
+- **Focused command:** same as POOL17.
+
+### POOL19 — Streaming pooled exchange observes lifecycle callbacks with stable requestId and destinationRole
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and one
+  `Pooled` created with a recording `telemetry` observer and configured `destinationRole` (for
+  example `storage.read`), driving `Blob.Transport.streaming` and `Blob.Stream.next` in
+  `PooledM`.
+- **Boundary:** public `Pooled.Config.telemetry`/`.destinationRole`, `Pooled.create`,
+  `Blob.Transport.streaming`, `Blob.Stream.next`/`.close` on the pooled route; observer callbacks
+  recorded into an `IO.Ref` log; parsed peer `ACCEPT`/`REQUEST` records and `NEXT` stdin gate.
+- **Given:** a fresh loopback peer serving `/streamed` (`200` chunked, first chunk `hello`,
+  remainder released after `NEXT`, trailer `X-Trailer: yes`); a recording observer as in POOL18.
+- **When:** the caller opens a streaming GET `/streamed`, pulls the first `next` piece, writes
+  `NEXT` to the peer after observing `hello`, drains `next` to `none`, closes the stream, and
+  reads the observer log and peer records.
+- **Then:** the head status is `200` before any body pull; the first data piece is `.data`
+  `hello`; after `NEXT` the remaining data concatenates to ` world`, a `.trailers` piece carries
+  `[X-Trailer=yes]` after the data, and the stream ends with `none`; the peer records one `ACCEPT`
+  and one bound `REQUEST` ordinal 1 path `/streamed`; the observer log records exactly one
+  logical lifecycle with `onClientStart`, one `prepareHop` hop 0, one `prepareAttempt` hop 0
+  attempt 1, one `onAttempt` hop 0 attempt 1, and one `onClientComplete`, in that order; each
+  lifecycle record carries one identical nonzero `requestId`, `destinationRole = some
+  "storage.read"`, and `parent = none`; `onClientComplete` reports `.response 200` with byte
+  totals equal to the sum of reported payload increments; subsequent `next`/`close` calls add no
+  duplicate lifecycle callbacks; returned `prepareHop`/`prepareAttempt` headers are empty and the
+  peer records the unchanged `/streamed` path.
+- **Why:** a supplied pooled observer and destination role observe the whole streaming lifecycle
+  with the same stable token and role on every start/hop/attempt/complete record, without
+  changing stream delivery or completion.
+- **Reachability:** `new surface`. Base observation: as POOL17 — fields absent at base under any
+  name; no runtime assertion reached.
+- **Mock shape:** shared scripted loopback `peer.c` `/streamed` with stdin `NEXT` gating; in-process
+  `IO.Ref` recording observer; no elapsed-time assertion.
+- **Paths:** same suite files; fixture `peer.c` unchanged.
+- **Focused command:** same as POOL17.
+
+### POOL20 — Shared OriginPool reuse is unaffected by differing telemetry and destinationRole
+
+- **Actor:** a downstream LeanIn caller with a two-worker started-carrier executor, one
+  caller-owned `TransportLeanin.Client.OriginPool`, and two `Pooled` values created over that
+  executor and pool with distinct recording observers and distinct destination roles.
+- **Boundary:** public `Pooled.Config.pool`, `.telemetry`, `.destinationRole`,
+  `OriginPool.new`/`OriginPool.close` (public upstream client types), `Pooled.create`/`Pooled.close`,
+  and `Blob.Transport.buffered` in `PooledM`; parsed peer `ACCEPT`/`REQUEST` records and each
+  pool's `IO.Ref` observer log.
+- **Given:** a fresh loopback peer serving keep-alive `/fixed`; one shared `OriginPool.new
+  executor controls`; two `Pooled.Config` values over the same executor/controls/pool where pool
+  A has observer A (logging into ref A) and destination role A (`storage.read`), and pool B has
+  observer B (logging into ref B) and destination role B (`storage.write`).
+- **When:** each pool issues one buffered GET `/fixed` from the unpinned caller, then both pools
+  close, `OriginPool.close` runs, and carriers stop/join.
+- **Then:** both responses are `.ok` status `200` body `hello`; the peer records exactly one
+  `ACCEPT` carrying two bound `REQUEST` rows with ordinals 1 and 2, both path `/fixed`, and no
+  second `ACCEPT`; log A has exactly one lifecycle for pool A with every lifecycle record carrying
+  a stable nonzero requestId and `destinationRole = some "storage.read"`; log B has exactly one
+  lifecycle for pool B with every lifecycle record carrying its own stable nonzero requestId and
+  `destinationRole = some "storage.write"`; the two requestIds are distinct, neither log contains
+  the other pool's role or requestId, both `Pooled.close` calls return `none`, and every lifecycle
+  record carries `parent = none`.
+- **Why:** telemetry observer and destination role are per-client telemetry configuration and are
+  excluded from pool identity, so two pooled clients sharing one `OriginPool` with differing
+  telemetry/role still reuse the same connection while each observer receives its own lifecycle
+  with its own role.
+- **Reachability:** `new surface`. Base observation: as POOL17 — fields absent at base under any
+  name; no runtime assertion reached.
+- **Mock shape:** shared scripted loopback `peer.c` `/fixed` keep-alive; two distinct in-process
+  `IO.Ref` recording observers; no model, clock, or elapsed-time assertion.
+- **Paths:** same suite files; fixture `peer.c` unchanged.
+- **Focused command:** same as POOL17.

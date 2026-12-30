@@ -20,6 +20,11 @@ settings, `recvChunkSize`, `connectTimeout`, `resolver`, `maxBodyBytes`, `retain
 transport to an `AsyncM` action so the task running on a caller lane can await its result.
 `Async.close` is an `IO` entry callable from an unpinned task.
 
+The telemetry contract below also exercises `Async.Config.telemetry` (default inert `{}`) and
+`Async.Config.destinationRole` (default `none`), configured once on the async transport and
+forwarded on every `Client.run` and `Client.openStream` call; see the A1 base observation and
+ASYNC11–ASYNC14 below.
+
 The caller owns the executor and starts its carriers
 (`LeanIn.Runtime.startCarriersFrom executor 0 (LeanIn.Sched.Executor.workerCount executor)`); the
 async transport opens no runtime, carrier loop, executor, thread, background task, or timer. Every
@@ -115,6 +120,117 @@ boundary under another name:
 The `Async.create`/`Async.close`/`AsyncM`/`runAsync` boundary and its caller-lane task effect are
 therefore new public surface at the base revision. No assertion-level red and no cut are used for
 these scenarios; the contracts are accepted on their pinned green execution on the worktree.
+
+## Base revision observation — async telemetry contract (A1)
+
+Observed at base revision `4b3ac4933094c094ecbe95a242ab515f646ac658` from an isolated `git
+archive` extraction of that revision outside the repository working tree.
+
+All four new scenarios ASYNC11–ASYNC14 are classified `new surface`: the intended external boundary
+— configuring a telemetry observer and a destination role on
+`Blob.Transport.Leanin.Async.Config` and observing the client telemetry seam through the async
+`Blob.Transport` route — is absent at the base revision under any name. Base `Async.lean` exists,
+but its `Async.Config` (base lines 67–97) has 13 fields ending at `pool` and no `telemetry` or
+`destinationRole`; base `Async.create` (line 256) does not forward an observer into
+`TransportLeanin.Client.Config`; base `bufferedOp` calls `Client.run` at line 184 and base
+`streamingOp` calls `Client.openStream` at line 227 with no `CallOptions`. Compiling any scenario
+that names the new fields against base therefore fails on unknown fields; no runtime assertion is
+reached and no cut is staged.
+
+### Absence evidence (search detector on the base revision)
+
+Searching the base async implementation, async contract, and documentation surfaces for the new
+field names produces no output and exits 1:
+
+```bash
+$ grep -rn -E 'telemetry|destinationRole' \
+    packages/transport-leanin/BlobTransportLeanin/Async.lean \
+    tests/transport-leanin-async/AsyncContract.lean \
+    tests/transport-leanin-async/AsyncContract.contract.md \
+    docs/transfer-leanin.md packages/transport-leanin/README.md
+(no output)
+exit 1
+```
+
+Base anchors (`grep -n` on the same extracted base file, exit 0):
+
+```
+13:  `buffered` dispatches through `Client.run`, ...
+15:  `streaming` dispatches through `Client.openStream` with a `.streaming` request,
+57:preference defaults to HTTP/1.1. `maxBodyBytes` bounds buffered `Client.run` responses; streaming
+67:structure Config where
+81:  /-- Whole-response body bound for buffered `Client.run` responses. -/
+179:/-- One buffered request through `Client.run` on the current owner lane. -/
+184:      (TransportLeanin.Client.Client.run (asyncImpl transport).client request)
+189:/-- Pull the next stream event through the owner-checked `StreamHandle.next?` and map it onto the
+192:private def streamNextOp (handle : TransportLeanin.Client.StreamHandle) :
+196:      (TransportLeanin.Client.StreamHandle.next? handle)
+217:private def streamingOp (request : Http.Request) :
+227:      (TransportLeanin.Client.Client.openStream impl.client request .streaming options)
+232:          (TransportLeanin.Client.StreamHandle.next? handle)
+243:                next := streamNextOp handle
+256:def create {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+312:/-- The async capability. `buffered` runs one request through `Client.run` under the configured
+317:  streaming request := streamingOp request
+```
+
+Base `Async.Config` declares exactly the fields `protocol`, `tls`, `limits`, `recvChunkSize`,
+`connectTimeout`, `resolver`, `maxBodyBytes`, `retainBody`, `coalesceChunkSize`, `maxConnections`,
+`pendingLimit`, `drainDeadlineMs`, and `pool` (base lines 67–97); neither new field exists under
+that name or another. Base has no `StreamHandle.await` call (only `StreamHandle.next?` at lines
+196 and 232).
+
+### Detector-validity control (same search detector, present fields on the same base path)
+
+The same `grep -n` detector on the same base path reports existing async config fields and their
+threaded call sites (17 matching lines, exit 0; first matching rows shown):
+
+```bash
+$ grep -n -E 'retainBody|coalesceChunkSize' \
+    packages/transport-leanin/BlobTransportLeanin/Async.lean | head -n 20
+16:  `StreamOptions.retainBody := Async.Config.retainBody`, and
+17:  `StreamOptions.coalesceChunkSize := Async.Config.coalesceChunkSize`; it pulls the response head
+18:  before returning. With the default `retainBody := false` the stream is non-retaining: `next`
+59:octets. `retainBody` defaults to `false`, so streaming is non-retaining; `true` makes the engine
+60:retain the body, bounded by the configured stream bound. `coalesceChunkSize` opts into
+62:`Http.Session.StreamOptions.coalesceChunkSize`; the default `none` is disabled, and upstream
+85:  retainBody : Bool := false
+87:  `Http.Session.StreamOptions.coalesceChunkSize`. The default `none` is disabled; upstream treats
+89:  coalesceChunkSize : Option Nat := none
+213:/-- Open one `.streaming` response according to the configuration's `retainBody` and
+214:`coalesceChunkSize`, and pull its response head before returning. On a head-pull failure or a
+224:        retainBody := impl.config.retainBody
+225:        coalesceChunkSize := impl.config.coalesceChunkSize }
+...
+exit 0
+```
+
+Total count: `17`, exit 0. The detector thus finds existing async config fields and their call
+sites on the same path where the absence search finds nothing.
+
+### Equivalent-exposure check under another name
+
+Across every tracked base Lean source, no `Telemetry.Observer` or `DestinationRole` exposure
+exists, and no relationship between `Async.Config` and telemetry exists under another name:
+
+```bash
+$ grep -rn -E 'Telemetry\.Observer|DestinationRole' --include='*.lean' .
+(no output)
+exit 1
+
+$ grep -rn -E 'Async\.Config.*(telemetry|destinationRole)|telemetry.*Async\.Config' \
+    --include='*.lean' .
+(no output)
+exit 1
+```
+
+`TransportLeanin.Client.Config.telemetry` and `Client.CallOptions` exist only in the pinned
+upstream package outside this repository's tracked source, and the base async adapter does not
+expose or forward them, so the caller-visible async boundary is genuinely absent.
+
+Because the classification is `new surface`, no pre-fix assertion red is required and no
+reconstructed cut or waiver is staged. The contract is accepted only when its approved bytes are
+pinned and green on the final worktree bytes.
 
 ## Scenarios
 
@@ -565,6 +681,145 @@ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transport-leani
 flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transport-leanin-async/run.sh
 ```
 
+### ASYNC11 — Async.Config telemetry/destinationRole defaults are inert and no-observer behavior is unchanged
+
+- **Actor:** a downstream LeanIn caller importing `BlobTransportLeanin` and `Http.Telemetry`,
+  with a one-worker caller-owned executor whose carriers are started, live
+  `TransportLeanin.Controls`, and tasks placed on worker 0 with `LeanIn.Runtime.Spawn.spawnOn`.
+- **Boundary:** public `Blob.Transport.Leanin.Async.Config.telemetry` and `.destinationRole`,
+  public `Async.create`, public `runAsync` and `Blob.Transport.buffered` in `AsyncM` on the
+  caller lane; parsed peer `ACCEPT`/`REQUEST` records.
+- **Given:** a fresh loopback `peer.c` serving keep-alive `/fixed`; the type-level default
+  `({} : Async.Config)`, a default-config transport, and an explicit inert-control transport
+  configured `{ telemetry := {}, destinationRole := none }`.
+- **When:** the caller reads the default `destinationRole` and invokes the default observer's
+  callbacks on sample records (asserting `prepareHop`/`prepareAttempt` return empty header
+  arrays and the other callbacks complete inertly); creates the default and control transports;
+  a task on worker 0 awaits one buffered GET `/fixed` through each transport via `runAsync`;
+  transports are closed unpinned and the caller drains peer records.
+- **Then:** the default `destinationRole` is `none`; the default telemetry callbacks are inert
+  (empty header arrays, no callback-observed effect); both buffered results are `.ok` with status
+  `200` and body exactly `hello`; the peer records two requests for `/fixed` with consistent
+  accept/ordinal binding and byte-equal request paths, and no telemetry headers are injected
+  (the default observer's prepared header arrays are empty); the task remains on worker 0 and
+  carriers are not stopped by `Async.close` (carrier TIDs unchanged and none finished).
+- **Why:** omitted telemetry and destination role default to inert values and leave async
+  request, response, and caller-runtime behavior unchanged.
+- **Reachability:** `new surface` (see Base revision observation — async telemetry contract (A1)).
+- **Mock shape:** existing `peer.c` `/fixed`; in-process inert default observer; no new peer,
+  clock, or elapsed-time assertion.
+- **Paths:** `tests/transport-leanin-async/AsyncContract.lean`,
+  `tests/transport-leanin-async/AsyncContract.contract.md`; fixtures `peer.c`/`h2c_peer.c`
+  unchanged.
+- **Focused command:** same as ASYNC1.
+
+### ASYNC12 — Buffered async exchange observes lifecycle callbacks with stable requestId, destinationRole, and parent none
+
+- **Actor:** a downstream LeanIn caller with a one-worker caller-owned started-carrier executor,
+  a `TransportLeanin.Controls`, and tasks placed on worker 0; one `Async` created with
+  `Async.Config{ telemetry := recording observer, destinationRole := some role }` where the role
+  is a valid `DestinationRole` (`storage.read` obtained via `DestinationRole.of?`).
+- **Boundary:** public `Async.Config.telemetry`/`.destinationRole`, `Async.create`, `runAsync`,
+  `Blob.Transport.buffered` in `AsyncM`; observer callbacks recorded into an `IO.Ref` log;
+  parsed peer records.
+- **Given:** a fresh `peer.c` serving keep-alive `/fixed`; a recording observer logging
+  `ClientStart`, `HopContext`, `AttemptContext`, `AttemptObservation`, and `ClientLifecycle`
+  fields (method/url, hop/attempt, requestId, parent, destinationRole, outcome, bytes) plus
+  callback order into the `IO.Ref`; configured role
+  `some (DestinationRole.of? "storage.read").get!` (scenario asserts the role is `some`).
+- **When:** a task on worker 0 awaits one buffered GET
+  `http://127.0.0.1:<port>/fixed` through `runAsync transport (Blob.Transport.buffered request)`;
+  the caller closes the transport unpinned, drains peer records, and reads the log.
+- **Then:** the buffered result is `.ok` status `200` body `hello`; the peer records one
+  `ACCEPT` and one bound `REQUEST` ordinal 1 path `/fixed`; the log has exactly one
+  `onClientStart`, one `prepareHop` hop 0, one `prepareAttempt` hop 0 attempt 1, one `onAttempt`
+  hop 0 attempt 1, and one `onClientComplete`, in that order; `onClientStart` method/URL equal
+  the request's; every lifecycle record carries one identical nonzero `requestId`,
+  `destinationRole = some "storage.read"`, and `parent = none` (no ambient local installed);
+  `onClientComplete` reports `.response 200`, `retries = 0`, `redirects = 0`, and byte totals
+  consistent with the `/fixed` exchange; `prepareHop`/`prepareAttempt` return empty header
+  arrays and the peer sees no telemetry header; the task starts and finishes on worker 0.
+- **Why:** a supplied async observer and destination role observe one complete client lifecycle
+  with a stable lifecycle token and configured role on every start/hop/attempt/complete record,
+  while the call still runs on the caller's lane.
+- **Reachability:** `new surface` (see Base revision observation — async telemetry contract (A1)).
+- **Mock shape:** existing `peer.c` `/fixed`; in-process `IO.Ref` recording observer; no model,
+  clock, or elapsed-time assertion.
+- **Paths:** same suite files; fixtures unchanged.
+- **Focused command:** same as ASYNC1.
+
+### ASYNC13 — Streaming async exchange observes lifecycle callbacks including terminal await finalization
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and one `Async`
+  created with a recording `telemetry` observer and configured `destinationRole`
+  (`storage.read`), driving `Blob.Transport.streaming` and `Blob.Stream.next`/`.close` through
+  `runAsync` in a task on worker 0.
+- **Boundary:** public `Async.Config.telemetry`/`.destinationRole`, `Async.create`, `runAsync`,
+  `Blob.Transport.streaming`, `Blob.Stream.next`/`.close` in `AsyncM`; observer callbacks in an
+  `IO.Ref` log; parsed peer `ACCEPT`/`REQUEST` records and `NEXT` stdin gate.
+- **Given:** a fresh `peer.c` serving `/streamed` (`200` chunked, first chunk `hello`, remainder
+  gated after `NEXT`, trailer `X-Trailer: yes`, then end); a recording observer as in ASYNC12.
+- **When:** a task on worker 0 opens a streaming GET `/streamed`, reads the head `200` before
+  any body pull, pulls the first `next` piece, signals the caller to write `NEXT` after observing
+  `hello`, drains `next` to `none`, calls `close` (and a repeated `next`/`close` after
+  completion); the caller drains peer records and reads the log.
+- **Then:** the stream head is `200`; first piece is `.data` `hello`; after `NEXT` remaining data
+  concatenates to ` world`, a `.trailers` piece carries `[X-Trailer=yes]` after the data, and the
+  stream ends with `none`; the peer records one `ACCEPT` and one bound `REQUEST` ordinal 1 path
+  `/streamed`; the observer log records exactly one logical lifecycle with `onClientStart`,
+  `prepareHop` hop 0, `prepareAttempt` hop 0 attempt 1, `onAttempt` hop 0 attempt 1, and
+  `onClientComplete`, in that order; `onAttempt` outcome is `.response 200`; `onClientComplete`
+  outcome is `.response 200` (not `.failure .cancelled`), with `retries = 0`, `redirects = 0`,
+  response bytes equal to the sum of reported payload increments, request bytes zero; every
+  lifecycle record carries the same nonzero `requestId`, `destinationRole = some "storage.read"`,
+  and `parent = none`; repeated `next` after end and close after drain add no duplicate lifecycle
+  callbacks; `prepareHop`/`prepareAttempt` return empty header arrays and the peer sees no
+  telemetry header.
+- **Why:** a supplied async observer and destination role observe the whole streaming lifecycle
+  including the terminal `await` finalization (onAttempt + `.response` completion), with one
+  stable token and role on every record, without changing stream delivery, completion, close
+  behavior, or carrier ownership.
+- **Reachability:** `new surface` (see Base revision observation — async telemetry contract (A1)).
+- **Mock shape:** existing `peer.c` `/streamed` with stdin `NEXT` gating; in-process `IO.Ref`
+  recording observer; no elapsed-time assertion.
+- **Paths:** same suite files; fixtures unchanged.
+- **Focused command:** same as ASYNC1.
+
+### ASYNC14 — Ambient typed Task.Local installed via Async.withLocal is observed as parent on every record
+
+- **Actor:** a downstream LeanIn caller with a one-worker started-carrier executor and a task
+  placed on worker 0; one `Async` with a recording observer and configured `destinationRole`
+  (`storage.read`), driving buffered and streaming exchanges through `runAsync`.
+- **Boundary:** public `Async.create`, `runAsync`, `Blob.Transport.buffered`/`streaming`, and
+  public `LeanIn.Task.Async.withLocal` carrying a typed `LeanIn.Task.Local.traceContext`; observer
+  callbacks in an `IO.Ref` log; parsed peer records.
+- **Given:** a fresh `peer.c` serving keep-alive `/fixed` and `/streamed`; a valid canonical typed
+  `LeanIn.TraceContext` marker (nonzero lowercase hex traceId/spanId and flags, with a canonical
+  tracestate) installed in a `LeanIn.Task.Local` as its `traceContext` field; the expected
+  `Http.Telemetry.TraceContext` derived from that marker; a recording observer as in ASYNC12.
+- **When:** inside a task on worker 0, the caller runs (a) a buffered GET `/fixed` wrapped in
+  `LeanIn.Task.Async.withLocal localMarker (runAsync transport (Blob.Transport.buffered request))`;
+  (b) a streaming GET `/streamed` otherwise the same, draining to `none` and closing; and (c) a
+  buffered control GET `/fixed` through the same transport without the marker (default empty
+  local); the caller drains peer records and reads the log.
+- **Then:** each of (a) and (b) records exactly one ordered lifecycle
+  `onClientStart`, `prepareHop`, `prepareAttempt`, `onAttempt`, `onClientComplete`; every record
+  in each lifecycle carries `parent = some expectedContext`, one identical nonzero `requestId`,
+  and `destinationRole = some "storage.read"`; the control (c) records the same lifecycle shape
+  with `parent = none` (negative control on the same observer/record detector); `onClientComplete`
+  outcomes are `.response 200`; the streamed bytes/trailers/end and peer request paths are
+  unchanged; sc-blob passes no explicit `CallOptions.parent`, so the parent comes from upstream
+  `captureParent` reading the ambient local.
+- **Why:** ambient typed `Task.Local` installed around an async call is captured by the upstream
+  client and reported on every client lifecycle record with the configured role and stable token,
+  while an unmarked call reports `parent = none`.
+- **Reachability:** `new surface` (see Base revision observation — async telemetry contract (A1)).
+- **Mock shape:** existing `peer.c` `/fixed` and `/streamed` with `NEXT` gating; in-process
+  `IO.Ref` recording observer; typed local marker installed with `Async.withLocal`; no model,
+  clock, or elapsed-time assertion.
+- **Paths:** same suite files; fixtures unchanged.
+- **Focused command:** same as ASYNC1.
+
 ## Structural inspection (focused non-BDD evidence)
 
 At `packages/transport-leanin/BlobTransportLeanin/Async.lean`, the public `Async` type is the
@@ -601,3 +856,22 @@ exit 0
 No `FAIL` line and no Lean error were emitted. The `PASS` rows cover ASYNC1 (`24`),
 ASYNC2 (`18`), ASYNC3 (`28`), ASYNC4 (`19`), ASYNC5 (`37`), ASYNC6 (`23`), ASYNC7 (`17`),
 ASYNC8 (`42`), and ASYNC9 (`7`) assertions, `215` checks in total.
+
+## Worktree observation — async telemetry contract (A1)
+
+On the A1 worktree at base revision `4b3ac4933094c094ecbe95a242ab515f646ac658` with the async
+telemetry implementation and this contract present, the focused command passes every check:
+
+```
+$ flock /tmp/maren-heavy-build.lock nix develop path:$PWD -c tests/transport-leanin-async/run.sh
+...
+PASS ASYNC14 marked buffered complete: onClientComplete outcome is response 200
+PASS ASYNC14 marked streaming complete: onClientComplete outcome is response 200
+PASS ASYNC14 unmarked control complete: onClientComplete outcome is response 200
+427 checks passed
+exit 0
+```
+
+No `FAIL` line and no Lean error were emitted. The `PASS` rows cover ASYNC1–ASYNC9 (`215`),
+ASYNC10 (`67`), ASYNC11 (`19`), ASYNC12 (`40`), ASYNC13 (`45`), and ASYNC14 (`41`) assertions,
+`427` checks in total.

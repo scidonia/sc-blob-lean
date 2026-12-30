@@ -50,6 +50,26 @@
     `/fixed`, `/streamed`, and `/rest` requests and the `REST` row's method and body, a dedicated
     foreign-thread control is rejected, both handles close unpinned without stopping carriers,
     and a post-close lane task still runs on a carrier.
+  * ASYNC11: default `Async.Config.telemetry` and `.destinationRole` are inert (`{}`/`none`),
+    the default observer callbacks inject no headers and complete without effect, and a
+    caller-lane task driving a default and an explicit inert-control transport returns
+    `200`/`hello` from both buffered `/fixed` exchanges with unchanged peer records while
+    `Async.close` stops no carrier;
+  * ASYNC12: a buffered `/fixed` exchange with a recording observer and configured
+    `destinationRole` records one ordered lifecycle (`onClientStart`, `prepareHop`,
+    `prepareAttempt`, `onAttempt`, `onClientComplete`) with a stable nonzero `requestId`,
+    the configured role on every record, `parent = none`, empty prepared headers, and byte
+    totals consistent with the exchange;
+  * ASYNC13: a streamed `/streamed` exchange with a recording observer and configured
+    `destinationRole` records one ordered lifecycle whose terminal `StreamHandle.await`
+    finalization emits `onAttempt` and `.response 200` `onClientComplete`, with stable
+    nonzero `requestId`, configured role, `parent = none`, payload-consistent bytes, and no
+    duplicate callbacks from repeated `next`/`close`, while delivery/trailers/end stay
+    unchanged;
+  * ASYNC14: a typed `LeanIn.Task.Local` trace context installed with
+    `LeanIn.Task.Async.withLocal` is reported as `parent` on every lifecycle record of both
+    buffered and streaming exchanges with stable `requestId`/role, while an unmarked
+    buffered control records `parent = none`.
 
   The peers' structured `ACCEPT`/`REQUEST`/`REST`/`RELEASED`/`CLOSED` and
   `ACCEPT`/`HEADERS`/`PING_ACK`/`CLOSED` records are parsed and bound by connection id, ordinal,
@@ -60,6 +80,7 @@
 -/
 import Blob.S3
 import BlobTransportLeanin
+import Http.Telemetry
 import Lean.Data.Json
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -2458,6 +2479,980 @@ private def checkAsync10 (reporter : Reporter) (executable : String) : IO Unit :
       try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
       try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
 
+/-! ## Telemetry observer fake -/
+
+/-- One record appended by the in-process recording observer. Lifecycle records carry
+`requestId`, `parent`, and `destinationRole`; payload records carry the direction and increment. -/
+private structure TelemetryRecord where
+  kind : String
+  requestId : Nat := 0
+  parent : Option Http.Telemetry.TraceContext := none
+  destinationRole : Option Http.Telemetry.DestinationRole := none
+  hop : Nat := 0
+  attempt : Nat := 0
+  method : Option Http.Method := none
+  url : Option Http.Url := none
+  outcome : Option Http.Telemetry.Outcome := none
+  bytes : Http.Telemetry.PayloadBytes := {}
+  retries : Nat := 0
+  redirects : Nat := 0
+  headers : Array Http.Header := #[]
+  payloadDirection : Option Http.Telemetry.PayloadDirection := none
+  payloadBytes : Nat := 0
+
+private def recordingObserver (log : IO.Ref (Array TelemetryRecord)) :
+    Http.Telemetry.Observer :=
+  { prepareHop := fun context request => do
+      let headers : Array Http.Header := #[]
+      log.modify (·.push {
+        kind := "prepareHop"
+        hop := context.hop
+        requestId := context.requestId
+        parent := context.parent
+        destinationRole := context.destinationRole
+        method := some request.method
+        url := some request.url
+        headers := headers })
+      pure headers
+    prepareAttempt := fun context request => do
+      let headers : Array Http.Header := #[]
+      log.modify (·.push {
+        kind := "prepareAttempt"
+        hop := context.hop
+        attempt := context.attempt
+        requestId := context.requestId
+        parent := context.parent
+        destinationRole := context.destinationRole
+        method := some request.method
+        url := some request.url
+        headers := headers })
+      pure headers
+    onClientStart := fun start =>
+      log.modify (·.push {
+        kind := "onClientStart"
+        requestId := start.requestId
+        parent := start.parent
+        destinationRole := start.destinationRole
+        method := some start.method
+        url := some start.url })
+    onAttempt := fun observation =>
+      log.modify (·.push {
+        kind := "onAttempt"
+        hop := observation.hop
+        attempt := observation.attempt
+        requestId := observation.requestId
+        parent := observation.parent
+        destinationRole := observation.destinationRole
+        outcome := some observation.outcome
+        bytes := observation.bytes })
+    onPayload := fun observation =>
+      log.modify (·.push {
+        kind := "onPayload"
+        hop := observation.hop
+        attempt := observation.attempt
+        payloadDirection := some observation.direction
+        payloadBytes := observation.bytes })
+    onRetry := fun observation =>
+      log.modify (·.push {
+        kind := "onRetry"
+        hop := observation.hop
+        attempt := observation.attempt
+        outcome := some observation.outcome })
+    onRedirect := fun observation =>
+      log.modify (·.push {
+        kind := "onRedirect"
+        hop := observation.hop })
+    onClientComplete := fun lifecycle =>
+      log.modify (·.push {
+        kind := "onClientComplete"
+        requestId := lifecycle.requestId
+        parent := lifecycle.parent
+        destinationRole := lifecycle.destinationRole
+        method := some lifecycle.method
+        url := some lifecycle.url
+        outcome := some lifecycle.outcome
+        bytes := lifecycle.bytes
+        retries := lifecycle.retries
+        redirects := lifecycle.redirects }) }
+
+private def lifecycleKindsOrder : List String :=
+  ["onClientStart", "prepareHop", "prepareAttempt", "onAttempt", "onClientComplete"]
+
+private def lifecycleRecords (records : Array TelemetryRecord) : Array TelemetryRecord :=
+  records.filter fun record => lifecycleKindsOrder.contains record.kind
+
+private def countKind (records : Array TelemetryRecord) (kind : String) : Nat :=
+  (records.filter fun record => record.kind == kind).size
+
+private def recordsOfKind (records : Array TelemetryRecord) (kind : String) :
+    Array TelemetryRecord :=
+  records.filter fun record => record.kind == kind
+
+private def outcomeIsResponseCode (outcome? : Option Http.Telemetry.Outcome) (code : Nat) : Bool :=
+  match outcome? with
+  | some (.response status) => status.code == code
+  | _ => false
+
+/-- Assert the shared client-lifecycle invariants for one exchange: exactly one of each
+lifecycle callback on the full log, in the documented order, one identical nonzero
+`requestId`, the configured role, and the expected parent on all five records. -/
+private def checkSingleLifecycle (reporter : Reporter) (label : String)
+    (records : Array TelemetryRecord) (role : Http.Telemetry.DestinationRole)
+    (expectedParent : Option Http.Telemetry.TraceContext) : IO (Option Nat) := do
+  for kind in lifecycleKindsOrder do
+    reporter.checkEq s!"{label}: exactly one {kind}" 1 (countKind records kind)
+  let lifecycle := lifecycleRecords records
+  reporter.checkEq s!"{label}: lifecycle callback order" lifecycleKindsOrder
+    (lifecycle.toList.map (·.kind))
+  let ids := lifecycle.toList.map (·.requestId)
+  match ids with
+  | id :: rest =>
+      reporter.check s!"{label}: lifecycle requestId is nonzero" (id != 0)
+      reporter.check s!"{label}: every lifecycle record has the same requestId"
+        (rest.all (fun other => other == id))
+      reporter.check s!"{label}: every lifecycle record carries the configured destinationRole"
+        (lifecycle.toList.all fun record => record.destinationRole == some role)
+      reporter.check s!"{label}: every lifecycle record carries parent {repr expectedParent}"
+        (lifecycle.toList.all fun record => record.parent == expectedParent)
+      pure (some id)
+  | [] =>
+      reporter.fail s!"{label}: lifecycle records present" "no lifecycle records were recorded"
+      pure none
+
+/-- Assert the lifecycle invariants for one already-partitioned lifecycle record block. -/
+private def checkLifecycleBlock (reporter : Reporter) (label : String)
+    (lifecycle : Array TelemetryRecord) (role : Http.Telemetry.DestinationRole)
+    (expectedParent : Option Http.Telemetry.TraceContext) : IO (Option Nat) := do
+  reporter.checkEq s!"{label}: lifecycle callback order" lifecycleKindsOrder
+    (lifecycle.toList.map (·.kind))
+  let ids := lifecycle.toList.map (·.requestId)
+  match ids with
+  | id :: rest =>
+      reporter.check s!"{label}: lifecycle requestId is nonzero" (id != 0)
+      reporter.check s!"{label}: every lifecycle record has the same requestId"
+        (rest.all (fun other => other == id))
+      reporter.check s!"{label}: every lifecycle record carries the configured destinationRole"
+        (lifecycle.toList.all fun record => record.destinationRole == some role)
+      reporter.check s!"{label}: every lifecycle record carries parent {repr expectedParent}"
+        (lifecycle.toList.all fun record => record.parent == expectedParent)
+      pure (some id)
+  | [] =>
+      reporter.fail s!"{label}: lifecycle records present" "no lifecycle records were recorded"
+      pure none
+
+private def checkCompleteOutcomeCode (reporter : Reporter) (label : String)
+    (block : Array TelemetryRecord) (code : Nat) : IO Unit := do
+  let completes := recordsOfKind block "onClientComplete"
+  match completes.toList with
+  | [complete] =>
+      reporter.check s!"{label}: onClientComplete outcome is response {code}"
+        (outcomeIsResponseCode complete.outcome code)
+  | _ => pure ()
+
+private def expectedTraceOfTypedMarker (tc : LeanIn.TraceContext) :
+    Option Http.Telemetry.TraceContext :=
+  match LeanIn.TraceContext.formatTraceparent tc with
+  | some traceparent =>
+      Http.Telemetry.TraceContext.parse? traceparent
+        (if tc.traceState.isEmpty then none else some tc.traceState)
+  | none => none
+
+private def checkBufferedHelloOutcome (reporter : Reporter) (label : String)
+    (outcome : Option (Except TransportError Http.Response)) : IO Unit :=
+  match outcome with
+  | none => reporter.fail label "no outcome"
+  | some (.error error) => reporter.fail label (reprStr error)
+  | some (.ok response) => do
+      reporter.checkEq s!"{label} status is 200" 200 response.status.code
+      reporter.checkEq s!"{label} body is hello" "hello" (textOf response.body)
+
+/-! ## ASYNC11 -/
+
+private structure Async11Result where
+  startLane : Option Nat := none
+  endLane : Option Nat := none
+  defaultOutcome : Option (Except TransportError Http.Response) := none
+  controlOutcome : Option (Except TransportError Http.Response) := none
+
+private def async11Task (defaultTransport controlTransport : Async) (port : Nat) :
+    LeanIn.Task.Async Async11Result := do
+  let startLane ← laneWorker?
+  let defaultOutcome ← bufferedTask defaultTransport (requestFor port "/fixed")
+  let controlOutcome ← bufferedTask controlTransport (requestFor port "/fixed")
+  let endLane ← laneWorker?
+  pure { startLane := startLane, endLane := endLane,
+         defaultOutcome := some defaultOutcome, controlOutcome := some controlOutcome }
+
+private def checkAsync11 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withPeer reporter "ASYNC11 peer" executable fun peer => do
+    let carriers ← LeanIn.Runtime.startCarriersFrom executor 0 1
+    try
+      reporter.checkEq "ASYNC11 default destinationRole is none"
+        (none : Option Http.Telemetry.DestinationRole)
+        ({} : Async.Config).destinationRole
+      let fixedRequest := requestFor peer.port "/fixed"
+      let observer := ({} : Async.Config).telemetry
+      let hopHeaders ← observer.prepareHop { hop := 0 } fixedRequest
+      reporter.checkEq "ASYNC11 default prepareHop returns no headers"
+        (#[] : Array Http.Header) hopHeaders
+      let attemptHeaders ← observer.prepareAttempt { hop := 0, attempt := 1 } fixedRequest
+      reporter.checkEq "ASYNC11 default prepareAttempt returns no headers"
+        (#[] : Array Http.Header) attemptHeaders
+      observer.onClientStart { method := fixedRequest.method, url := fixedRequest.url }
+      observer.onAttempt
+        { hop := 0, attempt := 1, outcome := .response { code := 200 }, bytes := {} }
+      observer.onPayload
+        { hop := 0, attempt := 1, direction := .response, bytes := 5 }
+      observer.onRetry
+        { hop := 0, attempt := 1, delayMs := 0, outcome := .response { code := 200 } }
+      observer.onRedirect { hop := 0, status := { code := 200 }, kind := .notFollowed }
+      observer.onClientComplete
+        { method := fixedRequest.method, url := fixedRequest.url,
+          outcome := .response { code := 200 }, retries := 0, redirects := 0, bytes := {} }
+      reporter.pass "ASYNC11 default observer callbacks complete inertly"
+      match ← createAsync reporter "ASYNC11 default transport" executor
+          ({} : Async.Config) with
+      | none => pure ()
+      | some defaultTransport =>
+        match ← createAsync reporter "ASYNC11 control transport" executor
+            { telemetry := {}, destinationRole := none } with
+        | none => closeAsync reporter "ASYNC11 default transport" defaultTransport
+        | some controlTransport => do
+            try
+              match ← runOnLane reporter "ASYNC11 lane task" executor 0
+                  (async11Task defaultTransport controlTransport peer.port) with
+              | none => pure ()
+              | some result => do
+                  reporter.checkEq "ASYNC11 task starts on worker 0"
+                    (some 0 : Option Nat) result.startLane
+                  reporter.checkEq "ASYNC11 task finishes on worker 0"
+                    (some 0 : Option Nat) result.endLane
+                  checkBufferedHelloOutcome reporter "ASYNC11 default transport buffered"
+                    result.defaultOutcome
+                  checkBufferedHelloOutcome reporter "ASYNC11 control transport buffered"
+                    result.controlOutcome
+                  let tidsBeforeClose ← LeanIn.Runtime.Carriers.tids carriers
+                  expectCloseNone reporter "ASYNC11 default transport close returns none"
+                    defaultTransport
+                  expectCloseNone reporter "ASYNC11 control transport close returns none"
+                    controlTransport
+                  let tidsAfterClose ← LeanIn.Runtime.Carriers.tids carriers
+                  let finishedAfterClose ← LeanIn.Runtime.Carriers.anyFinished carriers
+                  reporter.checkEq "ASYNC11 carrier TIDs unchanged after Async.close"
+                    tidsBeforeClose tidsAfterClose
+                  reporter.checkEq "ASYNC11 anyFinished false after Async.close"
+                    false finishedAfterClose
+            finally
+              closeAsync reporter "ASYNC11 default transport" defaultTransport
+              closeAsync reporter "ASYNC11 control transport" controlTransport
+            let events ← stopAndDrainEvents reporter "ASYNC11 peer drain" peer
+            let accepts := events.filter fun event => event.kind == "ACCEPT"
+            let requests := events.filter fun event => event.kind == "REQUEST"
+            reporter.checkEq "ASYNC11 peer records two requests" 2 requests.size
+            reporter.check "ASYNC11 both request paths are /fixed"
+              (requests.size == 2 &&
+               requests.toList.all (fun request => request.path == "/fixed"))
+            reporter.check "ASYNC11 request paths are byte-equal"
+              (match requests.toList with
+               | [first, second] => first.path == second.path
+               | _ => false)
+            reporter.check "ASYNC11 every request binds an ACCEPT row"
+              (requests.toList.all fun request =>
+                accepts.toList.any fun accept => accept.acceptId == request.acceptId)
+            reporter.check "ASYNC11 request ordinals are consistent with keep-alive reuse"
+              (accepts.toList.all fun accept =>
+                let ordinals := (requests.toList.filter fun request =>
+                  request.acceptId == accept.acceptId).map (·.ordinal)
+                ordinals == (List.range ordinals.length).map (· + 1))
+    finally
+      try LeanIn.Runtime.Carriers.stop carriers catch _ => pure ()
+      try LeanIn.Runtime.Carriers.join carriers catch _ => pure ()
+
+/-! ## ASYNC12 -/
+
+private def checkAsync12 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withPeer reporter "ASYNC12 peer" executable fun peer => withCarriers executor do
+    let role? := Http.Telemetry.DestinationRole.of? "storage.read"
+    reporter.check "ASYNC12 fixture role is some storage.read"
+      (match role? with
+       | some role => role.text == "storage.read"
+       | none => false)
+    match role? with
+    | none => pure ()
+    | some role => do
+        let log ← IO.mkRef (#[] : Array TelemetryRecord)
+        let config : Async.Config :=
+          { telemetry := recordingObserver log, destinationRole := some role }
+        match ← createAsync reporter "ASYNC12" executor config with
+        | none => pure ()
+        | some transport => do
+            try
+              let fixedRequest := requestFor peer.port "/fixed"
+              match ← runOnLane reporter "ASYNC12 lane task" executor 0
+                  (bufferedLaneTask transport fixedRequest) with
+              | none => pure ()
+              | some result => do
+                  reporter.checkEq "ASYNC12 task starts on worker 0"
+                    (some 0 : Option Nat) result.startLane
+                  reporter.checkEq "ASYNC12 task finishes on worker 0"
+                    (some 0 : Option Nat) result.endLane
+                  match result.outcome with
+                  | some (.error error) =>
+                      reporter.fail "ASYNC12 buffered /fixed exchange" (reprStr error)
+                  | none =>
+                      reporter.fail "ASYNC12 buffered /fixed exchange" "no outcome"
+                  | some (.ok response) => do
+                      reporter.checkEq "ASYNC12 buffered status is 200" 200
+                        response.status.code
+                      reporter.checkEq "ASYNC12 buffered body is hello" "hello"
+                        (textOf response.body)
+                      let expectedBytes : Http.Telemetry.PayloadBytes :=
+                        { requestBytes := 0, responseBytes := response.body.size }
+                      expectCloseNone reporter "ASYNC12 close returns none" transport
+                      let events ← stopAndDrainEvents reporter "ASYNC12 peer drain" peer
+                      let accepts := events.filter fun event => event.kind == "ACCEPT"
+                      let requests := events.filter fun event => event.kind == "REQUEST"
+                      reporter.checkEq "ASYNC12 peer records exactly one ACCEPT" 1
+                        accepts.size
+                      reporter.checkEq "ASYNC12 peer records exactly one REQUEST" 1
+                        requests.size
+                      match accepts.toList, requests.toList with
+                      | [accept], [request] => do
+                          reporter.checkEq "ASYNC12 request accept id" accept.acceptId
+                            request.acceptId
+                          reporter.checkEq "ASYNC12 request ordinal" 1 request.ordinal
+                          reporter.checkEq "ASYNC12 request path" "/fixed" request.path
+                      | _, _ => pure ()
+                      let records ← log.get
+                      match ← checkSingleLifecycle reporter "ASYNC12" records role none with
+                      | none => pure ()
+                      | some _ => do
+                          let starts := recordsOfKind records "onClientStart"
+                          match starts.toList with
+                          | [start] => do
+                              reporter.checkEq "ASYNC12 onClientStart method"
+                                (some Http.Method.get) start.method
+                              reporter.checkEq "ASYNC12 onClientStart url"
+                                (some fixedRequest.url) start.url
+                          | _ => pure ()
+                          let hops := recordsOfKind records "prepareHop"
+                          match hops.toList with
+                          | [hop] => do
+                              reporter.checkEq "ASYNC12 prepareHop hop" 0 hop.hop
+                              reporter.checkEq "ASYNC12 prepareHop method"
+                                (some Http.Method.get) hop.method
+                              reporter.checkEq "ASYNC12 prepareHop url"
+                                (some fixedRequest.url) hop.url
+                              reporter.check "ASYNC12 prepareHop returns no headers"
+                                hop.headers.isEmpty
+                          | _ => pure ()
+                          let prepAttempts := recordsOfKind records "prepareAttempt"
+                          match prepAttempts.toList with
+                          | [attempt] => do
+                              reporter.checkEq "ASYNC12 prepareAttempt hop" 0 attempt.hop
+                              reporter.checkEq "ASYNC12 prepareAttempt attempt" 1
+                                attempt.attempt
+                              reporter.check "ASYNC12 prepareAttempt returns no headers"
+                                attempt.headers.isEmpty
+                          | _ => pure ()
+                          let attemptRecords := recordsOfKind records "onAttempt"
+                          match attemptRecords.toList with
+                          | [attempt] => do
+                              reporter.checkEq "ASYNC12 onAttempt hop" 0 attempt.hop
+                              reporter.checkEq "ASYNC12 onAttempt attempt" 1
+                                attempt.attempt
+                              reporter.checkEq "ASYNC12 onAttempt outcome"
+                                (some (.response response.status)) attempt.outcome
+                              reporter.checkEq "ASYNC12 onAttempt bytes" expectedBytes
+                                attempt.bytes
+                          | _ => pure ()
+                          let completes := recordsOfKind records "onClientComplete"
+                          match completes.toList with
+                          | [complete] => do
+                              reporter.checkEq "ASYNC12 onClientComplete method"
+                                (some Http.Method.get) complete.method
+                              reporter.checkEq "ASYNC12 onClientComplete url"
+                                (some fixedRequest.url) complete.url
+                              reporter.checkEq "ASYNC12 onClientComplete outcome"
+                                (some (.response response.status)) complete.outcome
+                              reporter.checkEq "ASYNC12 onClientComplete retries" 0
+                                complete.retries
+                              reporter.checkEq "ASYNC12 onClientComplete redirects" 0
+                                complete.redirects
+                              reporter.checkEq "ASYNC12 onClientComplete bytes"
+                                expectedBytes complete.bytes
+                          | _ => pure ()
+            finally
+              closeAsync reporter "ASYNC12 final close" transport
+
+/-! ## ASYNC13 -/
+
+private structure Async13First where
+  startLane : Option Nat := none
+  openError : Option String := none
+  headStatus : Nat := 0
+  firstError : Option String := none
+  firstPiece : String := ""
+  firstIsData : Bool := false
+  ready : Bool := false
+
+private structure Async13Opened where
+  info : Async13First := {}
+  stream? : Option (Blob.Stream AsyncM) := none
+
+private structure Async13Result where
+  first : Async13First := {}
+  endLane : Option Nat := none
+  drainError : Option String := none
+  remainingData : String := ""
+  trailers : Array (Array TrailerPair) := #[]
+  tags : Array String := #[]
+  terminated : Bool := false
+  repeatNextError : Option String := none
+  repeatNextEnded : Bool := false
+  closeError : Option String := none
+  repeatCloseError : Option String := none
+
+private def async13Open (transport : Async) (port : Nat) :
+    LeanIn.Task.Async Async13Opened := do
+  let startLane ← laneWorker?
+  let base : Async13First := { startLane := startLane }
+  let opened ← streamingTask transport (requestFor port "/streamed")
+  match opened with
+  | .error error =>
+      pure { info := { base with openError := some (reprStr error) } }
+  | .ok stream => do
+      let headStatus := stream.response.status.code
+      let first ← nextTask transport stream
+      match first with
+      | .error error =>
+          pure { info := { base with
+            headStatus := headStatus,
+            firstError := some (reprStr error) } }
+      | .ok none =>
+          pure { info := { base with
+            headStatus := headStatus,
+            firstError := some "the streamed exchange ended before any data piece" } }
+      | .ok (some (.trailers _)) =>
+          pure { info := { base with
+            headStatus := headStatus,
+            firstError := some "the streamed exchange delivered trailers before any data piece" } }
+      | .ok (some (.data bytes)) =>
+          pure {
+            info := { base with
+              headStatus := headStatus,
+              firstPiece := textOf bytes,
+              firstIsData := true,
+              ready := true },
+            stream? := some stream }
+
+private def async13Task (executor : CheckExecutor) (transport : Async) (port : Nat)
+    (firstReady : LeanIn.Task.Join Async13First) (gate : LeanIn.Task.Join Unit) :
+    LeanIn.Task.Async Async13Result := do
+  let opened ← async13Open transport port
+  let _ ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) opened.info)
+  match opened.stream? with
+  | none => do
+      let endLane ← laneWorker?
+      pure { first := opened.info, endLane := endLane }
+  | some stream =>
+      if opened.info.ready then do
+        let _ ← awaitJoinCell gate
+        let drained ← drainStream transport stream {}
+        let repeatNext ← nextTask transport stream
+        let closed ← closeTask transport stream
+        let closedAgain ← closeTask transport stream
+        let endLane ← laneWorker?
+        let repeatNextError? : Option String :=
+          match repeatNext with
+          | .error error => some (reprStr error)
+          | .ok none => none
+          | .ok (some _) => some "repeated next after end delivered a piece"
+        let repeatNextEnded :=
+          match repeatNext with
+          | .ok none => true
+          | _ => false
+        let closeError? : Option String :=
+          match closed with
+          | .error error => some (reprStr error)
+          | .ok () => none
+        let repeatCloseError? : Option String :=
+          match closedAgain with
+          | .error error => some (reprStr error)
+          | .ok () => none
+        match drained with
+        | .error error =>
+            pure { first := opened.info, endLane := endLane,
+                   drainError := some (reprStr error),
+                   repeatNextError := repeatNextError?,
+                   repeatNextEnded := repeatNextEnded,
+                   closeError := closeError?,
+                   repeatCloseError := repeatCloseError? }
+        | .ok result =>
+            pure { first := opened.info, endLane := endLane,
+                   remainingData := textOf (result.data.foldl (· ++ ·) ByteArray.empty),
+                   trailers := result.trailers, tags := result.tags,
+                   terminated := result.terminated,
+                   repeatNextError := repeatNextError?,
+                   repeatNextEnded := repeatNextEnded,
+                   closeError := closeError?,
+                   repeatCloseError := repeatCloseError? }
+      else do
+        let endLane ← laneWorker?
+        pure { first := opened.info, endLane := endLane }
+
+private def checkAsync13 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withPeer reporter "ASYNC13 peer" executable fun peer => withCarriers executor do
+    let role? := Http.Telemetry.DestinationRole.of? "storage.read"
+    reporter.check "ASYNC13 fixture role is some storage.read"
+      (match role? with
+       | some role => role.text == "storage.read"
+       | none => false)
+    match role? with
+    | none => pure ()
+    | some role => do
+        let log ← IO.mkRef (#[] : Array TelemetryRecord)
+        let config : Async.Config :=
+          { telemetry := recordingObserver log, destinationRole := some role }
+        match ← createAsync reporter "ASYNC13" executor config with
+        | none => pure ()
+        | some transport => do
+            try
+              let firstReady ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Async13First))
+              let gate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+              match ← spawnLane reporter "ASYNC13 lane task placement" executor 0
+                  (async13Task executor transport peer.port firstReady gate) with
+              | none => pure ()
+              | some task => do
+                  match ← awaitCellValue reporter "ASYNC13 first ready" firstReady with
+                  | none => pure ()
+                  | some info => do
+                      reporter.checkEq "ASYNC13 task starts on worker 0"
+                        (some 0 : Option Nat) info.startLane
+                      match info.openError with
+                      | some detail =>
+                          reporter.fail "ASYNC13 streaming /streamed open" detail
+                      | none =>
+                          reporter.checkEq
+                            "ASYNC13 stream head status is 200 before a body pull" 200
+                            info.headStatus
+                      match info.firstError with
+                      | some detail => reporter.fail "ASYNC13 first data piece" detail
+                      | none => do
+                          reporter.check "ASYNC13 first piece is a data piece"
+                            info.firstIsData
+                          reporter.checkEq "ASYNC13 first piece before NEXT is hello"
+                            "hello" info.firstPiece
+                      if info.ready then do
+                        writeControlLine peer "NEXT"
+                        resolveOnLane executor 0 gate ()
+                      match ← awaitCellValue reporter "ASYNC13 task result" task.cell with
+                      | none => pure ()
+                      | some result => do
+                          reporter.checkEq "ASYNC13 task finishes on worker 0"
+                            (some 0 : Option Nat) result.endLane
+                          match result.drainError with
+                          | some detail =>
+                              reporter.fail "ASYNC13 streamed drain" detail
+                          | none => do
+                              reporter.checkEq
+                                "ASYNC13 remaining data concatenates to space-world" " world"
+                                result.remainingData
+                              reporter.checkEq "ASYNC13 exactly one trailer section" 1
+                                result.trailers.size
+                              let trailerFields := result.trailers.toList.flatMap (·.toList)
+                              reporter.checkEq "ASYNC13 trailer fields are X-Trailer=yes"
+                                [({ name := "X-Trailer", value := "yes" } : TrailerPair)]
+                                trailerFields
+                              reporter.check
+                                "ASYNC13 trailer arrives after the remaining data"
+                                (match result.tags.back? with
+                                 | some tag => tag == "trailers:X-Trailer=yes"
+                                 | none => false)
+                              reporter.check "ASYNC13 stream terminates with none"
+                                result.terminated
+                          match result.repeatNextError with
+                          | some detail =>
+                              reporter.fail "ASYNC13 repeated next after end" detail
+                          | none =>
+                              reporter.check "ASYNC13 repeated next after end returns none"
+                                result.repeatNextEnded
+                          match result.closeError with
+                          | some detail => reporter.fail "ASYNC13 stream close" detail
+                          | none => reporter.pass "ASYNC13 stream close returns ok"
+                          match result.repeatCloseError with
+                          | some detail =>
+                              reporter.fail "ASYNC13 repeated stream close" detail
+                          | none =>
+                              reporter.pass "ASYNC13 repeated stream close returns ok"
+                          expectCloseNone reporter "ASYNC13 close returns none" transport
+                          let events ← stopAndDrainEvents reporter "ASYNC13 peer drain" peer
+                          let accepts := events.filter fun event => event.kind == "ACCEPT"
+                          let requests := events.filter fun event => event.kind == "REQUEST"
+                          reporter.checkEq "ASYNC13 peer records exactly one ACCEPT" 1
+                            accepts.size
+                          reporter.checkEq "ASYNC13 peer records exactly one REQUEST" 1
+                            requests.size
+                          match accepts.toList, requests.toList with
+                          | [accept], [request] => do
+                              reporter.checkEq "ASYNC13 request accept id" accept.acceptId
+                                request.acceptId
+                              reporter.checkEq "ASYNC13 request ordinal" 1 request.ordinal
+                              reporter.checkEq "ASYNC13 request path" "/streamed"
+                                request.path
+                          | _, _ => pure ()
+                          let records ← log.get
+                          match ← checkSingleLifecycle reporter "ASYNC13" records role none with
+                          | none => pure ()
+                          | some _ => do
+                              let starts := recordsOfKind records "onClientStart"
+                              match starts.toList with
+                              | [start] => do
+                                  reporter.checkEq "ASYNC13 onClientStart method"
+                                    (some Http.Method.get) start.method
+                                  reporter.checkEq "ASYNC13 onClientStart url"
+                                    (some (requestFor peer.port "/streamed").url)
+                                    start.url
+                              | _ => pure ()
+                              let hops := recordsOfKind records "prepareHop"
+                              match hops.toList with
+                              | [hop] => do
+                                  reporter.checkEq "ASYNC13 prepareHop hop" 0 hop.hop
+                                  reporter.check "ASYNC13 prepareHop returns no headers"
+                                    hop.headers.isEmpty
+                              | _ => pure ()
+                              let prepAttempts := recordsOfKind records "prepareAttempt"
+                              match prepAttempts.toList with
+                              | [attempt] => do
+                                  reporter.checkEq "ASYNC13 prepareAttempt hop" 0
+                                    attempt.hop
+                                  reporter.checkEq "ASYNC13 prepareAttempt attempt" 1
+                                    attempt.attempt
+                                  reporter.check "ASYNC13 prepareAttempt returns no headers"
+                                    attempt.headers.isEmpty
+                              | _ => pure ()
+                              let attempts := recordsOfKind records "onAttempt"
+                              match attempts.toList with
+                              | [attempt] => do
+                                  reporter.checkEq "ASYNC13 onAttempt hop" 0 attempt.hop
+                                  reporter.checkEq "ASYNC13 onAttempt attempt" 1
+                                    attempt.attempt
+                                  reporter.check "ASYNC13 onAttempt outcome is response 200"
+                                    (outcomeIsResponseCode attempt.outcome 200)
+                              | _ => pure ()
+                              let payloads := recordsOfKind records "onPayload"
+                              let payloadTotal :=
+                                payloads.toList.foldl (fun total record =>
+                                  total + record.payloadBytes) 0
+                              let completes := recordsOfKind records "onClientComplete"
+                              match completes.toList with
+                              | [complete] => do
+                                  reporter.check
+                                    "ASYNC13 onClientComplete outcome is response 200 (not cancellation)"
+                                    (outcomeIsResponseCode complete.outcome 200)
+                                  reporter.checkEq "ASYNC13 onClientComplete retries" 0
+                                    complete.retries
+                                  reporter.checkEq "ASYNC13 onClientComplete redirects" 0
+                                    complete.redirects
+                                  reporter.checkEq
+                                    "ASYNC13 onClientComplete response bytes equal payload increments"
+                                    payloadTotal complete.bytes.responseBytes
+                                  reporter.checkEq
+                                    "ASYNC13 onClientComplete request bytes are zero" 0
+                                    complete.bytes.requestBytes
+                              | _ => pure ()
+            finally
+              closeAsync reporter "ASYNC13 final close" transport
+
+/-! ## ASYNC14 -/
+
+private structure Async14First where
+  startLane : Option Nat := none
+  bufferedError : Option String := none
+  bufferedStatus : Nat := 0
+  bufferedBody : String := ""
+  openError : Option String := none
+  headStatus : Nat := 0
+  firstError : Option String := none
+  firstPiece : String := ""
+  firstIsData : Bool := false
+  ready : Bool := false
+
+private structure Async14Opened where
+  info : Async14First := {}
+  stream? : Option (Blob.Stream AsyncM) := none
+
+private structure Async14Result where
+  first : Async14First := {}
+  endLane : Option Nat := none
+  streamError : Option String := none
+  data : Array ByteArray := #[]
+  dataCount : Nat := 0
+  allNonEmpty : Bool := true
+  trailers : Array (Array TrailerPair) := #[]
+  tags : Array String := #[]
+  terminated : Bool := false
+  closeError : Option String := none
+  controlError : Option String := none
+  controlStatus : Nat := 0
+  controlBody : String := ""
+
+private def async14Task (executor : CheckExecutor) (transport : Async) (port : Nat)
+    (localMarker : LeanIn.Task.Local) (firstReady : LeanIn.Task.Join Async14First)
+    (gate : LeanIn.Task.Join Unit) : LeanIn.Task.Async Async14Result := do
+  let startLane ← laneWorker?
+  let base : Async14First := { startLane := startLane }
+  let fixed ← LeanIn.Task.Async.withLocal localMarker
+    (bufferedTask transport (requestFor port "/fixed"))
+  match fixed with
+  | .error error => do
+      let info := { base with bufferedError := some (reprStr error) }
+      let _ ← LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) info)
+      let endLane ← laneWorker?
+      pure { first := info, endLane := endLane }
+  | .ok response => do
+      let buffered := { base with
+        bufferedStatus := response.status.code,
+        bufferedBody := textOf response.body }
+      let opened ← LeanIn.Task.Async.withLocal localMarker
+        (streamingTask transport (requestFor port "/streamed"))
+      match opened with
+      | .error error => do
+          let info := { buffered with openError := some (reprStr error) }
+          let _ ← LeanIn.Task.Async.ofIO
+            (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) info)
+          let endLane ← laneWorker?
+          pure { first := info, endLane := endLane }
+      | .ok stream => do
+          let headStatus := stream.response.status.code
+          let first ← LeanIn.Task.Async.withLocal localMarker
+            (nextTask transport stream)
+          match first with
+          | .error error => do
+              let info := { buffered with
+                headStatus := headStatus,
+                firstError := some (reprStr error) }
+              let _ ← LeanIn.Task.Async.ofIO
+                (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) info)
+              let endLane ← laneWorker?
+              pure { first := info, endLane := endLane }
+          | .ok none => do
+              let info := { buffered with
+                headStatus := headStatus,
+                firstError := some "the streamed exchange ended before any data piece" }
+              let _ ← LeanIn.Task.Async.ofIO
+                (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) info)
+              let endLane ← laneWorker?
+              pure { first := info, endLane := endLane }
+          | .ok (some (.trailers _)) => do
+              let info := { buffered with
+                headStatus := headStatus,
+                firstError := some
+                  "the streamed exchange delivered trailers before any data piece" }
+              let _ ← LeanIn.Task.Async.ofIO
+                (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) info)
+              let endLane ← laneWorker?
+              pure { first := info, endLane := endLane }
+          | .ok (some (.data bytes)) => do
+              let info := { buffered with
+                headStatus := headStatus,
+                firstPiece := textOf bytes,
+                firstIsData := true,
+                ready := true }
+              let _ ← LeanIn.Task.Async.ofIO
+                (LeanIn.Task.Join.resolve firstReady (LeanIn.Runtime.sharedPush executor) info)
+              let _ ← awaitJoinCell gate
+              let drained ← LeanIn.Task.Async.withLocal localMarker
+                (drainStream transport stream {})
+              let closed ← LeanIn.Task.Async.withLocal localMarker
+                (closeTask transport stream)
+              let control ← bufferedTask transport (requestFor port "/fixed")
+              let endLane ← laneWorker?
+              let closeError? : Option String :=
+                match closed with
+                | .error error => some (reprStr error)
+                | .ok () => none
+              let controlError? : Option String :=
+                match control with
+                | .error error => some (reprStr error)
+                | .ok _ => none
+              let controlStatus :=
+                match control with
+                | .ok response => response.status.code
+                | .error _ => 0
+              let controlBody :=
+                match control with
+                | .ok response => textOf response.body
+                | .error _ => ""
+              match drained with
+              | .error error =>
+                  pure { first := info, endLane := endLane,
+                         streamError := some (reprStr error),
+                         closeError := closeError?,
+                         controlError := controlError?,
+                         controlStatus := controlStatus,
+                         controlBody := controlBody }
+              | .ok result =>
+                  pure { first := info, endLane := endLane,
+                         data := result.data, dataCount := result.dataCount,
+                         allNonEmpty := result.allNonEmpty,
+                         trailers := result.trailers, tags := result.tags,
+                         terminated := result.terminated,
+                         closeError := closeError?,
+                         controlError := controlError?,
+                         controlStatus := controlStatus,
+                         controlBody := controlBody }
+
+private def checkAsync14 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withPeer reporter "ASYNC14 peer" executable fun peer => withCarriers executor do
+    let role? := Http.Telemetry.DestinationRole.of? "storage.read"
+    reporter.check "ASYNC14 fixture role is some storage.read"
+      (match role? with
+       | some role => role.text == "storage.read"
+       | none => false)
+    let markerTrace : LeanIn.TraceContext :=
+      { traceIdHi := 0x1111111111111111, traceIdLo := 0x2222222222222222,
+        spanId := 0x3333333333333333, flags := 1, traceState := "vendor=abc" }
+    let expectedTrace? := expectedTraceOfTypedMarker markerTrace
+    reporter.check "ASYNC14 expected telemetry trace context derives from marker"
+      expectedTrace?.isSome
+    match role?, expectedTrace? with
+    | some role, some expectedTrace => do
+        let localMarker : LeanIn.Task.Local := { traceContext := markerTrace }
+        let log ← IO.mkRef (#[] : Array TelemetryRecord)
+        let config : Async.Config :=
+          { telemetry := recordingObserver log, destinationRole := some role }
+        match ← createAsync reporter "ASYNC14" executor config with
+        | none => pure ()
+        | some transport => do
+            try
+              let firstReady ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Async14First))
+              let gate ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+              match ← spawnLane reporter "ASYNC14 lane task placement" executor 0
+                  (async14Task executor transport peer.port localMarker firstReady gate) with
+              | none => pure ()
+              | some task => do
+                  match ← awaitCellValue reporter "ASYNC14 first ready" firstReady with
+                  | none => pure ()
+                  | some info => do
+                      reporter.checkEq "ASYNC14 task starts on worker 0"
+                        (some 0 : Option Nat) info.startLane
+                      match info.bufferedError with
+                      | some detail => reporter.fail "ASYNC14 marked buffered /fixed" detail
+                      | none => do
+                          reporter.checkEq
+                            "ASYNC14 marked buffered status is 200" 200 info.bufferedStatus
+                          reporter.checkEq
+                            "ASYNC14 marked buffered body is hello" "hello"
+                            info.bufferedBody
+                      match info.openError with
+                      | some detail =>
+                          reporter.fail "ASYNC14 streaming /streamed open" detail
+                      | none =>
+                          reporter.checkEq
+                            "ASYNC14 stream head status is 200 before a body pull" 200
+                            info.headStatus
+                      match info.firstError with
+                      | some detail => reporter.fail "ASYNC14 first data piece" detail
+                      | none => do
+                          reporter.check "ASYNC14 first piece is a data piece"
+                            info.firstIsData
+                          reporter.checkEq
+                            "ASYNC14 first piece before NEXT is hello" "hello"
+                            info.firstPiece
+                      if info.ready then do
+                        writeControlLine peer "NEXT"
+                        resolveOnLane executor 0 gate ()
+                      match ← awaitCellValue reporter "ASYNC14 task result" task.cell with
+                      | none => pure ()
+                      | some result => do
+                          reporter.checkEq "ASYNC14 task finishes on worker 0"
+                            (some 0 : Option Nat) result.endLane
+                          match result.streamError with
+                          | some detail => reporter.fail "ASYNC14 streamed drain" detail
+                          | none => do
+                              let fullBody :=
+                                textOf (result.data.foldl (· ++ ·) ByteArray.empty)
+                              reporter.checkEq
+                                "ASYNC14 remaining streamed data concatenates to space-world"
+                                " world" fullBody
+                              reporter.checkEq "ASYNC14 exactly one trailer section" 1
+                                result.trailers.size
+                              let trailerFields := result.trailers.toList.flatMap (·.toList)
+                              reporter.checkEq "ASYNC14 trailer fields are X-Trailer=yes"
+                                [({ name := "X-Trailer", value := "yes" } : TrailerPair)]
+                                trailerFields
+                              reporter.check
+                                "ASYNC14 trailer arrives after the remaining data"
+                                (match result.tags.back? with
+                                 | some tag => tag == "trailers:X-Trailer=yes"
+                                 | none => false)
+                              reporter.check "ASYNC14 stream terminates with none"
+                                result.terminated
+                          match result.closeError with
+                          | some detail => reporter.fail "ASYNC14 stream close" detail
+                          | none => reporter.pass "ASYNC14 stream close returns ok"
+                          match result.controlError with
+                          | some detail =>
+                              reporter.fail "ASYNC14 unmarked control /fixed" detail
+                          | none => do
+                              reporter.checkEq
+                                "ASYNC14 control buffered status is 200" 200
+                                result.controlStatus
+                              reporter.checkEq
+                                "ASYNC14 control buffered body is hello" "hello"
+                                result.controlBody
+                          expectCloseNone reporter "ASYNC14 close returns none" transport
+                          let events ← stopAndDrainEvents reporter "ASYNC14 peer drain" peer
+                          let accepts := events.filter fun event => event.kind == "ACCEPT"
+                          let requests := events.filter fun event => event.kind == "REQUEST"
+                          reporter.checkEq "ASYNC14 peer records three requests" 3
+                            requests.size
+                          reporter.check
+                            "ASYNC14 request paths are /fixed then /streamed then /fixed"
+                            (requests.toList.map (·.path) ==
+                              ["/fixed", "/streamed", "/fixed"])
+                          reporter.check "ASYNC14 every request binds an ACCEPT row"
+                            (requests.all fun request =>
+                              accepts.any fun accept =>
+                                accept.acceptId == request.acceptId)
+                          reporter.check
+                            "ASYNC14 request ordinals are consistent with keep-alive reuse"
+                            (accepts.toList.all fun accept =>
+                              let ordinals := (requests.toList.filter fun request =>
+                                request.acceptId == accept.acceptId).map (·.ordinal)
+                              ordinals == (List.range ordinals.length).map (· + 1))
+                          let records ← log.get
+                          let lifecycle := lifecycleRecords records
+                          reporter.checkEq
+                            "ASYNC14 lifecycle records are three complete lifecycles" 15
+                            lifecycle.size
+                          let blockA := (lifecycle.toList.take 5).toArray
+                          let blockB := ((lifecycle.toList.drop 5).take 5).toArray
+                          let blockC := ((lifecycle.toList.drop 10).take 5).toArray
+                          let _ ← checkLifecycleBlock reporter "ASYNC14 marked buffered"
+                            blockA role (some expectedTrace)
+                          let _ ← checkLifecycleBlock reporter "ASYNC14 marked streaming"
+                            blockB role (some expectedTrace)
+                          let _ ← checkLifecycleBlock reporter "ASYNC14 unmarked control"
+                            blockC role none
+                          checkCompleteOutcomeCode reporter
+                            "ASYNC14 marked buffered complete" blockA 200
+                          checkCompleteOutcomeCode reporter
+                            "ASYNC14 marked streaming complete" blockB 200
+                          checkCompleteOutcomeCode reporter
+                            "ASYNC14 unmarked control complete" blockC 200
+            finally
+              closeAsync reporter "ASYNC14 final close" transport
+    | _, _ =>
+        reporter.fail "ASYNC14 trace fixture" "marker did not derive a telemetry trace context"
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -2482,6 +3477,10 @@ def run (args : List String) : IO UInt32 := do
   checkAsync8 reporter httpPeer
   checkAsync9 reporter httpPeer
   checkAsync10 reporter httpPeer
+  checkAsync11 reporter httpPeer
+  checkAsync12 reporter httpPeer
+  checkAsync13 reporter httpPeer
+  checkAsync14 reporter httpPeer
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

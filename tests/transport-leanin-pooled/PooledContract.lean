@@ -45,7 +45,18 @@
   * POOL15: configured coalescing with an already-signalled stop refuses a streaming open as
     `.protocol .cancelled` before any peer request, while a live control exchange succeeds;
   * POOL16: configured coalescing with explicit `.http2` preserves the HTTP/1.1-peer streaming
-    `.failed` connection failure and the HTTP/1.1 control exchange on the same peer.
+    `.failed` connection failure and the HTTP/1.1 control exchange on the same peer;
+  * POOL17: `Pooled.Config.telemetry` and `.destinationRole` default to inert values and a
+    default pool and an explicit inert-config control pool both exchange `/fixed` unchanged;
+  * POOL18: a buffered pooled exchange with a recording observer and destination role observes
+    one ordered client lifecycle with a stable nonzero requestId and the configured role on every
+    start/hop/attempt/complete record;
+  * POOL19: a streamed pooled exchange with a recording observer and destination role observes
+    one ordered streaming lifecycle with the same stable token and role, byte totals equal to the
+    reported payload increments, and no duplicate callbacks on later next/close calls;
+  * POOL20: two pooled clients sharing one caller-owned `OriginPool` with differing observers and
+    destination roles reuse one peer connection while each observer receives its own lifecycle
+    with its own token and role.
 
   The peer's structured `ACCEPT`/`REQUEST`/`CLOSED` records are parsed and bound by accept id,
   ordinal, and path; assertions compare parsed values, not tokens in concatenated text. The
@@ -54,6 +65,7 @@
 -/
 import Blob.S3
 import BlobTransportLeanin
+import Http.Telemetry
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Sched.Executor
@@ -1168,6 +1180,517 @@ private def checkPool16 (reporter : Reporter) (executable : String) : IO Unit :=
           event.kind == "REQUEST" && event.path == "/streamed"
         reporter.checkEq "POOL16 no REQUEST path /streamed" 0 streamedRequests.length
 
+/-! ## Telemetry observer fake -/
+
+/-- One record appended by the in-process recording observer. Lifecycle records carry
+`requestId`, `parent`, and `destinationRole`; payload records carry the direction and increment. -/
+private structure TelemetryRecord where
+  kind : String
+  requestId : Nat := 0
+  parent : Option Http.Telemetry.TraceContext := none
+  destinationRole : Option Http.Telemetry.DestinationRole := none
+  hop : Nat := 0
+  attempt : Nat := 0
+  method : Option Http.Method := none
+  url : Option Http.Url := none
+  outcome : Option Http.Telemetry.Outcome := none
+  bytes : Http.Telemetry.PayloadBytes := {}
+  retries : Nat := 0
+  redirects : Nat := 0
+  headers : Array Http.Header := #[]
+  payloadDirection : Option Http.Telemetry.PayloadDirection := none
+  payloadBytes : Nat := 0
+
+private def recordingObserver (log : IO.Ref (Array TelemetryRecord)) :
+    Http.Telemetry.Observer :=
+  { prepareHop := fun context request => do
+      let headers : Array Http.Header := #[]
+      log.modify (·.push {
+        kind := "prepareHop"
+        hop := context.hop
+        requestId := context.requestId
+        parent := context.parent
+        destinationRole := context.destinationRole
+        method := some request.method
+        url := some request.url
+        headers := headers })
+      pure headers
+    prepareAttempt := fun context request => do
+      let headers : Array Http.Header := #[]
+      log.modify (·.push {
+        kind := "prepareAttempt"
+        hop := context.hop
+        attempt := context.attempt
+        requestId := context.requestId
+        parent := context.parent
+        destinationRole := context.destinationRole
+        method := some request.method
+        url := some request.url
+        headers := headers })
+      pure headers
+    onClientStart := fun start =>
+      log.modify (·.push {
+        kind := "onClientStart"
+        requestId := start.requestId
+        parent := start.parent
+        destinationRole := start.destinationRole
+        method := some start.method
+        url := some start.url })
+    onAttempt := fun observation =>
+      log.modify (·.push {
+        kind := "onAttempt"
+        hop := observation.hop
+        attempt := observation.attempt
+        requestId := observation.requestId
+        parent := observation.parent
+        destinationRole := observation.destinationRole
+        outcome := some observation.outcome
+        bytes := observation.bytes })
+    onPayload := fun observation =>
+      log.modify (·.push {
+        kind := "onPayload"
+        hop := observation.hop
+        attempt := observation.attempt
+        payloadDirection := some observation.direction
+        payloadBytes := observation.bytes })
+    onRetry := fun observation =>
+      log.modify (·.push {
+        kind := "onRetry"
+        hop := observation.hop
+        attempt := observation.attempt
+        outcome := some observation.outcome })
+    onRedirect := fun observation =>
+      log.modify (·.push {
+        kind := "onRedirect"
+        hop := observation.hop })
+    onClientComplete := fun lifecycle =>
+      log.modify (·.push {
+        kind := "onClientComplete"
+        requestId := lifecycle.requestId
+        parent := lifecycle.parent
+        destinationRole := lifecycle.destinationRole
+        method := some lifecycle.method
+        url := some lifecycle.url
+        outcome := some lifecycle.outcome
+        bytes := lifecycle.bytes
+        retries := lifecycle.retries
+        redirects := lifecycle.redirects }) }
+
+private def lifecycleKindsOrder : List String :=
+  ["onClientStart", "prepareHop", "prepareAttempt", "onAttempt", "onClientComplete"]
+
+private def lifecycleRecords (records : Array TelemetryRecord) : Array TelemetryRecord :=
+  records.filter fun record => lifecycleKindsOrder.contains record.kind
+
+private def countKind (records : Array TelemetryRecord) (kind : String) : Nat :=
+  (records.filter fun record => record.kind == kind).size
+
+private def recordsOfKind (records : Array TelemetryRecord) (kind : String) :
+    Array TelemetryRecord :=
+  records.filter fun record => record.kind == kind
+
+/-- Assert the shared client-lifecycle invariants: exactly one of each lifecycle callback in the
+documented order, one identical nonzero `requestId` on all five records, the configured role on
+all five, and `parent = none`. Returns the observed lifecycle token. -/
+private def checkLifecycle (reporter : Reporter) (label : String)
+    (records : Array TelemetryRecord) (role : Http.Telemetry.DestinationRole) :
+    IO (Option Nat) := do
+  for kind in lifecycleKindsOrder do
+    reporter.checkEq s!"{label}: exactly one {kind}" 1 (countKind records kind)
+  let lifecycle := lifecycleRecords records
+  reporter.checkEq s!"{label}: lifecycle callback order" lifecycleKindsOrder
+    (lifecycle.toList.map (·.kind))
+  let ids := lifecycle.toList.map (·.requestId)
+  match ids with
+  | id :: rest =>
+      reporter.check s!"{label}: lifecycle requestId is nonzero" (id != 0)
+      reporter.check s!"{label}: every lifecycle record has the same requestId"
+        (rest.all (fun other => other == id))
+      reporter.check s!"{label}: every lifecycle record carries the configured destinationRole"
+        (lifecycle.toList.all fun record => record.destinationRole == some role)
+      reporter.check s!"{label}: every lifecycle record carries parent none"
+        (lifecycle.toList.all fun record => record.parent == none)
+      pure (some id)
+  | [] =>
+      reporter.fail s!"{label}: lifecycle records present" "no lifecycle records were recorded"
+      pure none
+
+/-! ## POOL17 -/
+
+private def checkPool17 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    reporter.checkEq "POOL17 default destinationRole is none"
+      (none : Option Http.Telemetry.DestinationRole)
+      ({} : Pooled.Config).destinationRole
+    let fixedRequest := requestFor peer.port "/fixed"
+    let observer := ({} : Pooled.Config).telemetry
+    let hopHeaders ← observer.prepareHop { hop := 0 } fixedRequest
+    reporter.checkEq "POOL17 default prepareHop returns no headers"
+      (#[] : Array Http.Header) hopHeaders
+    let attemptHeaders ← observer.prepareAttempt { hop := 0, attempt := 1 } fixedRequest
+    reporter.checkEq "POOL17 default prepareAttempt returns no headers"
+      (#[] : Array Http.Header) attemptHeaders
+    observer.onClientStart { method := fixedRequest.method, url := fixedRequest.url }
+    observer.onAttempt
+      { hop := 0, attempt := 1, outcome := .response { code := 200 }, bytes := {} }
+    observer.onPayload
+      { hop := 0, attempt := 1, direction := .response, bytes := 5 }
+    observer.onRetry
+      { hop := 0, attempt := 1, delayMs := 0, outcome := .response { code := 200 } }
+    observer.onRedirect { hop := 0, status := { code := 200 }, kind := .notFollowed }
+    observer.onClientComplete
+      { method := fixedRequest.method, url := fixedRequest.url,
+        outcome := .response { code := 200 }, retries := 0, redirects := 0, bytes := {} }
+    reporter.pass "POOL17 default observer callbacks complete inertly"
+    match ← createPool reporter "POOL17 default pool" executor {} with
+    | none => pure ()
+    | some defaultPool =>
+      match ← createPool reporter "POOL17 explicit control pool" executor
+          { telemetry := {}, destinationRole := none } with
+      | none => closePool reporter "POOL17 default pool" defaultPool
+      | some controlPool => do
+          try
+            match ← runPooled defaultPool (Blob.Transport.buffered fixedRequest) with
+            | .error error =>
+                reporter.fail "POOL17 default pool buffered exchange" (reprStr error)
+            | .ok response => do
+                reporter.checkEq "POOL17 default pool buffered status" 200
+                  response.status.code
+                reporter.checkEq "POOL17 default pool buffered body" "hello"
+                  (textOf response.body)
+            match ← runPooled controlPool (Blob.Transport.buffered fixedRequest) with
+            | .error error =>
+                reporter.fail "POOL17 control pool buffered exchange" (reprStr error)
+            | .ok response => do
+                reporter.checkEq "POOL17 control pool buffered status" 200
+                  response.status.code
+                reporter.checkEq "POOL17 control pool buffered body" "hello"
+                  (textOf response.body)
+          finally
+            closePool reporter "POOL17 default pool" defaultPool
+            closePool reporter "POOL17 control pool" controlPool
+          let events ← stopAndDrainEvents reporter "POOL17 peer drain" peer
+          let accepts := events.filter fun event => event.kind == "ACCEPT"
+          let requests := events.filter fun event => event.kind == "REQUEST"
+          reporter.checkEq "POOL17 peer records two requests" 2 requests.size
+          reporter.check "POOL17 both request paths are /fixed"
+            (requests.size == 2 && requests.toList.all (fun request => request.path == "/fixed"))
+          reporter.check "POOL17 every request binds to a peer accept"
+            (requests.toList.all fun request =>
+              accepts.toList.any fun accept => accept.acceptId == request.acceptId)
+          reporter.check "POOL17 request ordinals are consistent with keep-alive reuse"
+            (accepts.toList.all fun accept =>
+              let ordinals := (requests.toList.filter fun request =>
+                request.acceptId == accept.acceptId).map (·.ordinal)
+              ordinals == (List.range ordinals.length).map (· + 1))
+          reporter.check "POOL17 request paths are byte-equal"
+            (match requests.toList with
+             | [first, second] => first.path == second.path
+             | _ => false)
+
+/-! ## POOL18 -/
+
+private def checkPool18 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    let role? := Http.Telemetry.DestinationRole.of? "storage.read"
+    reporter.check "POOL18 fixture role is some storage.read"
+      (match role? with
+       | some role => role.text == "storage.read"
+       | none => false)
+    match role? with
+    | none => pure ()
+    | some role => do
+        let log ← IO.mkRef (#[] : Array TelemetryRecord)
+        let config : Pooled.Config :=
+          { telemetry := recordingObserver log, destinationRole := some role }
+        withPool reporter "POOL18" executor config fun pool => do
+          let fixedRequest := requestFor peer.port "/fixed"
+          match ← runPooled pool (Blob.Transport.buffered fixedRequest) with
+          | .error error => reporter.fail "POOL18 buffered exchange" (reprStr error)
+          | .ok response => do
+              reporter.checkEq "POOL18 buffered status" 200 response.status.code
+              reporter.checkEq "POOL18 buffered body" "hello" (textOf response.body)
+              let events ← stopAndDrainEvents reporter "POOL18 peer drain" peer
+              let accepts := events.filter fun event => event.kind == "ACCEPT"
+              let requests := events.filter fun event => event.kind == "REQUEST"
+              reporter.checkEq "POOL18 peer records exactly one ACCEPT" 1 accepts.size
+              reporter.checkEq "POOL18 peer records exactly one REQUEST" 1 requests.size
+              match accepts.toList, requests.toList with
+              | [accept], [request] => do
+                  reporter.checkEq "POOL18 request accept id" accept.acceptId
+                    request.acceptId
+                  reporter.checkEq "POOL18 request ordinal" 1 request.ordinal
+                  reporter.checkEq "POOL18 request path" "/fixed" request.path
+              | _, _ => pure ()
+              let records ← log.get
+              match ← checkLifecycle reporter "POOL18" records role with
+              | none => pure ()
+              | some _ =>
+                  let starts := recordsOfKind records "onClientStart"
+                  match starts.toList with
+                  | [start] => do
+                      reporter.checkEq "POOL18 onClientStart method"
+                        (some Http.Method.get) start.method
+                      reporter.checkEq "POOL18 onClientStart url"
+                        (some fixedRequest.url) start.url
+                  | _ => pure ()
+                  let hops := recordsOfKind records "prepareHop"
+                  match hops.toList with
+                  | [hop] => do
+                      reporter.checkEq "POOL18 prepareHop hop" 0 hop.hop
+                      reporter.checkEq "POOL18 prepareHop method"
+                        (some Http.Method.get) hop.method
+                      reporter.checkEq "POOL18 prepareHop url"
+                        (some fixedRequest.url) hop.url
+                      reporter.check "POOL18 prepareHop returns no headers"
+                        hop.headers.isEmpty
+                  | _ => pure ()
+                  let attempts := recordsOfKind records "prepareAttempt"
+                  match attempts.toList with
+                  | [attempt] => do
+                      reporter.checkEq "POOL18 prepareAttempt hop" 0 attempt.hop
+                      reporter.checkEq "POOL18 prepareAttempt attempt" 1 attempt.attempt
+                      reporter.check "POOL18 prepareAttempt returns no headers"
+                        attempt.headers.isEmpty
+                  | _ => pure ()
+                  let outcomes := recordsOfKind records "onAttempt"
+                  let expectedBytes : Http.Telemetry.PayloadBytes :=
+                    { requestBytes := 0, responseBytes := response.body.size }
+                  match outcomes.toList with
+                  | [attempt] => do
+                      reporter.checkEq "POOL18 onAttempt hop" 0 attempt.hop
+                      reporter.checkEq "POOL18 onAttempt attempt" 1 attempt.attempt
+                      reporter.checkEq "POOL18 onAttempt outcome"
+                        (some (.response response.status)) attempt.outcome
+                      reporter.checkEq "POOL18 onAttempt bytes" expectedBytes attempt.bytes
+                  | _ => pure ()
+                  let completes := recordsOfKind records "onClientComplete"
+                  match completes.toList with
+                  | [complete] => do
+                      reporter.checkEq "POOL18 onClientComplete method"
+                        (some Http.Method.get) complete.method
+                      reporter.checkEq "POOL18 onClientComplete url"
+                        (some fixedRequest.url) complete.url
+                      reporter.checkEq "POOL18 onClientComplete outcome"
+                        (some (.response response.status)) complete.outcome
+                      reporter.checkEq "POOL18 onClientComplete retries" 0 complete.retries
+                      reporter.checkEq "POOL18 onClientComplete redirects" 0 complete.redirects
+                      reporter.checkEq "POOL18 onClientComplete bytes" expectedBytes
+                        complete.bytes
+                  | _ => pure ()
+
+/-! ## POOL19 -/
+
+private def checkPool19 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 1
+  withScenario reporter executor executable fun peer => do
+    let role? := Http.Telemetry.DestinationRole.of? "storage.read"
+    reporter.check "POOL19 fixture role is some storage.read"
+      (match role? with
+       | some role => role.text == "storage.read"
+       | none => false)
+    match role? with
+    | none => pure ()
+    | some role => do
+        let log ← IO.mkRef (#[] : Array TelemetryRecord)
+        let config : Pooled.Config :=
+          { telemetry := recordingObserver log, destinationRole := some role }
+        withPool reporter "POOL19" executor config fun pool => do
+          let streamedRequest := requestFor peer.port "/streamed"
+          match ← runPooled pool (Blob.Transport.streaming streamedRequest) with
+          | .error error => reporter.fail "POOL19 open stream" (reprStr error)
+          | .ok stream => do
+              reporter.checkEq "POOL19 head status is 200 before any body pull" 200
+                stream.response.status.code
+              match ← runPooled pool stream.next with
+              | .error error => reporter.fail "POOL19 first next" (reprStr error)
+              | .ok none =>
+                  reporter.fail "POOL19 first next" "expected data piece hello, got end"
+              | .ok (some (.trailers _)) =>
+                  reporter.fail "POOL19 first next" "expected data piece hello, got trailers"
+              | .ok (some (.data bytes)) => do
+                  reporter.checkEq "POOL19 first piece before NEXT is hello" "hello"
+                    (textOf bytes)
+                  writeControlLine peer "NEXT"
+                  match ← drainRemaining reporter "POOL19" pool stream {} with
+                  | .error detail => reporter.fail "POOL19 drain" detail
+                  | .ok remaining => do
+                      let full := remaining.data.foldl (· ++ ·) bytes
+                      reporter.checkEq "POOL19 full body concatenation is hello-world"
+                        "hello world" (textOf full)
+                      reporter.checkEq "POOL19 exactly one trailer section" 1
+                        remaining.trailers.size
+                      let trailerFields := remaining.trailers.toList.flatMap (·.toList)
+                      reporter.checkEq "POOL19 trailer fields are exactly X-Trailer=yes"
+                        [({ name := "X-Trailer", value := "yes" } : TrailerPair)]
+                        trailerFields
+                      reporter.check
+                        "POOL19 trailer section arrives after remaining data"
+                        (match remaining.tags.back? with
+                         | some tag => tag == "trailers:X-Trailer=yes"
+                         | none => false)
+                      let beforeClose ← log.get
+                      let lifecycleBefore := lifecycleRecords beforeClose
+                      runPooled pool stream.close
+                      let afterClose ← log.get
+                      let lifecycleAfter := lifecycleRecords afterClose
+                      reporter.checkEq "POOL19 close adds no lifecycle callbacks"
+                        lifecycleBefore.size lifecycleAfter.size
+                      runPooled pool stream.close
+                      let afterSecondClose ← log.get
+                      reporter.checkEq "POOL19 repeated close adds no lifecycle callbacks"
+                        lifecycleAfter.size (lifecycleRecords afterSecondClose).size
+                      let events ← stopAndDrainEvents reporter "POOL19 peer drain" peer
+                      let accepts := events.filter fun event => event.kind == "ACCEPT"
+                      let requests := events.filter fun event => event.kind == "REQUEST"
+                      reporter.checkEq "POOL19 peer records exactly one ACCEPT" 1 accepts.size
+                      reporter.checkEq "POOL19 peer records exactly one REQUEST" 1
+                        requests.size
+                      match accepts.toList, requests.toList with
+                      | [accept], [request] => do
+                          reporter.checkEq "POOL19 request accept id" accept.acceptId
+                            request.acceptId
+                          reporter.checkEq "POOL19 request ordinal" 1 request.ordinal
+                          reporter.checkEq "POOL19 request path" "/streamed" request.path
+                      | _, _ => pure ()
+                      let records := afterSecondClose
+                      match ← checkLifecycle reporter "POOL19" records role with
+                      | none => pure ()
+                      | some _ =>
+                          let hops := recordsOfKind records "prepareHop"
+                          match hops.toList with
+                          | [hop] => do
+                              reporter.checkEq "POOL19 prepareHop hop" 0 hop.hop
+                              reporter.check "POOL19 prepareHop returns no headers"
+                                hop.headers.isEmpty
+                          | _ => pure ()
+                          let prepAttempts := recordsOfKind records "prepareAttempt"
+                          match prepAttempts.toList with
+                          | [attempt] => do
+                              reporter.checkEq "POOL19 prepareAttempt hop" 0 attempt.hop
+                              reporter.checkEq "POOL19 prepareAttempt attempt" 1
+                                attempt.attempt
+                              reporter.check "POOL19 prepareAttempt returns no headers"
+                                attempt.headers.isEmpty
+                          | _ => pure ()
+                          let attempts := recordsOfKind records "onAttempt"
+                          match attempts.toList with
+                          | [attempt] => do
+                              reporter.checkEq "POOL19 onAttempt hop" 0 attempt.hop
+                              reporter.checkEq "POOL19 onAttempt attempt" 1 attempt.attempt
+                              reporter.checkEq "POOL19 onAttempt outcome"
+                                (some (.response stream.response.status)) attempt.outcome
+                          | _ => pure ()
+                          let payloads := recordsOfKind records "onPayload"
+                          let payloadTotal :=
+                            payloads.toList.foldl (fun total record =>
+                              total + record.payloadBytes) 0
+                          let completes := recordsOfKind records "onClientComplete"
+                          match completes.toList with
+                          | [complete] => do
+                              reporter.checkEq "POOL19 onClientComplete outcome"
+                                (some (.response stream.response.status)) complete.outcome
+                              reporter.checkEq "POOL19 onClientComplete retries" 0
+                                complete.retries
+                              reporter.checkEq "POOL19 onClientComplete redirects" 0
+                                complete.redirects
+                              reporter.checkEq
+                                "POOL19 onClientComplete response bytes equal payload increments"
+                                payloadTotal complete.bytes.responseBytes
+                              reporter.checkEq "POOL19 onClientComplete request bytes are zero"
+                                0 complete.bytes.requestBytes
+                          | _ => pure ()
+
+/-! ## POOL20 -/
+
+private def checkPool20 (reporter : Reporter) (executable : String) : IO Unit := do
+  let executor ← freshExecutor 2
+  withScenario reporter executor executable fun peer => do
+    match Http.Telemetry.DestinationRole.of? "storage.read",
+        Http.Telemetry.DestinationRole.of? "storage.write" with
+    | some roleA, some roleB => do
+        reporter.checkEq "POOL20 role fixture A" "storage.read" roleA.text
+        reporter.checkEq "POOL20 role fixture B" "storage.write" roleB.text
+        let logA ← IO.mkRef (#[] : Array TelemetryRecord)
+        let logB ← IO.mkRef (#[] : Array TelemetryRecord)
+        let originPool ← TransportLeanin.Client.OriginPool.new executor liveControls
+        try
+          match ← createPool reporter "POOL20 pool A" executor
+              { pool := some originPool, telemetry := recordingObserver logA,
+                destinationRole := some roleA } with
+          | none => pure ()
+          | some poolA =>
+            match ← createPool reporter "POOL20 pool B" executor
+                { pool := some originPool, telemetry := recordingObserver logB,
+                  destinationRole := some roleB } with
+            | none => closePool reporter "POOL20 pool A" poolA
+            | some poolB => do
+                try
+                  let fixedRequest := requestFor peer.port "/fixed"
+                  match ← runPooled poolA (Blob.Transport.buffered fixedRequest) with
+                  | .error error => reporter.fail "POOL20 pool A buffered exchange" (reprStr error)
+                  | .ok response => do
+                      reporter.checkEq "POOL20 pool A buffered status" 200
+                        response.status.code
+                      reporter.checkEq "POOL20 pool A buffered body" "hello"
+                        (textOf response.body)
+                  match ← runPooled poolB (Blob.Transport.buffered fixedRequest) with
+                  | .error error => reporter.fail "POOL20 pool B buffered exchange" (reprStr error)
+                  | .ok response => do
+                      reporter.checkEq "POOL20 pool B buffered status" 200
+                        response.status.code
+                      reporter.checkEq "POOL20 pool B buffered body" "hello"
+                        (textOf response.body)
+                  match ← Pooled.close poolA with
+                  | none => reporter.pass "POOL20 pool A close returns none"
+                  | some error =>
+                      reporter.fail "POOL20 pool A close returns none"
+                        s!"expected none, got some {reprStr error}"
+                  match ← Pooled.close poolB with
+                  | none => reporter.pass "POOL20 pool B close returns none"
+                  | some error =>
+                      reporter.fail "POOL20 pool B close returns none"
+                        s!"expected none, got some {reprStr error}"
+                finally
+                  closePool reporter "POOL20 pool A final close" poolA
+                  closePool reporter "POOL20 pool B final close" poolB
+        finally
+          TransportLeanin.Client.OriginPool.close originPool
+        let events ← stopAndDrainEvents reporter "POOL20 peer drain" peer
+        let accepts := events.filter fun event => event.kind == "ACCEPT"
+        let requests := events.filter fun event => event.kind == "REQUEST"
+        reporter.checkEq "POOL20 peer records exactly one ACCEPT" 1 accepts.size
+        reporter.checkEq "POOL20 peer records two requests" 2 requests.size
+        match accepts.toList, requests.toList with
+        | [accept], [first, second] => do
+            reporter.checkEq "POOL20 first request accept id" accept.acceptId first.acceptId
+            reporter.checkEq "POOL20 first request ordinal" 1 first.ordinal
+            reporter.checkEq "POOL20 first request path" "/fixed" first.path
+            reporter.checkEq "POOL20 second request accept id" accept.acceptId second.acceptId
+            reporter.checkEq "POOL20 second request ordinal" 2 second.ordinal
+            reporter.checkEq "POOL20 second request path" "/fixed" second.path
+        | _, _ => pure ()
+        let recordsA ← logA.get
+        let recordsB ← logB.get
+        let idA? ← checkLifecycle reporter "POOL20 pool A" recordsA roleA
+        let idB? ← checkLifecycle reporter "POOL20 pool B" recordsB roleB
+        match idA?, idB? with
+        | some idA, some idB => do
+            reporter.check "POOL20 the two pools use distinct requestIds" (idA != idB)
+            reporter.check "POOL20 pool A log has no pool B role"
+              (recordsA.toList.all fun record => record.destinationRole != some roleB)
+            reporter.check "POOL20 pool B log has no pool A role"
+              (recordsB.toList.all fun record => record.destinationRole != some roleA)
+            reporter.check "POOL20 pool A log contains no pool B requestId"
+              (recordsA.toList.all fun record => record.requestId != idB)
+            reporter.check "POOL20 pool B log contains no pool A requestId"
+              (recordsB.toList.all fun record => record.requestId != idA)
+        | _, _ => pure ()
+    | _, _ =>
+        reporter.fail "POOL20 role fixtures" "DestinationRole.of? refused a fixture role"
+
 /-! ## Entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -1193,6 +1716,10 @@ def run (args : List String) : IO UInt32 := do
   checkPool14 reporter executable
   checkPool15 reporter executable
   checkPool16 reporter executable
+  checkPool17 reporter executable
+  checkPool18 reporter executable
+  checkPool19 reporter executable
+  checkPool20 reporter executable
   let failures ← reporter.failures.get
   let total ← reporter.total.get
   if failures == 0 then

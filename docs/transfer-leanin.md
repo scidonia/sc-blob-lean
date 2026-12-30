@@ -6,10 +6,13 @@ helpers over LeanIn's asynchronous filesystem surface (`LeanIn.FS.File` and
 the root package's `Blob.Transfer` failure and options model and add no transport, pool, clock,
 thread, or orchestration of their own; the `Download` submodule adds parallel ranged download over
 the pooled LeanIn transport (whose default `Pooled.Config.protocol` preference is `.http1`,
-`Pooled.Config.retainBody` defaults to `false`, and `Pooled.Config.coalesceChunkSize` defaults to
-`none`, disabled), and the `Upload` submodule adds the file-backed upload route over the same
-transport. Uploads are buffered, so `retainBody` and `coalesceChunkSize` affect download range
-streaming only.
+`Pooled.Config.retainBody` defaults to `false`, `Pooled.Config.coalesceChunkSize` defaults to
+`none`, disabled, and `Pooled.Config.telemetry`/`Pooled.Config.destinationRole` default to the
+inert `{}`/`none`), and the `Upload` submodule adds the file-backed upload route over the same
+transport. The `Async.Config` surface carries the same `telemetry` and `destinationRole` defaults,
+and the pooled and async LeanIn transport routes accept a telemetry observer and optional
+destination role as described in "Transport telemetry and destination role" below. Uploads are
+buffered, so `retainBody` and `coalesceChunkSize` affect download range streaming only.
 
 ## Import and namespace
 
@@ -40,6 +43,43 @@ checks.
 every Common helper keeps `LeanIn.Task.EAsync` semantics. No Common helper creates a pool,
 thread, clock, or hidden buffer. `LeanIn.FS.File` stays the opaque handle; these helpers add no
 constructor or eliminator over it.
+
+## Transport telemetry and destination role
+
+`Blob.Transport.Leanin.Pooled.Config` and `Blob.Transport.Leanin.Async.Config` each add two
+configuration fields:
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `telemetry` | `Http.Telemetry.Observer` | `{}` | Observer forwarded unchanged into `TransportLeanin.Client.Config.telemetry`. The default `{}` is inert: no observer callback has an effect, no telemetry headers are prepared or injected, and concurrent requests carry no telemetry headers or telemetry effects, leaving request bytes, responses, and connection identity unchanged. |
+| `destinationRole` | `Option Http.Telemetry.DestinationRole` | `none` | Optional bounded logical destination role configured once on the transport. The default `none` carries no role. The configured value is forwarded as the trailing `CallOptions.destinationRole` on every `Client.run` and `Client.openStream` call the route makes. |
+
+`Pooled.create` and `Async.create` copy `telemetry` into the `TransportLeanin.Client.Config`
+literal they build; the rest of the client configuration is unchanged. The `destinationRole` is
+config-level only: no per-call public parameter is added, and every pooled or async buffered and
+streaming call passes the configured value in `CallOptions` while leaving `parent` and
+`requestId?` unset. The role is carried on telemetry records only — the client start, hop, attempt,
+and completion records (`onClientStart`, `prepareHop`, `prepareAttempt`, `onAttempt`, and
+`onClientComplete`) — and does not alter pool keys or connection sharing: two pooled or async
+clients with differing telemetry observers or destination roles still share one `OriginPool`
+connection. Telemetry is likewise excluded from pool keys and endpoint configuration.
+
+Ambient typed `Task.Local` parent contexts installed around a call are captured upstream by the
+pinned client's parent resolution on the async route, which runs each call on the caller's lane,
+so an `Async.withLocal` context surrounding the call is reported as the record's `parent` (explicit
+upstream parent, if any, still takes precedence over ambient, which takes precedence over `none`;
+the Blob layer passes no explicit parent). The pooled route's blocking bridge does not propagate
+the caller's `Task.Local` context, so the parent stays `none` on pooled calls.
+
+Streaming telemetry completion is finalized truthfully. A stream that drains to terminal end is
+finalized once through `StreamHandle.await` on its owner lane before `next` returns `none`, so the
+observer receives `onAttempt` and the terminal `.response status` `onClientComplete` record; a
+repeated `next` after finalization returns `none` without re-awaiting. Closing a stream before it
+drains cancels the handle and emits `.failure .cancelled`.
+
+`BlobTransportStd` and the legacy direct `LeaninM` routes (`TransportLeanin.openExchange` and
+`TransportLeanin.openStream`) remain untelemetried and unchanged; the new fields and forwarding
+exist only on the pooled and async client-backed routes.
 
 ## Helpers
 
@@ -159,7 +199,9 @@ The download suite runs through `nix develop path:$PWD -c tests/transfer-leanin-
 and is part of the repository gate. See `docs/transfer-leanin-download.md` for the API,
 preconditions, and checks.
 
-Common supplies only the shared positional-file primitives the transfer modules build on.
+Common supplies only the shared positional-file primitives the transfer modules build on. See
+"Transport telemetry and destination role" above for the `Pooled.Config`/`Async.Config` telemetry
+and destination-role surface.
 
 See `packages/transfer-leanin/README.md` for the package overview, `docs/transfer-plan.md` for the
 runtime-free planning and shared type surface, and `docs/transfer-leanin-download.md` and

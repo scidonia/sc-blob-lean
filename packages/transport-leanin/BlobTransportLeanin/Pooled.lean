@@ -22,10 +22,21 @@
   `StreamOptions.coalesceChunkSize := Pooled.Config.coalesceChunkSize`. With the default
   `retainBody := false` the stream is non-retaining: the response head arrives before any body
   piece, `next` yields non-empty data pieces and trailer sections in wire order and `none` at
-  completion, and `close` cancels the handle on the opening worker lane, which closes an
-  abandoned carrier and lets a
-  normally drained stream return its carrier to its pool for reuse. With `retainBody := true` the
-  engine retains the response body, and the configured stream bound bounds the retained body.
+  completion; a `none` completion finalizes the drained stream once with `StreamHandle.await` on
+  the opening worker lane (emitting `onAttempt` and the terminal response on `onClientComplete`
+  when telemetry is configured), while `close` before drain cancels the handle on the opening
+  worker lane, which closes an abandoned carrier and lets a normally drained stream return its
+  carrier to its pool for reuse. With `retainBody := true` the engine retains the response body,
+  and the configured stream bound bounds the retained body.
+
+  `Pooled.Config.telemetry` is forwarded unchanged to `TransportLeanin.Client.Config.telemetry`;
+  its default `{}` is inert, and telemetry is excluded from pool keys and connection sharing.
+  `Pooled.Config.destinationRole` is configured once for the pooled transport and passed as
+  `TransportLeanin.Client.CallOptions.destinationRole` on every `Client.run` and
+  `Client.openStream` call; the role is record-only on telemetry records and is excluded from
+  pool keys and connection sharing. Ambient `Task.Local` parenting is not propagated across the
+  pooled bridge: each worker-lane operation runs under a fresh pinned owner context rather than
+  the caller's `Task.Local`.
 
   The pooled transport honors the caller's `Controls.stop` task returned by the controls factory.
   An already-signalled stop (token set or join cell resolved) is refused typed as `.protocol
@@ -52,6 +63,7 @@ import Http.Client.Config
 import Http.Protocol
 import Http.Session
 import Http.Session.Transport
+import Http.Telemetry
 import Http.Wire.Types
 import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
@@ -191,7 +203,12 @@ streaming uses a separate practical counting cap because the non-retaining polic
   treats `none` and `some 0` as disabled and a positive value as enabled. `maxConnections` is the
   per-worker HTTP/1.1 connection limit, `pendingLimit` bounds each worker and destination's pending
   queue, and `drainDeadlineMs` bounds `Pooled.close`'s drain. `pool` is an optional caller-owned shared
-`OriginPool`; its executor and lifetime must match. -/
+`OriginPool`; its executor and lifetime must match. `telemetry` is the observer-agnostic telemetry
+seam forwarded unchanged to `TransportLeanin.Client.Config.telemetry` (default `{}` is inert;
+excluded from pool keys and sharing), and `destinationRole` is the optional bounded logical
+destination role passed as `TransportLeanin.Client.CallOptions.destinationRole` on every
+`Client.run` and `Client.openStream` call (default `none`; carried on telemetry records only;
+excluded from pool keys and sharing). -/
 structure Config where
   /-- Protocol preference consulted by the client. Defaults to HTTP/1.1. -/
   protocol : Http.Protocol.Preference := .http1
@@ -223,6 +240,17 @@ structure Config where
   drainDeadlineMs : Nat := 5000
   /-- Optional shared origin pool owned by the caller. -/
   pool : Option TransportLeanin.Client.OriginPool := none
+  /-- Observer-agnostic telemetry seam forwarded unchanged to `TransportLeanin.Client.Config
+  .telemetry`. The default `{}` is inert: no callback has an effect, no telemetry headers are
+  prepared or injected, and request bytes, responses, and connection identity are unchanged.
+  Telemetry is excluded from pool keys and connection sharing. -/
+  telemetry : Http.Telemetry.Observer := {}
+  /-- Optional bounded logical destination role, configured once for the pooled transport and
+  passed on every `Client.run` and `Client.openStream` call as
+  `TransportLeanin.Client.CallOptions.destinationRole`. The default `none` carries no role. The
+  role is carried on telemetry records only and is excluded from pool keys and connection
+  sharing. -/
+  destinationRole : Option Http.Telemetry.DestinationRole := none
 
 end Pooled
 
@@ -261,8 +289,10 @@ namespace Pooled
 /-- Build a pooled multi-worker transport over `executor`. The client configuration sends one
 request (no retry and no redirect following), carries no profile or signer, and passes the
 configured protocol preference, connection/TLS/wire settings, body bound, pool limit, pending
-limit, drain deadline, and optional shared origin pool. No carrier is started; the caller runs
-its executor's carriers and keeps them running until after `Pooled.close`. -/
+limit, drain deadline, optional shared origin pool, telemetry observer, and destination role
+(the latter passed as the trailing `CallOptions.destinationRole` on every `Client.run` and
+`Client.openStream` call). No carrier is started; the caller runs its executor's carriers and
+keeps them running until after `Pooled.close`. -/
 def create {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
     (config : Pooled.Config) (controls : IO TransportLeanin.Controls) :
     IO (Except TransportLeanin.Client.Error Pooled) := do
@@ -283,7 +313,8 @@ def create {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
     profile := none
     signer := none
     now := pure 0
-    pool := config.pool }
+    pool := config.pool
+    telemetry := config.telemetry }
   match ← TransportLeanin.Client.Client.new executor clientConfig controls with
   | .error error => pure (.error error)
   | .ok client =>
@@ -505,7 +536,8 @@ a stop that fires after the handle exists cancels it on its owner lane and repor
 or non-head event the handle is cancelled best-effort. -/
 private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
     (client : TransportLeanin.Client.Client) (request : Http.Request)
-    (stop : LeanIn.Task.Task Unit) (retainBody : Bool) (coalesceChunkSize : Option Nat) :
+    (stop : LeanIn.Task.Task Unit) (retainBody : Bool) (coalesceChunkSize : Option Nat)
+    (destinationRole : Option Http.Telemetry.DestinationRole) :
     LeanIn.Task.Async
       (Except TransportError
         (TransportLeanin.Client.StreamHandle × Http.StreamResponse)) := do
@@ -517,7 +549,8 @@ private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker 
         maxBodyBytes := some streamingBodyBound
         retainBody := retainBody
         coalesceChunkSize := coalesceChunkSize }
-    match ← TransportLeanin.Client.Client.openStream client request .streaming options with
+    match ← TransportLeanin.Client.Client.openStream client request .streaming options
+        { destinationRole := destinationRole } with
     | .error failure => pure (.error (streamPolicyErrorOf failure))
     | .ok handle =>
         if ← LeanIn.Task.Async.ofIO (stopTaskFired stop) then do
@@ -562,7 +595,8 @@ private def bufferedPooled (pooled : Pooled) (request : Http.Request) :
                 if ← LeanIn.Task.Async.ofIO (stopTaskFired controls.stop) then
                   pure (.error (.protocol .cancelled))
                 else
-                  match ← TransportLeanin.Client.Client.run impl.client request with
+                  match ← TransportLeanin.Client.Client.run impl.client request
+                      { destinationRole := impl.config.destinationRole } with
                   | .error failure => pure (.error (sessionFailureOf failure))
                   | .ok response => pure (.ok response)
               match ← runLaneIO e worker action with
@@ -574,9 +608,13 @@ private def bufferedPooled (pooled : Pooled) (request : Http.Request) :
 /-- Pull the next stream event on the handle's opening worker lane and map it onto the seam's
 stream piece vocabulary, racing the call against the exchange's caller stop task. `.end` and
 `none` both complete the stream; a repeated head or an unexpected message payload is a bounded
-failed exchange. -/
+failed exchange. A terminal end finalizes the stream once with `StreamHandle.await` on the same
+owner lane before returning `none`; an await failure is mapped through
+`streamPolicyErrorOf`. Once finalized, a repeated pull returns `none` without consulting the
+handle again. -/
 private def streamNext (impl : PooledImpl) (worker : Nat)
-    (handle : TransportLeanin.Client.StreamHandle) (stop : LeanIn.Task.Task Unit) :
+    (handle : TransportLeanin.Client.StreamHandle) (stop : LeanIn.Task.Task Unit)
+    (finalized : IO.Ref Bool) :
     IO (Except TransportError (Option Http.StreamPiece)) := do
   match ← closedRefusal? impl with
   | some error => pure (.error error)
@@ -588,14 +626,29 @@ private def streamNext (impl : PooledImpl) (worker : Nat)
           else do
             let action :
                 LeanIn.Task.Async (Except TransportError (Option Http.StreamPiece)) := do
-              if ← LeanIn.Task.Async.ofIO (stopTaskFired stop) then do
+              if ← LeanIn.Task.Async.ofIO (finalized.get) then
+                pure (.ok none)
+              else if ← LeanIn.Task.Async.ofIO (stopTaskFired stop) then do
                 cancelHandleOnOwner e worker handle
                 pure (.error (.protocol .cancelled))
               else
+                let finish :
+                    LeanIn.Task.Async (Except TransportError (Option Http.StreamPiece)) := do
+                  match ← TransportLeanin.Client.StreamHandle.await handle with
+                  | .error failure =>
+                      let _ ← LeanIn.Task.Async.ofIO (finalized.set true)
+                      pure (.error (streamPolicyErrorOf failure))
+                  | .ok _ =>
+                      let _ ← LeanIn.Task.Async.ofIO (finalized.set true)
+                      pure (.ok none)
                 match ← nextWithStop e worker stop handle with
                 | .error error => pure (.error error)
-                | .ok none => pure (.ok none)
-                | .ok (some event) => pure (streamEventPiece event)
+                | .ok none => finish
+                | .ok (some event) =>
+                    match streamEventPiece event with
+                    | .error error => pure (.error error)
+                    | .ok none => finish
+                    | .ok (some piece) => pure (.ok (some piece))
             match ← runLaneIO e worker action with
             | .error _ =>
                 pure (.error
@@ -643,15 +696,17 @@ private def streamingPooled (pooled : Pooled) (request : Http.Request) :
               let worker ← chooseWorker impl
               match ← runLaneIO e worker
                   (openStreaming e worker impl.client request controls.stop
-                    impl.config.retainBody impl.config.coalesceChunkSize) with
+                    impl.config.retainBody impl.config.coalesceChunkSize
+                    impl.config.destinationRole) with
               | .error _ =>
                   pure (.error
                     (.failed "the pooled transport worker lane refused or failed the stream open"))
               | .ok (.error error) => pure (.error error)
               | .ok (.ok (handle, response)) =>
+                  let finalized ← IO.mkRef false
                   pure (.ok
                     { response := response
-                      next := fun _ => streamNext impl worker handle controls.stop
+                      next := fun _ => streamNext impl worker handle controls.stop finalized
                       close := fun _ => streamClose impl worker handle })
 
 /-- The pooled capability. `buffered` runs one request through `Client.run` under the configured

@@ -122,12 +122,16 @@ share one failure classification.
 | `pendingLimit : Nat` | `64` | Bounded pending queue length per worker and destination. |
 | `drainDeadlineMs : Nat` | `5000` | Finite drain deadline for `Pooled.close`. |
 | `pool : Option TransportLeanin.Client.OriginPool` | `none` | Optional caller-owned shared origin pool; its executor and lifetime must match. |
+| `telemetry : Http.Telemetry.Observer` | `{}` | Observer forwarded unchanged to `TransportLeanin.Client.Config.telemetry`. The default `{}` is inert: no callback has an effect, no telemetry headers are injected, and request bytes, responses, and connection identity are unchanged. Telemetry is excluded from pool keys and connection sharing. |
+| `destinationRole : Option Http.Telemetry.DestinationRole` | `none` | Optional bounded logical destination role, passed on every pooled `Client.run` and `Client.openStream` call as the trailing `CallOptions.destinationRole`. The default `none` carries no role. The role appears on telemetry records only and is excluded from pool keys and connection sharing. |
 
 `Pooled.create` maps the configuration onto `TransportLeanin.Client.Config` with one request
 attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`), no
-profile or signer, and `now := pure 0`; the blob layer sends one request and the caller applies
-retry or redirect decisions from `Blob.Driver`. `Client.new` validates same-executor and
-closed-pool refusals.
+profile or signer, `now := pure 0`, and `telemetry := config.telemetry`; the blob layer sends one
+request and the caller applies retry or redirect decisions from `Blob.Driver`. Every pooled
+`Client.run` and `Client.openStream` call passes `{ destinationRole := config.destinationRole }`
+as its `CallOptions`, leaving `parent` and `requestId?` unset. `Client.new` validates
+same-executor and closed-pool refusals.
 
 ### Caller-owned carriers and worker lanes
 
@@ -160,7 +164,11 @@ positive value as enabled. Coalescing applies only to HTTP/2 streaming; HTTP/1.1
 buffered `Client.run` responses ignore it. The
 response head arrives before any body piece, `next` yields non-empty data pieces and trailer
 sections in wire order and `none` at completion, and `close` cancels the open `StreamHandle` on
-its opening worker lane idempotently. Abandoning a partially read stream closes its carrier; a
+its opening worker lane idempotently. A stream that reaches terminal end is finalized once with
+`StreamHandle.await` on its opening worker lane before `next` returns `none`, so an observer
+receives `onAttempt` and the terminal `.response status` `onClientComplete`; a repeated `next`
+after that returns `none` without awaiting again. `close` before the stream drains cancels the
+handle with `.failure .cancelled`. Abandoning a partially read stream closes its carrier; a
 normally drained stream returns its carrier to its pool for reuse.
 
 Upstream's non-retaining policy counts delivered body octets against the stream's `maxBodyBytes`
@@ -247,11 +255,17 @@ delivery with the default `retainBody := false`, close-on-abandon and carrier re
 lane spread, shared-`OriginPool` reuse, non-retaining large-body streaming under a small buffered
 bound, explicit HTTP/2 non-retaining streaming attempting the h2c connection with an HTTP/1.1
 control, `Pooled.close`
-idempotence and own-lane `.busy` refusal, buffered over-bound refusal, and the coalescing-config
-rows (`POOL11`–`POOL16`): `Pooled.Config.coalesceChunkSize` defaults to `none` and accepts
-`some 0` and positive values, and configuring coalescing preserves streaming delivery in both
-`retainBody` modes, close-on-abandon, pre-signalled stop refusal, and explicit HTTP/2 error
-semantics on HTTP/1.1. Cleartext HTTP/2 single-range downloads for both retention settings and
+idempotence and own-lane `.busy` refusal, buffered over-bound refusal, the coalescing-config
+rows (`POOL11`–`POOL16`), and the telemetry rows (`POOL17`–`POOL20`) in the 295-check suite: inert
+`{}`/`none` defaults preserve bytes and responses with no callbacks, buffered and streaming
+lifecycles report `onClientStart`, `prepareHop`, `prepareAttempt`, `onAttempt`, and
+`onClientComplete` with one stable nonzero `requestId` and configured `destinationRole`, a
+drained stream emits terminal `onAttempt` and `.response status` completion, and two pooled
+clients with differing observers and destination roles share one `OriginPool` connection.
+`Pooled.Config.coalesceChunkSize` defaults to `none` and accepts `some 0` and positive values,
+and configuring coalescing preserves streaming delivery in both `retainBody` modes,
+close-on-abandon, pre-signalled stop refusal, and explicit HTTP/2 error semantics on HTTP/1.1.
+Cleartext HTTP/2 single-range downloads for both retention settings and
 the actual H2 DATA coalescing on/off observation are covered by the benchmark harness's `h2c`
 lanes (`h2-nonretaining`, `h2-nonretaining-coalesce`, `h2-retaining`), not by this loopback
 suite.
@@ -271,7 +285,7 @@ other LeanIn routes.
 | Entry point | Purpose |
 | --- | --- |
 | `Async` | Opaque async transport; carries the upstream client, worker count, and resolved configuration. No public constructor or eliminator exposes the client or configuration. |
-| `Async.Config` | Connection, bounds, and client configuration (13 fields below). |
+| `Async.Config` | Connection, bounds, and client configuration (15 fields below). |
 | `AsyncM : Type → Type` | `ReaderT Async (LeanIn.Task.EAsync TransportError)`, the async transport effect. |
 | `runAsync : Async → AsyncM α → LeanIn.Task.EAsync TransportError α` | Apply the transport to one `AsyncM` action so a task on a caller lane can await it. |
 | `Async.create {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (config : Async.Config) (controls : IO TransportLeanin.Controls) : IO (Except TransportLeanin.Client.Error Async)` | Builds the client over the caller's executor and controls, or returns the client's typed create error. No carrier is started. |
@@ -300,12 +314,18 @@ defaults as `Pooled.Config`:
 | `pendingLimit : Nat` | `64` | Bounded pending queue length per worker and destination. |
 | `drainDeadlineMs : Nat` | `5000` | Finite drain deadline for `Async.close`. |
 | `pool : Option TransportLeanin.Client.OriginPool` | `none` | Optional caller-owned shared origin pool; its executor and lifetime must match. |
+| `telemetry : Http.Telemetry.Observer` | `{}` | Observer forwarded unchanged to `TransportLeanin.Client.Config.telemetry`. The default `{}` is inert: no callback has an effect, no telemetry headers are injected, and request bytes, responses, and connection identity are unchanged. Telemetry is excluded from pool keys and connection sharing. |
+| `destinationRole : Option Http.Telemetry.DestinationRole` | `none` | Optional bounded logical destination role, passed on every async `Client.run` and `Client.openStream` call as the trailing `CallOptions.destinationRole`. The default `none` carries no role. The role appears on telemetry records only and is excluded from pool keys and connection sharing. |
 
 `Async.create` maps the configuration onto `TransportLeanin.Client.Config` with one request
 attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`), no
-profile or signer, `now := pure 0`, the configured connection/TLS/wire settings, body bound,
-connection limit, pending limit, drain deadline, and optional shared origin pool unchanged, then
-builds the client with `TransportLeanin.Client.new` over the caller's executor and controls.
+profile or signer, `now := pure 0`, `telemetry := config.telemetry`, the configured
+connection/TLS/wire settings, body bound, connection limit, pending limit, drain deadline, and
+optional shared origin pool, then builds the client with `TransportLeanin.Client.new` over the
+caller's executor and controls. Every async `Client.run` and `Client.openStream` call passes
+`{ destinationRole := config.destinationRole }` as its `CallOptions`, leaving `parent` and
+`requestId?` unset so the upstream client captures any ambient typed `Task.Local` parent on the
+caller lane.
 
 ### Caller-owned carriers and owner lanes
 
@@ -344,11 +364,14 @@ pulls the response head before returning `Blob.Stream AsyncM`; a head-pull failu
 first event cancels the handle best-effort on the same lane without replacing the typed failure.
 `next` calls the owner-checked `StreamHandle.next?` and yields non-empty data pieces and trailer
 sections in wire order and `none` at completion; a repeated head or an unexpected message payload
-is a bounded `.failed` exchange. `close` calls the owner-checked `StreamHandle.cancel` on the
-opening lane. A wrong-lane `next` returns a typed `.failed` refusal (`the stream operation ran on
-a different worker lane than its owner`); a wrong-lane `close` raises the mapped failure through
-the effect error channel, which is the seam's only close failure channel, and does not close the
-handle.
+is a bounded `.failed` exchange. A stream that reaches terminal end is finalized once with
+`StreamHandle.await` on its owner lane before `next` returns `none`, so an observer receives
+`onAttempt` and the terminal `.response status` `onClientComplete`; a repeated `next` after that
+returns `none` without awaiting again. `close` calls the owner-checked `StreamHandle.cancel` on
+the opening lane; a close before the stream drains cancels with `.failure .cancelled`. A
+wrong-lane `next` returns a typed `.failed` refusal (`the stream operation ran on a different
+worker lane than its owner`); a wrong-lane `close` raises the mapped failure through the effect
+error channel, which is the seam's only close failure channel, and does not close the handle.
 
 Unlike the pooled route, the async route performs no `Controls.stop` checking or racing of its
 own: `controls` is passed once to `Client.new`, and `buffered`, `streaming`, `next`, and `close`
@@ -419,9 +442,9 @@ nix develop path:$PWD -c tests/transport-leanin-async/run.sh
 
 That suite runs in the repository gate (`tests/gate/run.sh`) and prints one `PASS` or `FAIL` line
 per assertion, exiting nonzero on any mismatch; `tests/transport-leanin-async/AsyncContract.contract.md`
-and `tests/transport-leanin-async/AsyncContract.lean` record the `ASYNC1`–`ASYNC10` loopback
-coverage (282 checks passed: the 215 existing checks plus 67 `ASYNC10` checks). The peers bind
-only `127.0.0.1` on an ephemeral port; no case resolves a name or contacts the public network.
+and `tests/transport-leanin-async/AsyncContract.lean` record the `ASYNC1`–`ASYNC14` loopback
+coverage (427 checks passed). The peers bind only `127.0.0.1` on an ephemeral port; no case
+resolves a name or contacts the public network.
 `ASYNC1` covers same-lane buffered and streaming with the response head before body; `ASYNC2` two
 concurrent HTTP/1.1 connections on one lane; `ASYNC3` per-lane h2c connection and two-stream
 multiplexing; `ASYNC4` a large non-retaining stream under a small buffered bound and keep-alive
@@ -434,7 +457,11 @@ one caller Executor with two worker lanes/carriers running Blob buffered and str
 through the async route and a REST `POST /rest` through `TransportLeanin.Client` on the same
 executor, with parsed peer `REQUEST`/`REST` records and response JSON, carrier TID membership
 with a foreign-thread control, unchanged carrier list and running state, and clean unpinned
-closes.
+closes; `ASYNC11` the inert `{}`/`none` default control; `ASYNC12` buffered lifecycle callbacks
+with stable nonzero `requestId` and configured `destinationRole`; `ASYNC13` streaming lifecycle
+callbacks including terminal `onAttempt` and `.response 200` `onClientComplete` after drain; and
+`ASYNC14` ambient typed `Task.Local` parenting reported on every start/hop/attempt/complete
+record.
 
 ## Limits
 
@@ -445,6 +472,14 @@ closes.
   `Pooled.Config.coalesceChunkSize` and `Async.Config.coalesceChunkSize` apply only to HTTP/2
   streaming responses and are ignored on HTTP/1.1 and buffered responses. Proxies and
   compression negotiation are out of scope.
+- Telemetry on the pooled and async routes is passed to the pinned `TransportLeanin.Client`; the
+  default `telemetry := {}` and `destinationRole := none` are inert (no headers, callbacks, or
+  header effects), the role is carried on telemetry records only (start/hop/attempt/complete) and
+  does not affect pool keys or connection sharing, and differing observers or roles still share
+  an `OriginPool` connection. Ambient typed `Task.Local` parents are captured upstream on async
+  caller-lane calls; the pooled blocking bridge does not propagate a caller `Task.Local`, so the
+  parent stays `none` there. `BlobTransportStd` and the legacy direct `LeaninM`
+  `openExchange`/`openStream` routes remain untelemetried.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
 - On the one-shot `LeaninM` route, `Blob.Stream.close` closes the early exchange handle and awaits
