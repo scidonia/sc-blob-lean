@@ -30,85 +30,125 @@ client-backed Blob transport):
 - Reproducible transfer benchmark harness (loopback default, opt-in GCS lane with recorded live
   Std/LeanIn rows).
 
-## Work DAG: pin sc-http-lean v0.34.2 and LeanIn v0.35.0 for v0.9.0
+## Work DAG: sc-http-lean v0.36.0 pin, telemetry passthrough, and Blob telemetry seam
 
-A second pin step, N1, moves the stack to sc-http-lean v0.34.2 (tag object `38defa33`, commit
-`705c54b8`) and LeanIn v0.35.0 (commit `919801f4`) with no public API or behavior change from
-v0.34.1, matching leanin-fuse v0.6.2 for the v0.9.0 release.
+This milestone moves the stack to sc-http-lean v0.36.0 (tag object `2b4cad14`, commit
+`fa1034d2`), LeanIn v0.36.0 (commit `02b5feb5`), and sc_tls v0.9.0 (commit `d6496a88`). It
+adopts the upstream telemetry seam in two steps:
 
-Upstream sc-http-lean v0.34.1 pins and validates LeanIn v0.34.2 (#332 IoSource cross-carrier
-wake) with sc_tls v0.9.0 unchanged and the v0.34.0 feature surface (#255 H2 receive-window
-scaling, #256 incremental retaining maxBodyBytes, #257 async embedding helpers, #258 typed
-stream protocol errors, #259 HTTPS H2 contracts). This milestone updates every materialized
-manifest and Lake pin, including the new `tests/transport-leanin-async` manifest added with the
-async Blob transport, and extends the manifest-pin contract to cover it.
+- **P1** pins all 24 manifests and the manifest-pin contract to the v0.36.0 stack.
+- **A1** adds the telemetry passthrough to `BlobTransportLeanin.Pooled.Config` and
+  `Async.Config`: `telemetry : Http.Telemetry.Observer := {}` forwarded into
+  `TransportLeanin.Client.Config`, and `destinationRole : Option Http.Telemetry.DestinationRole`
+  forwarded into every `TransportLeanin.Client.CallOptions`. Ambient `Task.Local` parenting is
+  the upstream capture path; `TransportStd` and legacy direct `openExchange`/`openStream` routes
+  stay untelemetried.
+- **B1** adds a separate `Blob.Telemetry` observer seam in the root package (runtime-agnostic,
+  inert by default) and emits transfer-level observations from the LeanIn pooled and async
+  download and upload paths: transfer start/complete, per-range/part attempts, retries, payload
+  bytes, protocol, and failure class. Transfer observations parent the HTTP attempts.
 
-Kickoff parameters: collector `dag/v09-pin` from
-`c8cb24c` (dag/async-client tip after L1/L2); merge method `merge`; default delivery `branch`; CI
-policy `advisory`; default profile `Standard`, workflow `build-first`; repository gate
+Kickoff parameters: collector `dag/v010-telemetry` from
+`f7644c6` (main, v0.9.0); merge method `merge`; default delivery `branch`; CI policy
+`advisory`; default profile `Standard`, workflow `build-first`; repository gate
 `nix develop path:$PWD -c tests/gate/run.sh`. No pull request to `main` is authorized up front.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/v09-pin",
-  "base": "c8cb24c",
+  "collector": "dag/v010-telemetry",
+  "base": "f7644c6",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop path:$PWD -c tests/gate/run.sh",
   "items": [
     {
-      "id": "M1",
-      "title": "Pin sc-http-lean v0.34.1 and LeanIn v0.34.2",
-      "outcome": "Every materialized manifest (24 manifests, including tests/transport-leanin-async/lake-manifest.json) and declaring lakefile pins sc-http-lean v0.34.1 (tag object 996d98ba, commit f461ebf7), LeanIn v0.34.2 (commit 10af664b), and sc_tls v0.9.0 (commit d6496a88); tests/transport/ManifestPins.lean and pin-contract cover all 24 manifests; manifest-pins contract and full repository gate are green.",
+      "id": "P1",
+      "title": "Pin sc-http-lean v0.36.0 and LeanIn v0.36.0",
+      "outcome": "Every materialized manifest (24 manifests) and declaring lakefile pins sc-http-lean v0.36.0 (tag object 2b4cad14, commit fa1034d2), LeanIn v0.36.0 (commit 02b5feb5), and sc_tls v0.9.0 (commit d6496a88); tests/transport/ManifestPins.lean and pin-contract cover all 24 manifests; manifest-pins contract and full repository gate are green; package and release docs state the current pins.",
       "dependsOn": [],
       "ownedPaths": [
         "lakefile.lean",
         "lake-manifest.json",
         "packages/",
         "tests/",
-        "examples/"
+        "examples/",
+        "docs/",
+        "README.md",
+        "AGENTS.md",
+        "SPIKE.md"
       ],
-      "overlap": "advisory",
-      "overlapNote": "Pin manifests and tests; single item.",
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "P1 owns every manifest/lakefile under packages/ and tests/, which prefix-overlaps A1 and B1; landing order P1 then A1 then B1 is required by consumption edges anyway.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/m1-pin-v0341",
+      "branch": "wi/p1-pin-v0360",
       "evidence": [
         "tests/transport/manifest-pins.sh",
         "tests/transport/pin-contract.md and tests/transport/ManifestPins.lean",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "build: pin sc-http-lean v0.34.1 and LeanIn v0.34.2"
+      "commit": "build: pin sc-http-lean v0.36.0 and LeanIn v0.36.0"
     },
     {
-      "id": "N1",
-      "title": "Pin sc-http-lean v0.34.2 and LeanIn v0.35.0",
-      "outcome": "Every materialized manifest (24 manifests) and declaring lakefile pins sc-http-lean v0.34.2 (tag object 38defa33, commit 705c54b8), LeanIn v0.35.0 (commit 919801f4), and sc_tls v0.9.0 (commit d6496a88); tests/transport/ManifestPins.lean and pin-contract cover all 24 manifests; manifest-pins contract and full repository gate are green.",
-      "dependsOn": ["M1"],
+      "id": "A1",
+      "title": "Transport telemetry passthrough and destination role",
+      "outcome": "BlobTransportLeanin.Pooled.Config and BlobTransportLeanin.Async.Config carry telemetry : Http.Telemetry.Observer := {} (inert default, excluded from pool keys) and destinationRole : Option Http.Telemetry.DestinationRole := none, forwarding the observer into TransportLeanin.Client.Config and the role into every Client.run/openStream CallOptions. Loopback contracts prove inert defaults, client lifecycle callbacks, stable requestId and ambient Task.Local parent capture, and destinationRole on every record; the role never alters pool sharing.",
+      "dependsOn": ["P1"],
       "ownedPaths": [
-        "lakefile.lean",
-        "lake-manifest.json",
-        "packages/",
-        "tests/",
-        "examples/"
+        "packages/transport-leanin/",
+        "tests/transport-leanin-pooled/",
+        "tests/transport-leanin-async/",
+        "docs/transfer-leanin.md"
       ],
       "overlap": "serialize",
       "order": 2,
-      "overlapNote": "Pin manifests and tests shared with M1, which lands first; pin bumps cannot merge concurrently.",
+      "overlapNote": "Owns packages/transport-leanin and its suites, prefix-overlapping P1's manifest paths and B1's docs; serial landing P1 then A1 then B1.",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
-      "branch": "wi/n1-pin-v0342",
+      "branch": "wi/a1-telemetry-passthrough",
       "evidence": [
-        "tests/transport/manifest-pins.sh",
-        "tests/transport/pin-contract.md and tests/transport/ManifestPins.lean",
+        "tests/transport-leanin-pooled/run.sh",
+        "tests/transport-leanin-async/run.sh",
         "nix develop path:$PWD -c tests/gate/run.sh"
       ],
-      "commit": "build: pin sc-http-lean v0.34.2 and LeanIn v0.35.0"
+      "commit": "transport-leanin: pass telemetry observer and destination role to the client"
+    },
+    {
+      "id": "B1",
+      "title": "Blob telemetry seam and transfer observations",
+      "outcome": "A separate runtime-agnostic Blob.Telemetry observer seam (inert by default, no socket or clock read on the inert path) defines bounded transfer observation types and callbacks for download and upload start, per-range/part attempts, retries, payload bytes, and terminal outcome. Blob.Transfer.Leanin download and upload (pooled and async) accept an observer with inert default and emit those observations on the real loopback paths, with transfer attempts parenting the transport HTTP attempts and the configured destinationRole; existing public signatures stay compatible and the full gate is green.",
+      "dependsOn": ["A1"],
+      "ownedPaths": [
+        "Blob.lean",
+        "Blob/Telemetry.lean",
+        "Blob/Transfer.lean",
+        "Blob/Transfer/",
+        "packages/transfer-leanin/",
+        "tests/transfer-leanin-download/",
+        "tests/transfer-leanin-upload/",
+        "docs/",
+        "README.md"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Owns packages/transfer-leanin and docs, prefix-overlapping P1 and A1; serial landing P1 then A1 then B1.",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/b1-blob-telemetry",
+      "evidence": [
+        "tests/transfer-leanin-download/run.sh",
+        "tests/transfer-leanin-upload/run.sh",
+        "nix develop path:$PWD -c tests/gate/run.sh"
+      ],
+      "commit": "transfer: add Blob.Telemetry seam and transfer observations"
     }
   ]
 }
 ```
+
