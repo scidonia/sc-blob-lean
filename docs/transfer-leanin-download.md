@@ -70,9 +70,13 @@ decoded code and message), and an `.io` failure mapped through `failureOfFs` nam
 def download
     (pooled : Blob.Transport.Leanin.Pooled)
     (env : FileEnv)
-    (request : DownloadRequest) :
+    (request : DownloadRequest)
+    (observer : Blob.Telemetry.Observer := {}) :
     IO (Except DownloadFailure Blob.Transfer.DownloadResult)
 ```
+
+The trailing `observer` defaults to the inert `{}`, so a three-argument call is unchanged; see
+"Transfer telemetry" below.
 
 On success the result is `.ok { bytesWritten := inputLength, rangeCount := plan.ranges.size,
 etag := etag }`:
@@ -81,6 +85,59 @@ etag := etag }`:
 - `rangeCount` is the number of planned ranges (zero for a zero-byte object).
 - `etag` is the `ETag` from the `HEAD` response when `declaredLength` is `none`; it is `none`
   when a length was declared.
+
+## Transfer telemetry
+
+`download` accepts a trailing defaulted `(observer : Blob.Telemetry.Observer := {})`. The seam is
+documented in `docs/transfer-leanin.md`; every record carries only bounded values (numbers, bounded
+constructors, counts, a trace context, and a logical destination role), never a URL, path, object
+key, header, credential, token, or free-form provider text.
+
+When `Blob.Telemetry.Observer.isInert observer` is `true` (the default), `download` allocates no
+trace or byte/range counters, emits no callback, sets no HTTP parent through
+`Pooled.withParent`, and leaves the request sequence, file writes, result, and failures unchanged.
+When the observer is non-inert, `download` reads the configured destination role with
+`Pooled.destinationRole` and allocates one process-wide monotone transfer trace and root span from
+a mutex-protected counter (no clock, socket, or randomness; nonzero lowercase hexadecimal ids) and
+one attempt span per opened range under the same trace id:
+
+- `onTransferStart : TransferStart → IO Unit` fires once at entry, before option validation and
+  length discovery, with `direction := .download`, the root `trace`, and the configured
+  `destinationRole` (the planned total-byte and range counts are not yet known and stay `none`).
+- Per planned range, the range `GET` is opened with `pooled.withParent (some attemptTrace)` so the
+  range's HTTP client lifecycle records a `parent` equal to the attempt span, and the transfer
+  attempt span carries the same trace id as the root. Each opened range produces exactly one
+  `AttemptObservation` through `onAttempt` with `kind := .range index` (zero-based plan index),
+  `attempt := 1`, the planned `offset` and `length`, the bounded `outcome`, `bytes := {
+  responseBytes := received }`, the attempt `trace`, and `destinationRole`. A successful range
+  records `bytes` equal to the range length; a failed or cancelled range records the response
+  bytes received so far and the mapped failure kind. `onAttempt` fires for a range on open,
+  head-validation, stream, write, or cancellation failure, including ranges still active when the
+  transfer fails.
+- Each accepted non-empty response body piece emits a `PayloadObservation` through `onPayload`
+  with `kind := .range index`, `attempt := 1`, `direction := .response`, the piece's byte count,
+  the attempt `trace`, and `destinationRole`. Trailer and empty pieces emit none.
+- `onTransferComplete : TransferComplete → IO Unit` fires once on every exit path after start
+  (including validation, planning, length-discovery, open, write, close, commit, and cancellation
+  failures), with `direction := .download`, the bounded `outcome`, the summed
+  `bytes := { responseBytes := total }`, `rangeCount` of the planned ranges (`0` when validation
+  or length discovery fails before planning succeeds), `retries := 0`, the
+  root `trace`, and `destinationRole`.
+- The length-discovery `HEAD` (when `declaredLength` is `none`) is a transport operation rather
+  than a range attempt; it runs through `pooled.withParent (some rootTrace)` so its HTTP records
+  parent to the transfer root span.
+
+Failure kinds are bounded: `.options` for option refusals, `.plan` for range-plan refusals,
+`.io` for file or extent failures, `.cancelled` for cancellation (including transport
+`.protocol .cancelled`), `.transport` for a range-body stream transport failure, `.service`
+(nullary) for an object service failure, `.object` for other object-route failures (including a
+transport failure while opening a range or a length-discovery `HEAD`). `.other` is part of the
+vocabulary but the current failure mapping produces none. A whole-transfer failure and a `.range`
+failure both map through the same vocabulary; range
+identity stays in the per-range `AttemptObservation` and in the returned `DownloadFailure`.
+
+The pooled download route is the only download route that carries `Blob.Telemetry`; the async
+LeanIn transport route keeps its own transport telemetry, and no async download API exists.
 
 ## Preconditions
 
@@ -299,10 +356,14 @@ nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 ```
 
 `tests/transfer-leanin-download/run.sh` compiles the loopback peer, builds and runs the download
-contract executable, and then runs the DL7 write-count check through
-`tests/transfer-leanin-download/write-count.sh`; it prints one `PASS`/`FAIL` line per check,
-exiting nonzero on a mismatch. It
-covers:
+contract executable (`DownloadContract.lean`, 245 checks), the transfer seam contract executable
+(`SeamContract.lean`, TS1–TS4, 216 checks), and the download telemetry contract executable
+(`DownloadTelemetryContract.lean`, DLT1–DLT5, 1080 checks), and then runs the DL7 write-count check
+through `tests/transfer-leanin-download/write-count.sh`; each executable prints one `PASS`/`FAIL`
+line per check, exiting nonzero on a mismatch. The seam contract (`Seam.contract.md`) checks that
+`Blob.Telemetry` is runtime-agnostic with an inert default, and that `Pooled.withParent` and
+`Pooled.destinationRole` read defaults, forward explicit parents, and carry the configured role
+without changing wire requests. The download contract covers:
 
 - **DL1 — coverage and commit.** A declared-length download over an 11-byte object with `chunkSize
   4` issues exactly the three ranged `GET`s for `(0,3)`, `4-7`, and `8-10` with no `HEAD`, writes
@@ -340,6 +401,23 @@ covers:
   temporary path (a below-threshold piece writes nothing before the range fails), while the
   `good8` control writes the temporary path at least once; `write-count.sh` asserts 0 and at least
   1 respectively.
+
+The download telemetry contract (`DownloadTelemetry.contract.md`) covers:
+
+- **DLT1–DLT5 — transfer telemetry.** DLT1 checks the inert default (no callbacks, byte-identical
+  result and file, and the HTTP observer's `parent` remains `none`). DLT2 checks start/complete
+  ordering, success outcomes and bytes, and failure outcomes and mapped kinds on `good11`/`good8`
+  and a failure mode. DLT3 checks per-range attempts and payload observations on `good11`/`good8`
+  and on a failing range (`dl3-6`: the first range succeeds and a later range fails, giving the
+  terminal failure outcome) with the range attempt and payload byte relations. DLT4 checks that
+  transfer records are bounded and redacted with same-run affirmative marker controls. DLT5 checks
+  the parent chain (attempt span parents the range HTTP client lifecycle, `HEAD` parents to the
+  root) and that the configured `Pooled.Config.destinationRole` reaches both the transfer records
+  and the HTTP lifecycle records when both observers are configured.
+
+DL1–DL6 above and DL7 above are the existing download contract checks; their scenarios remain in
+the suite. See `tests/transfer-leanin-download/Download.contract.md`, `Seam.contract.md`, and
+`DownloadTelemetry.contract.md` for the exact scenario definitions and records.
 
 `tests/transfer-leanin-download/measure-loopback.sh` records paired loopback write-count and
 throughput rows for the LeanIn download route against a loopback RustFS server; see the section

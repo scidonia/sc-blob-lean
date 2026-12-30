@@ -44,6 +44,63 @@ every Common helper keeps `LeanIn.Task.EAsync` semantics. No Common helper creat
 thread, clock, or hidden buffer. `LeanIn.FS.File` stays the opaque handle; these helpers add no
 constructor or eliminator over it.
 
+## Transfer observation seam
+
+`Blob.Telemetry` (module `Blob/Telemetry.lean`, imported from the root `Blob` barrel) is the
+runtime-free transfer observation seam, modeled on `Http.Telemetry` but separate from it. It imports
+only `Http.Telemetry`, depends on no LeanIn, `Std.Async`, transport adapter, or Otel module, and
+reads no clock, socket, or randomness. It reuses `Http.Telemetry.TraceContext`,
+`DestinationRole`, `PayloadBytes`, and `PayloadDirection` and defines the bounded transfer
+vocabulary:
+
+- `Direction`: `.download` or `.upload`.
+- `FailureKind`: `.options`, `.plan`, `.uploadPlan`, `.io`, `.transport`, `.service` (nullary),
+  `.object`, `.cancelled`, or `.other`. A provider service failure carries no free-form code or
+  message; `.service` carries no payload.
+- `Outcome`: `.success` or `.failure (kind : FailureKind)`.
+- `AttemptKind`: `.whole`, `.range (index : Nat)`, or `.part (partNumber : Nat)` (one-based part
+  number).
+- `TransferStart`: `direction`, optional `totalBytes`, `rangeCount`, `partCount`, `trace`, and
+  `destinationRole`.
+- `AttemptObservation`: `kind`, one-based `attempt`, planned `offset` and `length`, `outcome`,
+  `bytes : PayloadBytes`, `trace`, and `destinationRole`.
+- `RetryObservation`: `kind`, failed `attempt`, `nextAttempt`, the failed attempt's `outcome` and
+  `trace`, and `destinationRole`.
+- `PayloadObservation`: `kind`, `attempt`, `direction : PayloadDirection`, positive `bytes`,
+  `trace`, and `destinationRole`.
+- `TransferComplete`: `direction`, `outcome`, `bytes : PayloadBytes`, `rangeCount`, `partCount`,
+  `retries`, `trace`, and `destinationRole`.
+
+Every record holds only numbers, bounded enum constructors, counts, a trace context, and a
+logical destination role. No record contains a URL, signed URL, host, path, object key, header,
+credential, token, or free-form provider text.
+
+`Observer` carries five optional callbacks, each defaulting to `none`: `onTransferStart`,
+`onAttempt`, `onRetry`, `onPayload`, and `onTransferComplete`. `Observer.inert` is `{}` and
+`Observer.isInert` reports whether every callback is absent. Construct a configured observer with
+`{ Blob.Telemetry.Observer.inert with onAttempt := some ... }`. When the observer is inert, the
+transfer path performs no trace allocation, no callback, no counter allocation, and no pooled
+parent copy, and leaves requests, results, file writes, and failures unchanged.
+
+`Blob.Transfer.Leanin.download` and `Blob.Transfer.Leanin.uploadFile` take a trailing defaulted
+`(observer : Blob.Telemetry.Observer := {})`; existing call sites are source-compatible. An
+observed transfer allocates one process-wide monotone trace id and root span when the observer is
+non-inert (no clock, socket, or randomness; formatted as nonzero lowercase hexadecimal), allocates
+one attempt span per attempted range, part, or whole-transfer exchange under the same trace id,
+and parents each HTTP attempt's `TransportLeanin.Client.CallOptions.parent` to its transfer
+attempt span through `Pooled.withParent`. The transfer root span parents transport operations
+that are not attempts (download length-discovery `HEAD`; upload multipart create, complete, and
+abort). `Pooled.destinationRole` supplies the same configured role recorded on transfer
+observations, so the role appears on both transfer and HTTP telemetry records. See
+`docs/transfer-leanin-download.md` and `docs/transfer-leanin-upload.md` for the exact observation
+ordering and per-direction records.
+
+Only the pooled `Blob.Transfer.Leanin` download and upload routes carry `Blob.Telemetry`
+observations. The async LeanIn transport route (`Blob.Transport.Leanin.Async`) keeps its
+`Http.Telemetry` configuration and ambient `Task.Local` capture; there is no async download or
+upload route. `Blob.Transfer.Std`, `BlobTransportStd`, and the legacy direct `LeaninM` routes
+remain untelemetried.
+
 ## Transport telemetry and destination role
 
 `Blob.Transport.Leanin.Pooled.Config` and `Blob.Transport.Leanin.Async.Config` each add two
@@ -57,19 +114,28 @@ configuration fields:
 `Pooled.create` and `Async.create` copy `telemetry` into the `TransportLeanin.Client.Config`
 literal they build; the rest of the client configuration is unchanged. The `destinationRole` is
 config-level only: no per-call public parameter is added, and every pooled or async buffered and
-streaming call passes the configured value in `CallOptions` while leaving `parent` and
-`requestId?` unset. The role is carried on telemetry records only — the client start, hop, attempt,
-and completion records (`onClientStart`, `prepareHop`, `prepareAttempt`, `onAttempt`, and
-`onClientComplete`) — and does not alter pool keys or connection sharing: two pooled or async
-clients with differing telemetry observers or destination roles still share one `OriginPool`
-connection. Telemetry is likewise excluded from pool keys and endpoint configuration.
+streaming call passes the configured value in `CallOptions`. The pooled route also forwards an
+explicit trace parent in `CallOptions.parent`: `Pooled.withParent` returns an immutable copy of a
+`Pooled` value carrying the supplied `Option Http.Telemetry.TraceContext` (sharing the upstream
+client, controls, executor, counters, and configuration; the original value keeps its own parent),
+`none` clears it, and the default is `none`. Every pooled `Client.run` and `Client.openStream`
+call passes `{ parent := impl.parent, destinationRole := config.destinationRole }` and leaves
+`requestId?` unset, while the async route passes `{ destinationRole := config.destinationRole }`
+and leaves `parent` unset. `Pooled.destinationRole` reads the configured role back. The role is
+carried on telemetry records only — the client start, hop, attempt, and completion records
+(`onClientStart`, `prepareHop`, `prepareAttempt`, `onAttempt`, and `onClientComplete`) — and does
+not alter pool keys or connection sharing: two pooled or async clients with differing telemetry
+observers or destination roles still share one `OriginPool` connection. Telemetry is likewise
+excluded from pool keys and endpoint configuration.
 
 Ambient typed `Task.Local` parent contexts installed around a call are captured upstream by the
 pinned client's parent resolution on the async route, which runs each call on the caller's lane,
 so an `Async.withLocal` context surrounding the call is reported as the record's `parent` (explicit
 upstream parent, if any, still takes precedence over ambient, which takes precedence over `none`;
-the Blob layer passes no explicit parent). The pooled route's blocking bridge does not propagate
-the caller's `Task.Local` context, so the parent stays `none` on pooled calls.
+the async Blob layer passes no explicit parent). The pooled route's blocking bridge does not
+propagate the caller's `Task.Local` context, so a pooled call's parent is `none` unless set
+explicitly with `Pooled.withParent`; with the default `parent := none`, pooled HTTP behavior is
+unchanged.
 
 Streaming telemetry completion is finalized truthfully. A stream that drains to terminal end is
 finalized once through `StreamHandle.await` on its owner lane before `next` returns `none`, so the
@@ -138,11 +204,15 @@ nix develop path:$PWD -c tests/transfer-leanin-download/run.sh
 nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
-The download suite runs the loopback format, cancellation, and concurrency contracts together with
-the DL7 `strace` write-count contract (`write-count.sh`: a below-threshold piece writes nothing to
-the temporary file before its range fails, while the control writes it). `tests/transfer-leanin-download/measure-loopback.sh`
-records paired base/fixed loopback HTTP/1.1 and HTTP/2 write-count and throughput rows; the rows and
-their setup limits are recorded in `docs/transfer-leanin-download.md`.
+The download suite runs the loopback download contract (DL1–DL6, 245 checks), the transfer seam
+contract (`SeamContract.lean`, TS1–TS4, 216 checks), the download telemetry contract
+(`DownloadTelemetryContract.lean`, DLT1–DLT5, 1080 checks), and the DL7 `strace` write-count
+contract (`write-count.sh`: a below-threshold piece writes nothing to the temporary file before its
+range fails, while the control writes it). The upload suite runs the upload contract (UP1–UP5,
+144 checks) and the upload telemetry contract (`UploadTelemetryContract.lean`, ULT1–ULT6, 1215
+checks). `tests/transfer-leanin-download/measure-loopback.sh` records paired base/fixed loopback
+HTTP/1.1 and HTTP/2 write-count and throughput rows; the rows and their setup limits are recorded
+in `docs/transfer-leanin-download.md`.
 
 The package-local check runs against a fresh temporary directory, prints one `PASS` or `FAIL` line
 per case, and exits nonzero on a mismatch. It exercises the Common helpers end to end: opening a
@@ -168,7 +238,9 @@ committed file read-only through `openUploadSource`, and mapping cancellation di
   `Failure.part` carrying its `partNumber`, `offset`, `length`, and underlying failure. A single
   `PUT` and create/complete/abort run on the calling unpinned task; multipart part attempts always
   run on `IO.asTask` workers, and every transport operation runs through `runPooled` on a worker
-  lane selected by the `Pooled` adapter. No caller loop or dedicated worker is required.
+  lane selected by the `Pooled` adapter. No caller loop or dedicated worker is required. It takes a
+  trailing defaulted `(observer : Blob.Telemetry.Observer := {})`; see
+  `docs/transfer-leanin-upload.md` for the emitted observations.
 
 The upload suite runs through `nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh` and
 is part of the repository gate. See `docs/transfer-leanin-upload.md` for the API, semantics,
@@ -179,7 +251,8 @@ failure mapping, limitations, and checks.
 `BlobTransferLeanin.Download` is implemented in `packages/transfer-leanin/BlobTransferLeanin/Download.lean`:
 
 - `DownloadRequest`, `DownloadFailure`, and `download` in namespace `Blob.Transfer.Leanin`.
-- `download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)` validates
+- `download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest) (observer :
+  Blob.Telemetry.Observer := {})` validates
   `Blob.Transfer.DownloadOptions`, discovers the object length from `declaredLength` or one signed
   `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range with a signed inclusive
   `Range` `GET` over the pooled LeanIn transport (default protocol preference `.http1`; range
@@ -187,7 +260,7 @@ failure mapping, limitations, and checks.
   range up to an internal 256 KiB threshold and writes them in bounded batches through
   `Common.writeAllAt` (flushing at threshold, range completion, and before commit; a piece of
   256 KiB or more is written directly), and commits the temporary file through
-  `Common.commitRename`.
+  `Common.commitRename`. See `docs/transfer-leanin-download.md` for the emitted observations.
 - Transport operations run through `runPooled` on pooled worker lanes; file actions run on a
   private file executor with the caller's `FileEnv` pool and hooks. Active ranges are capped at
   `min options.concurrency (max 1 (Pooled.workerCount * Pooled.maxConnections))`. It reports
@@ -200,8 +273,9 @@ and is part of the repository gate. See `docs/transfer-leanin-download.md` for t
 preconditions, and checks.
 
 Common supplies only the shared positional-file primitives the transfer modules build on. See
-"Transport telemetry and destination role" above for the `Pooled.Config`/`Async.Config` telemetry
-and destination-role surface.
+"Transfer observation seam" above for `Blob.Telemetry`, and "Transport telemetry and destination
+role" for the `Pooled.Config`/`Async.Config` telemetry, `Pooled.withParent`, and destination-role
+surface.
 
 See `packages/transfer-leanin/README.md` for the package overview, `docs/transfer-plan.md` for the
 runtime-free planning and shared type surface, and `docs/transfer-leanin-download.md` and

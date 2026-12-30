@@ -3,8 +3,8 @@
 
   A `Pooled` value is opaque: it carries an upstream `TransportLeanin.Client.Client`, the caller's
   controls factory, the caller's executor, the worker count and configured per-worker connection
-  limit, a round-robin worker counter, and a closed marker, and exposes no eliminator over the
-  client, executor, or controls factory. A caller
+  limit, a round-robin worker counter, a closed marker, and an optional explicit per-call trace
+  parent, and exposes no eliminator over the client, executor, or controls factory. A caller
   builds it with `Pooled.create` over an executor whose carriers the caller owns and runs, and
   closes it with `Pooled.close`. The caller starts and stops the executor's carriers; the pooled
   transport opens no carrier loop, no timer, and no background task. `Pooled.Config.pool` is an
@@ -34,9 +34,13 @@
   `Pooled.Config.destinationRole` is configured once for the pooled transport and passed as
   `TransportLeanin.Client.CallOptions.destinationRole` on every `Client.run` and
   `Client.openStream` call; the role is record-only on telemetry records and is excluded from
-  pool keys and connection sharing. Ambient `Task.Local` parenting is not propagated across the
-  pooled bridge: each worker-lane operation runs under a fresh pinned owner context rather than
-  the caller's `Task.Local`.
+  pool keys and connection sharing, and `Pooled.destinationRole` reads it back. Ambient
+  `Task.Local` parenting is not propagated across the pooled bridge: each worker-lane operation
+  runs under a fresh pinned owner context rather than the caller's `Task.Local`. An explicit
+  parent set through `Pooled.withParent` is carried as `TransportLeanin.Client.CallOptions.parent`
+  on every `Client.run` and `Client.openStream` call; `Pooled.withParent` returns an immutable
+  copy that shares the client, controls, executor, counters, and configuration, and its default
+  `none` leaves the explicit parent unset.
 
   The pooled transport honors the caller's `Controls.stop` task returned by the controls factory.
   An already-signalled stop (token set or join cell resolved) is refused typed as `.protocol
@@ -263,6 +267,7 @@ private structure PooledImpl where
   config : Pooled.Config
   nextWorker : Std.Mutex Nat
   closed : Std.Mutex Bool
+  parent : Option Http.Telemetry.TraceContext := none
 
 /-- An opaque multi-worker pooled LeanIn transport. Construct it with `Pooled.create`; no public
 constructor or eliminator exposes the upstream client, executor, or configuration. -/
@@ -329,7 +334,8 @@ def create {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
           maxConnections := config.maxConnections
           config := config
           nextWorker := nextWorker
-          closed := closed } })
+          closed := closed
+          parent := none } })
 
 /-- Close the pooled transport. Calls `Client.close` on the calling thread, which must be an
 unpinned task: the client marks itself closing, drains and closes every per-worker backend up to
@@ -352,6 +358,17 @@ def workerCount (pooled : Pooled) : Nat := pooled.impl.workerCount
 
 /-- The configured per-worker HTTP/1.1 connection limit. -/
 def maxConnections (pooled : Pooled) : Nat := pooled.impl.maxConnections
+
+/-- Return an immutable copy of `pooled` that carries `parent` as the explicit trace parent for
+every subsequent buffered `Client.run` and streaming `Client.openStream` call. The copy shares
+the upstream client, controls, executor, counters, and configuration; the original value keeps
+its own parent. Passing `none` clears the explicit parent. -/
+def withParent (pooled : Pooled) (parent : Option Http.Telemetry.TraceContext) : Pooled :=
+  { pooled with impl := { pooled.impl with parent := parent } }
+
+/-- The configured bounded logical destination role, or `none` when unset. -/
+def destinationRole (pooled : Pooled) : Option Http.Telemetry.DestinationRole :=
+  pooled.impl.config.destinationRole
 
 end Pooled
 
@@ -537,6 +554,7 @@ or non-head event the handle is cancelled best-effort. -/
 private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
     (client : TransportLeanin.Client.Client) (request : Http.Request)
     (stop : LeanIn.Task.Task Unit) (retainBody : Bool) (coalesceChunkSize : Option Nat)
+    (parent : Option Http.Telemetry.TraceContext)
     (destinationRole : Option Http.Telemetry.DestinationRole) :
     LeanIn.Task.Async
       (Except TransportError
@@ -550,7 +568,7 @@ private def openStreaming {cap : Nat} (e : LeanIn.Runtime.Executor cap) (worker 
         retainBody := retainBody
         coalesceChunkSize := coalesceChunkSize }
     match ← TransportLeanin.Client.Client.openStream client request .streaming options
-        { destinationRole := destinationRole } with
+        { parent := parent, destinationRole := destinationRole } with
     | .error failure => pure (.error (streamPolicyErrorOf failure))
     | .ok handle =>
         if ← LeanIn.Task.Async.ofIO (stopTaskFired stop) then do
@@ -596,7 +614,8 @@ private def bufferedPooled (pooled : Pooled) (request : Http.Request) :
                   pure (.error (.protocol .cancelled))
                 else
                   match ← TransportLeanin.Client.Client.run impl.client request
-                      { destinationRole := impl.config.destinationRole } with
+                      { parent := impl.parent,
+                        destinationRole := impl.config.destinationRole } with
                   | .error failure => pure (.error (sessionFailureOf failure))
                   | .ok response => pure (.ok response)
               match ← runLaneIO e worker action with
@@ -696,7 +715,7 @@ private def streamingPooled (pooled : Pooled) (request : Http.Request) :
               let worker ← chooseWorker impl
               match ← runLaneIO e worker
                   (openStreaming e worker impl.client request controls.stop
-                    impl.config.retainBody impl.config.coalesceChunkSize
+                    impl.config.retainBody impl.config.coalesceChunkSize impl.parent
                     impl.config.destinationRole) with
               | .error _ =>
                   pure (.error

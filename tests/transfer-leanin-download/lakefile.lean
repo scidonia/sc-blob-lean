@@ -57,3 +57,11 @@ boundary with a fixed destination, printing PASS/FAIL lines and exiting 0 iff ze
 lean_exe «blob-transfer-leanin-download-write-count» where
   root := `WriteCountContract
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The transfer telemetry seam and pooled parent/role contract consumer. -/
+lean_exe «blob-transfer-leanin-seam-check» where
+  root := `SeamContract
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The download telemetry contract consumer. -/
+lean_exe «blob-transfer-leanin-download-telemetry-check» where
+  root := `DownloadTelemetryContract
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

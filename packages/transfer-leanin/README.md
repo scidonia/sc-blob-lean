@@ -5,10 +5,14 @@ The shared file-transfer foundation over LeanIn's asynchronous filesystem surfac
 `Blob.Transfer` failure and options model and add no transport, pool, clock, or orchestration of
 their own; the `Download` submodule adds parallel ranged download over the pooled LeanIn transport
 (whose default protocol preference is HTTP/1.1) and the `Upload` submodule adds the file-backed
-upload route over the same transport. `Pooled.Config` configures the protocol preference, body
-retention, and HTTP/2 DATA coalescing; download range streaming uses `Pooled.Config.retainBody`
-(default `false`) and `Pooled.Config.coalesceChunkSize` (default `none`, disabled), while uploads
-are buffered and unaffected by those options.
+upload route over the same transport. `Pooled.Config` configures the protocol preference
+(`protocol`, default `.http1`), body retention (`retainBody`, default `false`), HTTP/2 DATA
+coalescing (`coalesceChunkSize`, default `none`, disabled), the telemetry observer (`telemetry`,
+default the inert `{}`), and the optional bounded logical destination role (`destinationRole`,
+default `none`). Download range streaming uses `Pooled.Config.retainBody` and
+`Pooled.Config.coalesceChunkSize`, while uploads are buffered and unaffected by those two options.
+Both routes accept a trailing defaulted `Blob.Telemetry.Observer`; the default inert observer
+performs no trace or counter allocation, sets no HTTP parent, and emits no callback.
 
 ## Import
 
@@ -21,11 +25,35 @@ The root module exports `BlobTransferLeanin/Common.lean`. Download is implemente
 `BlobTransferLeanin.Download` and Upload in `BlobTransferLeanin.Upload`; consumers import each
 submodule directly because this root does not re-export them.
 
+## Transfer telemetry
+
+`Blob.Telemetry` from the root `blob` package is the runtime-agnostic transfer observation seam:
+`Observer` with five optional callbacks (`onTransferStart`, `onAttempt`, `onRetry`, `onPayload`,
+`onTransferComplete`) defaulting to `none`, `Observer.inert := {}`, `Observer.isInert`, and bounded
+records `TransferStart`, `AttemptObservation`, `RetryObservation`, `PayloadObservation`, and
+`TransferComplete` built from `Direction`, `FailureKind` (including nullary `.service`), `Outcome`,
+`AttemptKind` (`.whole`, `.range`, `.part`), and the shared `Http.Telemetry.TraceContext`,
+`DestinationRole`, `PayloadBytes`, and `PayloadDirection` types. No record holds a URL, path,
+object key, header, credential, token, or free-form provider text, and the seam reads no clock,
+socket, or randomness.
+
+`download` and `uploadFile` accept a trailing defaulted `(observer : Blob.Telemetry.Observer :=
+{})`; existing calls are source-compatible. With a non-inert observer, each transfer allocates one
+process-wide monotone trace id and root span plus one attempt span per opened range or part/whole
+try, emits start/complete once, per-attempt and payload records, upload retries, and bounded failure
+kinds, and parents HTTP attempts through `Pooled.withParent` so `CallOptions.parent` carries the
+attempt span (the root span parents download `HEAD` and multipart create/complete/abort). Records
+carry the configured `Pooled.Config.destinationRole` read back with `Pooled.destinationRole`.
+Only the pooled download and upload routes carry `Blob.Telemetry`; the async LeanIn transport keeps
+its transport telemetry and no async transfer route exists. See `docs/transfer-leanin.md`,
+`docs/transfer-leanin-download.md`, and `docs/transfer-leanin-upload.md` for the full semantics.
+
 ## Download
 
 `BlobTransferLeanin.Download` exposes `DownloadRequest`, `DownloadFailure`, and
-`download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)` in namespace
-`Blob.Transfer.Leanin`. `download` validates `DownloadOptions`, discovers the object length from
+`download (pooled : Pooled) (env : FileEnv) (request : DownloadRequest)
+(observer : Blob.Telemetry.Observer := {})` in namespace `Blob.Transfer.Leanin`. `download`
+validates `DownloadOptions`, discovers the object length from
 `declaredLength` or one signed `HEAD`, plans ranges with `Blob.Transfer.Plan`, fetches each range
 with a signed inclusive `Range` `GET` over the pooled LeanIn transport (default
 `Pooled.Config.protocol` `.http1`), buffers received pieces per active range up to an internal
@@ -42,8 +70,11 @@ API, preconditions, and checks.
 ## Upload
 
 `BlobTransferLeanin.Upload` exposes `UploadPlan`, `planUpload`, and `uploadFile` in namespace
-`Blob.Transfer.Leanin`. `planUpload` validates `UploadOptions` and selects a single streaming
-`PUT` at or below `multipartThreshold` or a multipart plan above it; option refusals stay
+`Blob.Transfer.Leanin`; `uploadFile` takes the client, `FileEnv`, object, source, trailing
+`(options : Blob.Transfer.UploadOptions := {})`, and trailing
+`(observer : Blob.Telemetry.Observer := {})`. `planUpload` validates `UploadOptions` and selects a
+single streaming `PUT` at or below `multipartThreshold` or a multipart plan above it; option
+refusals stay
 `.options` while multipart plan refusals return typed `Failure.uploadPlan` carrying
 `Blob.Transfer.UploadPlanError`. `uploadFile` streams file bytes positionally from one
 `LeanIn.FS.File` handle through a bounded-chunk `Http.BodySource`, uploads parts concurrently
@@ -99,9 +130,14 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
 The package-local check runs against a fresh temporary directory and prints one `PASS`/`FAIL` line
-per case, exiting nonzero on a mismatch. The download and upload suites are separate consumer
-packages and are part of the repository gate. The download suite also runs the `strace` write-count
-contract (`write-count.sh`), and `tests/transfer-leanin-download/measure-loopback.sh` records paired
+per case, exiting nonzero on a mismatch. The download suite (`DownloadContract.lean`, 245 checks)
+also runs the transfer seam contract (`SeamContract.lean`, TS1–TS4, 216 checks), the download
+telemetry contract (`DownloadTelemetryContract.lean`, DLT1–DLT5, 1080 checks), and the `strace`
+write-count contract (`write-count.sh`); the upload suite runs the upload contract
+(`UploadContract.lean`, 144 checks) and the upload telemetry contract
+(`UploadTelemetryContract.lean`, ULT1–ULT6, 1215 checks). Both suites are separate consumer
+packages and are part of the repository gate, and
+`tests/transfer-leanin-download/measure-loopback.sh` records paired
 loopback HTTP/1.1 and HTTP/2 write-count and throughput rows; see
 `docs/transfer-leanin-download.md`.
 
@@ -110,11 +146,12 @@ loopback HTTP/1.1 and HTTP/2 write-count and throughput rows; see
 - Download (`BlobTransferLeanin.Download`) is implemented: it owns range planning, per-range pooled
   streaming GETs on worker lanes with active ranges capped by the pool's worker connection
   capacity, per-range batched writes to the temporary file on a private file executor with
-  `commitRename`, cancellation, and typed `RangeFailure`s. See `docs/transfer-leanin-download.md`
-  for the API, preconditions, and checks.
+  `commitRename`, cancellation, typed `RangeFailure`s, and optional `Blob.Telemetry` observations.
+  See `docs/transfer-leanin-download.md` for the API, preconditions, and checks.
 - Upload (`BlobTransferLeanin.Upload`) is implemented: it owns single-PUT vs multipart, the
   streaming `Http.BodySource` over `LeanIn.FS.File.readAt`, worker-lane transport dispatch, retry,
-  and complete/abort typed errors. See `docs/transfer-leanin-upload.md` for the API, semantics,
-  failure mapping, limitations, and checks.
+  complete/abort typed errors, and optional `Blob.Telemetry` observations. See
+  `docs/transfer-leanin-upload.md` for the API, semantics, failure mapping, limitations, and
+  checks.
 
 `Common` supplies only the shared positional-file primitives the transfer modules build on.

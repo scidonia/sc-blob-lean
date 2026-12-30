@@ -16,4 +16,12 @@ cc -O2 -std=c11 -Wall -Wextra \
 cd "$repo_root/tests/transfer-leanin-download"
 lake build blob-transfer-leanin-download-check
 lake exe blob-transfer-leanin-download-check "$artifacts/blob-transfer-leanin-download-peer"
+lake build blob-transfer-leanin-seam-check
+lake exe blob-transfer-leanin-seam-check \
+  "$artifacts/blob-transfer-leanin-download-peer" \
+  "$repo_root/Blob/Telemetry.lean" \
+  "$repo_root/Blob.lean"
+lake build blob-transfer-leanin-download-telemetry-check
+lake exe blob-transfer-leanin-download-telemetry-check \
+  "$artifacts/blob-transfer-leanin-download-peer"
 "$repo_root/tests/transfer-leanin-download/write-count.sh" "$artifacts/blob-transfer-leanin-download-peer"

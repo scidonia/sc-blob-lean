@@ -25,9 +25,11 @@
 -/
 import Blob.Transfer
 import Blob.S3.Object
+import Blob.Telemetry
 import Blob.Transport
 import BlobTransportLeanin
 import BlobTransferLeanin.Common
+import BlobTransferLeanin.TransferTelemetry
 import LeanIn.FS.Error
 import LeanIn.FS.File
 import LeanIn.Runtime.Basic
@@ -82,6 +84,123 @@ private def mapObjectFailure (cause : Blob.S3.Object.Failure) : Blob.Transfer.Fa
       if isCancelledTransport error then .cancelled else .object cause
   | _ => .object cause
 
+/-- Transfer-scoped telemetry state allocated once when the observer is not inert: the root trace
+context, the configured destination role, and the accumulated response-byte and planned-range
+counts carried into the terminal record. -/
+private structure TransferScope where
+  observer : Blob.Telemetry.Observer
+  root : Http.Telemetry.TraceContext
+  destinationRole : Option Http.Telemetry.DestinationRole
+  totalBytes : IO.Ref Nat
+  rangeCount : IO.Ref Nat
+
+/-- Allocate the transfer root trace and counters when the observer is not inert; an inert
+observer allocates nothing. -/
+private def startScope? (observer : Blob.Telemetry.Observer)
+    (pooled : Blob.Transport.Leanin.Pooled) : IO (Option TransferScope) := do
+  if Blob.Telemetry.Observer.isInert observer then
+    pure none
+  else
+    match ← startTransferTrace? observer with
+    | none => pure none
+    | some root =>
+        let totalBytes ← IO.mkRef 0
+        let rangeCount ← IO.mkRef 0
+        pure (some {
+          observer := observer
+          root := root
+          destinationRole := Blob.Transport.Leanin.Pooled.destinationRole pooled
+          totalBytes := totalBytes
+          rangeCount := rangeCount })
+
+/-- The pooled value carrying the transfer root span as explicit HTTP parent, or the original
+value when the observer is inert. -/
+private def rootScoped (pooled : Blob.Transport.Leanin.Pooled)
+    (scope? : Option TransferScope) : Blob.Transport.Leanin.Pooled :=
+  match scope? with
+  | some scope => pooled.withParent (some scope.root)
+  | none => pooled
+
+/-- Emit the transfer-start record once at entry when the observer supplies that callback. -/
+private def emitStart (scope? : Option TransferScope) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope =>
+      match scope.observer.onTransferStart with
+      | none => pure ()
+      | some notify =>
+          notify {
+            direction := .download
+            trace := some scope.root
+            destinationRole := scope.destinationRole }
+
+/-- Emit the terminal transfer record once after every exit path when the observer supplies that
+callback, carrying the bounded outcome and accumulated response bytes and planned range count. -/
+private def emitComplete (scope? : Option TransferScope)
+    (result : Except DownloadFailure Blob.Transfer.DownloadResult) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope => do
+      let outcome :=
+        match result with
+        | .ok _ => Blob.Telemetry.Outcome.success
+        | .error (.failure cause) => .failure (failureKindOf cause)
+        | .error (.range cause) => .failure (failureKindOf cause.failure)
+      match scope.observer.onTransferComplete with
+      | none => pure ()
+      | some notify =>
+          let totalBytes ← scope.totalBytes.get
+          let rangeCount ← scope.rangeCount.get
+          notify {
+            direction := .download
+            outcome := outcome
+            bytes := { responseBytes := totalBytes }
+            rangeCount := rangeCount
+            retries := 0
+            trace := some scope.root
+            destinationRole := scope.destinationRole }
+
+/-- Emit one range attempt observation and add its payload bytes to the transfer total. -/
+private def emitAttempt (scope? : Option TransferScope) (index : Nat)
+    (range : Blob.Transfer.Plan.Range) (attemptTrace? : Option Http.Telemetry.TraceContext)
+    (outcome : Blob.Telemetry.Outcome) (bytes : Nat) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope => do
+      scope.totalBytes.modify (· + bytes)
+      match scope.observer.onAttempt with
+      | none => pure ()
+      | some notify =>
+          notify {
+            kind := .range index
+            attempt := 1
+            offset := range.offset
+            length := range.length
+            outcome := outcome
+            bytes := { responseBytes := bytes }
+            trace := attemptTrace?
+            destinationRole := scope.destinationRole }
+
+/-- Emit one nonzero response-payload increment for a range attempt. -/
+private def emitPayload (scope? : Option TransferScope) (index : Nat)
+    (attemptTrace? : Option Http.Telemetry.TraceContext) (bytes : Nat) : IO Unit := do
+  if bytes == 0 then
+    pure ()
+  else
+    match scope? with
+    | none => pure ()
+    | some scope =>
+        match scope.observer.onPayload with
+        | none => pure ()
+        | some notify =>
+            notify {
+              kind := .range index
+              attempt := 1
+              direction := Http.Telemetry.PayloadDirection.response
+              bytes := bytes
+              trace := attemptTrace?
+              destinationRole := scope.destinationRole }
+
 /-- Read the cancellation token, if the request carries one. -/
 private def isCancelled (cancel : Option LeanIn.Task.Cancel) : IO Bool := do
   match cancel with
@@ -135,12 +254,13 @@ private def closeStreamBestEffort (pooled : Blob.Transport.Leanin.Pooled)
 /-- Discover the object length and optional ETag: a supplied `declaredLength` needs no request,
 while its absence issues one signed `HEAD` through the pooled transport. A missing or unparsable
 `Content-Length` is refused before any temporary file is opened. -/
-private def discoverLength (pooled : Blob.Transport.Leanin.Pooled) (request : DownloadRequest) :
+private def discoverLength (pooled : Blob.Transport.Leanin.Pooled) (request : DownloadRequest)
+    (scope? : Option TransferScope) :
     IO (Except DownloadFailure (Nat × Option String)) := do
   match request.declaredLength with
   | some length => pure (.ok (length, none))
   | none =>
-      match ← Blob.Transport.Leanin.runPooled pooled
+      match ← Blob.Transport.Leanin.runPooled (rootScoped pooled scope?)
           (Blob.S3.Object.headObject request.client request.object) with
       | .error cause => pure (.error (.failure (mapObjectFailure cause)))
       | .ok metadata =>
@@ -190,6 +310,7 @@ private structure ActiveRange where
   received : Nat
   pending : Array ByteArray := #[]
   pendingBytes : Nat := 0
+  attemptTrace : Option Http.Telemetry.TraceContext := none
 
 /-- Close every active range stream best-effort; closing never replaces the pending failure. -/
 private def closeActiveStreams (pooled : Blob.Transport.Leanin.Pooled)
@@ -264,23 +385,36 @@ private def acceptPiece (executor : FileExecutor) (handle : LeanIn.FS.File)
 its body. A failed open or head validation closes that stream best-effort and returns its typed
 failure; cancellation stays whole-transfer. -/
 private def openRange (pooled : Blob.Transport.Leanin.Pooled) (request : DownloadRequest)
-    (plan : Blob.Transfer.Plan.RangePlan) (index : Nat)
+    (scope? : Option TransferScope) (plan : Blob.Transfer.Plan.RangePlan) (index : Nat)
     (range : Blob.Transfer.Plan.Range) :
     IO (Except DownloadFailure ActiveRange) := do
-  match ← Blob.Transport.Leanin.runPooled pooled
+  let attemptTrace? ←
+    match scope? with
+    | none => pure none
+    | some scope => startAttemptTrace? scope.observer scope.root
+  let attemptPooled :=
+    match attemptTrace? with
+    | some trace => pooled.withParent (some trace)
+    | none => pooled
+  match ← Blob.Transport.Leanin.runPooled attemptPooled
       (Blob.S3.Object.getObject request.client request.object
         { range := some (range.offset, range.offset + range.length - 1) }) with
   | .error cause =>
       match mapObjectFailure cause with
-      | .cancelled => pure (.error (.failure .cancelled))
-      | failure => pure (.error (.range { index := index, range := range, failure := failure }))
+      | .cancelled =>
+          emitAttempt scope? index range attemptTrace? (.failure .cancelled) 0
+          pure (.error (.failure .cancelled))
+      | failure =>
+          emitAttempt scope? index range attemptTrace? (.failure (failureKindOf failure)) 0
+          pure (.error (.range { index := index, range := range, failure := failure }))
   | .ok result =>
       match validateRangeHead plan.inputLength plan range result.stream.response with
       | .error failure =>
           closeStreamBestEffort pooled result.stream
+          emitAttempt scope? index range attemptTrace? (.failure (failureKindOf failure)) 0
           pure (.error (.range { index := index, range := range, failure := failure }))
       | .ok () =>
-          pure (.ok { index := index, range := range, stream := result.stream, received := 0 })
+          pure (.ok { index := index, range := range, stream := result.stream, received := 0, attemptTrace := attemptTrace? })
 
 /-- The maximum number of active ranges: the caller's concurrency option capped by the pooled
 transport's total per-worker connection capacity. Opening more ranges than the transport can
@@ -298,7 +432,8 @@ next planned ranges in order. A cancellation or failed open returns the failure 
 that were opened in this call so the caller can close them. -/
 private partial def fillActive
     (pooled : Blob.Transport.Leanin.Pooled)
-    (request : DownloadRequest) (plan : Blob.Transfer.Plan.RangePlan)
+    (request : DownloadRequest) (scope? : Option TransferScope)
+    (plan : Blob.Transfer.Plan.RangePlan)
     (active : Array ActiveRange) (nextIndex : Nat) :
     IO (Except (DownloadFailure × Array ActiveRange) (Array ActiveRange × Nat)) := do
   if active.size < activeRangeLimit pooled request && nextIndex < plan.ranges.size then
@@ -308,11 +443,29 @@ private partial def fillActive
         if ← isCancelled request.cancel then
           pure (.error (.failure .cancelled, active))
         else
-          match ← openRange pooled request plan nextIndex range with
+          match ← openRange pooled request scope? plan nextIndex range with
           | .error failure => pure (.error (failure, active))
-          | .ok entry => fillActive pooled request plan (active.push entry) (nextIndex + 1)
+          | .ok entry =>
+              fillActive pooled request scope? plan (active.push entry) (nextIndex + 1)
   else
     pure (.ok (active, nextIndex))
+
+/-- Emit a failure attempt for every still-active range and close its stream best-effort. An
+inert observer performs only the stream close. -/
+private def failActive (pooled : Blob.Transport.Leanin.Pooled)
+    (scope? : Option TransferScope) (active : Array ActiveRange)
+    (failure : DownloadFailure) : IO Unit := do
+  match scope? with
+  | none => closeActiveStreams pooled active
+  | some _ => do
+      let kind :=
+        match failure with
+        | .failure cause => failureKindOf cause
+        | .range cause => failureKindOf cause.failure
+      for entry in active do
+        emitAttempt scope? entry.index entry.range entry.attemptTrace (.failure kind)
+          entry.received
+      closeActiveStreams pooled active
 
 /-- Drive the active range streams: fill slots up to the concurrency bound, then pull one piece
 from the next active stream in round-robin order. A `.data` piece is accepted into the range's
@@ -326,12 +479,13 @@ private partial def downloadRanges
     (pooled : Blob.Transport.Leanin.Pooled)
     (executor : FileExecutor)
     (request : DownloadRequest) (handle : LeanIn.FS.File)
+    (scope? : Option TransferScope)
     (plan : Blob.Transfer.Plan.RangePlan)
     (active : Array ActiveRange) (nextIndex rr : Nat) :
     IO (Except DownloadFailure Unit) := do
-  match ← fillActive pooled request plan active nextIndex with
+  match ← fillActive pooled request scope? plan active nextIndex with
   | .error (failure, openActive) =>
-      closeActiveStreams pooled openActive
+      failActive pooled scope? openActive failure
       pure (.error failure)
   | .ok (active', nextIndex') =>
       if active'.isEmpty then
@@ -342,57 +496,68 @@ private partial def downloadRanges
         | none => pure (.ok ())
         | some entry =>
             if ← isCancelled request.cancel then
-              closeActiveStreams pooled active'
-              pure (.error (.failure .cancelled))
+              let failure := DownloadFailure.failure .cancelled
+              failActive pooled scope? active' failure
+              pure (.error failure)
             else
               match ← Blob.Transport.Leanin.runPooled pooled entry.stream.next with
               | .error cause =>
-                  closeActiveStreams pooled active'
-                  if isCancelledTransport cause then
-                    pure (.error (.failure .cancelled))
-                  else
-                    pure (.error (.range { index := entry.index, range := entry.range, failure := .transport cause }))
+                  let failure :=
+                    if isCancelledTransport cause then
+                      DownloadFailure.failure .cancelled
+                    else
+                      .range { index := entry.index, range := entry.range, failure := .transport cause }
+                  failActive pooled scope? active' failure
+                  pure (.error failure)
               | .ok none =>
                   if entry.received != entry.range.length then
-                    closeActiveStreams pooled active'
-                    pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body ended before the requested length") }))
+                    let failure :=
+                      DownloadFailure.range { index := entry.index, range := entry.range, failure := .object (.build "range body ended before the requested length") }
+                    failActive pooled scope? active' failure
+                    pure (.error failure)
                   else
                     match ← flushPending executor handle entry with
                     | .error failure =>
-                        closeActiveStreams pooled active'
+                        failActive pooled scope? active' failure
                         pure (.error failure)
                     | .ok _ =>
+                        emitAttempt scope? entry.index entry.range entry.attemptTrace
+                          .success entry.range.length
                         let remaining := active'.eraseIdx! k
                         let nextRr := if remaining.isEmpty then 0 else k % remaining.size
-                        downloadRanges pooled executor request handle plan remaining nextIndex'
-                          nextRr
+                        downloadRanges pooled executor request handle scope? plan remaining
+                          nextIndex' nextRr
               | .ok (some piece) =>
                   if ← isCancelled request.cancel then
-                    closeActiveStreams pooled active'
-                    pure (.error (.failure .cancelled))
+                    let failure := DownloadFailure.failure .cancelled
+                    failActive pooled scope? active' failure
+                    pure (.error failure)
                   else
                     match piece with
                     | .trailers _ =>
                         let nextRr := (k + 1) % active'.size
-                        downloadRanges pooled executor request handle plan active'
+                        downloadRanges pooled executor request handle scope? plan active'
                           nextIndex' nextRr
                     | .data bytes =>
                         if bytes.isEmpty then
                           let nextRr := (k + 1) % active'.size
-                          downloadRanges pooled executor request handle plan active'
+                          downloadRanges pooled executor request handle scope? plan active'
                             nextIndex' nextRr
                         else if entry.received + bytes.size > entry.range.length then
-                          closeActiveStreams pooled active'
-                          pure (.error (.range { index := entry.index, range := entry.range, failure := .object (.build "range body exceeded the requested length") }))
+                          let failure :=
+                            DownloadFailure.range { index := entry.index, range := entry.range, failure := .object (.build "range body exceeded the requested length") }
+                          failActive pooled scope? active' failure
+                          pure (.error failure)
                         else
                           match ← acceptPiece executor handle entry bytes with
                           | .error failure =>
-                              closeActiveStreams pooled active'
+                              failActive pooled scope? active' failure
                               pure (.error failure)
                           | .ok updated =>
+                              emitPayload scope? entry.index entry.attemptTrace bytes.size
                               let active'' := active'.set! k updated
                               let nextRr := (k + 1) % active''.size
-                              downloadRanges pooled executor request handle plan active''
+                              downloadRanges pooled executor request handle scope? plan active''
                                 nextIndex' nextRr
 
 /-- Download one object to `request.destination` through the pooled LeanIn transport (whose default
@@ -412,10 +577,11 @@ flushed at range completion and before commit, and discarded on failure or cance
 success the temporary handle is closed and `commitRename` puts it in place; on failure or
 cancellation the handle is closed best-effort and the temporary path is removed best-effort, the
 destination is never renamed or replaced, and the typed failure is returned. -/
-def download
+private def runDownload
     (pooled : Blob.Transport.Leanin.Pooled)
     (env : FileEnv)
-    (request : DownloadRequest) :
+    (request : DownloadRequest)
+    (scope? : Option TransferScope) :
     IO (Except DownloadFailure Blob.Transfer.DownloadResult) := do
   if ← isCancelled request.cancel then
     return .error (.failure .cancelled)
@@ -426,7 +592,7 @@ def download
   | .error error => return .error (.failure (.plan error))
   | .ok _ => pure ()
   let (inputLength, etag) ←
-    match ← discoverLength pooled request with
+    match ← discoverLength pooled request scope? with
     | .error failure => return .error failure
     | .ok found => pure found
   if ← isCancelled request.cancel then
@@ -437,6 +603,9 @@ def download
     match Blob.Transfer.Plan.planRanges inputLength request.options.chunkSize with
     | .error error => return .error (.failure (.plan error))
     | .ok plan => pure plan
+  match scope? with
+  | some scope => scope.rangeCount.set plan.ranges.size
+  | none => pure ()
   let tempPath := request.destination ++ request.options.temporarySuffix
   let executor ←
     match ← createFileExecutor with
@@ -448,7 +617,7 @@ def download
         removeFileBestEffort tempPath
         return .error (.failure (failureOfFs error))
     | .ok handle => pure handle
-  match ← downloadRanges pooled executor request handle plan #[] 0 0 with
+  match ← downloadRanges pooled executor request handle scope? plan #[] 0 0 with
   | .error failure =>
       cleanupFailure executor handle tempPath
       match failure with
@@ -469,5 +638,42 @@ def download
                 { bytesWritten := inputLength
                   rangeCount := plan.ranges.size
                   etag := etag }
+
+/-- Download one object to `request.destination` through the pooled LeanIn transport (whose default
+`Pooled.Config.protocol` preference is `.http1`; range streaming uses `Pooled.Config.retainBody`,
+default `false` non-retaining; `retainBody := true` retains the streamed body, and both retaining
+and non-retaining streaming are served over HTTP/2).
+
+Run this from an unpinned task with a `Pooled` whose executor carriers the caller keeps running;
+every transport operation runs on a pooled worker lane selected by the adapter, and no caller
+loop or executor is used for transport dispatch. Options, the zero chunk size, the input length
+bound, and length discovery are refused before the temporary file is opened. File actions
+(`openDownloadTemp`, `writeAllAt`, `File.close`, and `commitRename`) run on a private file
+executor with the supplied `FileEnv`'s blocking pool and hooks; executor creation failure is a
+bounded `.io` failure. Received pieces are buffered per active range up to an internal 256 KiB
+threshold and flushed in bounded batches through one file action per flush; pending bytes are
+flushed at range completion and before commit, and discarded on failure or cancellation. On
+success the temporary handle is closed and `commitRename` puts it in place; on failure or
+cancellation the handle is closed best-effort and the temporary path is removed best-effort, the
+destination is never renamed or replaced, and the typed failure is returned.
+
+The optional trailing `observer` receives bounded transfer observations only when it is not
+inert: a transfer-start record before validation and one transfer-complete record on every exit,
+per-range attempt records with response payload bytes and bounded outcomes, a response payload
+record per accepted piece, and a trace whose root parents the length-discovery `HEAD` and whose
+per-range attempt spans parent each range `GET` through `Pooled.withParent`. An inert observer
+allocates no trace, copies no pooled value, emits no record, and leaves the control flow
+unchanged. -/
+def download
+    (pooled : Blob.Transport.Leanin.Pooled)
+    (env : FileEnv)
+    (request : DownloadRequest)
+    (observer : Blob.Telemetry.Observer := {}) :
+    IO (Except DownloadFailure Blob.Transfer.DownloadResult) := do
+  let scope? ← startScope? observer pooled
+  emitStart scope?
+  let result ← runDownload pooled env request scope?
+  emitComplete scope? result
+  pure result
 
 end Blob.Transfer.Leanin

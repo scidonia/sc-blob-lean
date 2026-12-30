@@ -85,7 +85,18 @@ runtime.
   defaults and pass-through as `Pooled.Config`, including the optional caller-owned shared
   `OriginPool`, and `Async.create` maps it to `TransportLeanin.Client.Config` with one request
   attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`),
-  no profile or signer, and `now := pure 0`. TLS post-handshake authentication is not used yet.
+  no profile or signer, and `now := pure 0`. `Pooled.Config.telemetry` and `Async.Config.telemetry`
+  default to the inert `{}` and are forwarded unchanged to `TransportLeanin.Client.Config.telemetry`:
+  no callback has an effect, no telemetry headers are injected, and request bytes, responses, and
+  connection identity are unchanged; telemetry is excluded from pool keys and connection sharing.
+  `Pooled.Config.destinationRole` and `Async.Config.destinationRole` default to `none` and are
+  forwarded as `TransportLeanin.Client.CallOptions.destinationRole` on every `Client.run` and
+  `Client.openStream` call; the role appears on telemetry records only and is excluded from pool
+  keys and connection sharing. Ambient typed `Task.Local` context is captured upstream on async
+  caller-lane calls, while the pooled blocking bridge does not propagate a caller `Task.Local`, so
+  a pooled HTTP record's `parent` stays `none` unless an explicit parent is set with
+  `Pooled.withParent` (which forwards it as `CallOptions.parent`; see below). TLS post-handshake
+  authentication is not used yet.
 - There is no CI workflow. The gate and the live harnesses are manual; the live harnesses need
   provider credentials.
 
@@ -117,8 +128,10 @@ runtime.
   SAS authentication, and customer-provided keys over HTTPS.
 - **Typed failures**: transport, build, signing, decode, service, and unsupported-operation
   failures stay distinguishable; a capability check refuses before a request is sent.
-- **Transfer foundation**: the runtime-free `Blob.Transfer` options, results, and failures, and
-  the LeanIn file-transfer helpers over `LeanIn.FS.File`.
+- **Transfer foundation**: the runtime-free `Blob.Transfer` options, results, and failures, the
+  runtime-agnostic `Blob.Telemetry` observation seam, and the LeanIn file-transfer helpers over
+  `LeanIn.FS.File`. The pooled LeanIn download and upload routes take a trailing defaulted
+  `Blob.Telemetry.Observer`.
 
 ## Transfer planning
 
@@ -148,14 +161,45 @@ Both transfer routes run over the pooled LeanIn transport below, whose `Pooled.C
 defaults to `.http1`. Each transfer call runs from an unpinned task over a `Pooled` built with
 `Pooled.create` on a caller-owned executor whose carriers the caller starts and keeps running;
 the pooled transport selects a worker lane per operation, so neither route needs an owner-thread
-driver or a particular worker. Download takes `(pooled, env, request)` and bounds active ranges to
-`min options.concurrency (max 1 (workerCount * maxConnections))`; multipart upload spawns
+driver or a particular worker. Download takes `(pooled, env, request, observer := {})` and bounds
+active ranges to `min options.concurrency (max 1 (workerCount * maxConnections))`; `uploadFile`
+takes `(client, env, object, source, options := {}, observer := {})` and multipart upload spawns
 `IO.asTask` part workers that each call `runPooled`. Download range streaming uses
 `Pooled.Config.retainBody` (default `false`); download buffers each active range's stream pieces
 up to an internal 256 KiB bound and writes bounded batches at their range offsets through
 `LeanIn.FS.File`, flushing pending bytes at the threshold and range completion before the commit
 rename. Uploads are buffered, so `retainBody` does not
-affect upload bodies. The transfer checks are part of the repository gate and can also be run
+affect upload bodies.
+
+`Blob.Telemetry` (module `Blob/Telemetry.lean`, imported from the root `Blob` barrel) is a
+separate runtime-agnostic transfer observation seam modeled on `Http.Telemetry`: it imports only
+`Http.Telemetry`, reads no clock, socket, or randomness, and defines `Direction`, the bounded
+`FailureKind` (including nullary `.service`), `Outcome`, `AttemptKind` (`.whole`, `.range`, and
+`.part`), the bounded records `TransferStart`, `AttemptObservation`, `RetryObservation`,
+`PayloadObservation`, and `TransferComplete`, and an `Observer` whose `Option` callbacks
+`onTransferStart`, `onAttempt`, `onRetry`, `onPayload`, and `onTransferComplete` default to `none`.
+`Observer.inert` is `{}` and `Observer.isInert` reports whether every callback is absent. No record
+holds a URL, signed URL, host, path, object key, header, credential, token, or free-form provider
+text. With the inert default observer, download and upload allocate no trace or counters, set no
+parent, emit no callback, and leave wire requests, results, file writes, and failures unchanged.
+
+With a non-inert observer, each transfer emits `onTransferStart` once at entry and
+`onTransferComplete` once on every exit with the bounded outcome, accumulated payload bytes,
+counts, retries, trace, and `destinationRole`. Download emits one `.range` attempt per planned
+range, response `onPayload` increments for accepted body pieces, and bounded failure kinds for a
+failed range and terminal failure; the root trace parents the length-discovery `HEAD` and each
+range attempt span parents its range `GET` through `Pooled.withParent`. Upload emits a single
+`.whole` attempt for the single streaming `PUT`, or one `.part` attempt per multipart part try
+with request `onPayload` increments, `onRetry` between a retryable failed attempt and the next
+attempt, and exhausted-failure observations; multipart create, complete, and abort parent to the
+transfer root span while each part `PUT` parents to its attempt span. The transfer trace
+identifiers come from a process-wide monotone counter allocated only when the observer is non-inert
+(no clock or socket), and the configured `Pooled.Config.destinationRole` is read back with
+`Pooled.destinationRole` and recorded on both transfer and HTTP telemetry records. Only the pooled
+LeanIn transfer routes carry `Blob.Telemetry` observations: the async LeanIn transport route keeps
+its transport telemetry and ambient `Task.Local` capture, no async download or upload route
+exists, and `Blob.Transfer.Std`, `BlobTransportStd`, and the legacy direct `LeaninM` routes remain
+untelemetried. The transfer checks are part of the repository gate and can also be run
 directly:
 
 ```bash
@@ -165,19 +209,32 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 
 The LeanIn transport adapter (`packages/transport-leanin`, import `BlobTransportLeanin`) also
 exports a pooled route in namespace `Blob.Transport.Leanin` (`Pooled`, `PooledM`, `runPooled`,
-`Pooled.Config`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`, `Pooled.maxConnections`)
-backed by the multi-worker `TransportLeanin.Client`. The caller owns the executor and starts its
-carriers; operations choose a worker lane round-robin, buffered responses use `Client.run`,
-streaming uses `Client.openStream` with `.streaming` and `StreamOptions.retainBody :=
-Pooled.Config.retainBody` (default `false`, non-retaining; `true` retains the response body,
-bounded by the stream bound), and
-`Pooled.close` drains and closes the client from an unpinned caller with no idle-eviction sweep.
+`Pooled.Config`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`, `Pooled.maxConnections`,
+`Pooled.withParent`, `Pooled.destinationRole`) backed by the multi-worker
+`TransportLeanin.Client`. The caller owns the executor and starts its carriers; operations choose
+a worker lane round-robin, buffered responses use `Client.run`, streaming uses `Client.openStream`
+with `.streaming` and `StreamOptions.retainBody := Pooled.Config.retainBody` (default `false`,
+non-retaining; `true` retains the response body, bounded by the stream bound), and `Pooled.close`
+drains and closes the client from an unpinned caller with no idle-eviction sweep.
 `Pooled.Config.protocol` defaults to `.http1`; explicit `.http2` serves buffered responses and
 both retaining and non-retaining streaming, and `.negotiate` selects cleartext h2c prior
 knowledge or an adaptive HTTPS `h2`/`http/1.1` handshake. `Pooled.Config.coalesceChunkSize`
 defaults to `none` (disabled) and is passed unchanged to `StreamOptions.coalesceChunkSize` for
 both `retainBody` modes; a positive value opts into upstream H2 DATA coalescing, `none` and
-`some 0` stay disabled, and HTTP/1.1 streaming and buffered responses ignore it. See
+`some 0` stay disabled, and HTTP/1.1 streaming and buffered responses ignore it.
+`Pooled.Config.telemetry` defaults to the inert `{}` and is forwarded unchanged to the client;
+`Pooled.Config.destinationRole` defaults to `none` and is forwarded as
+`CallOptions.destinationRole` on every call, with `Pooled.destinationRole` reading it back. Both
+are record-only and excluded from pool keys and connection sharing. Ambient `Task.Local` parenting
+is not propagated across the pooled blocking bridge; `Pooled.withParent` carries an explicit
+`Option Http.Telemetry.TraceContext` on an immutable copy (sharing the client, controls, executor,
+counters, and configuration) and forwards it as `CallOptions.parent` on every subsequent
+`Client.run` and `Client.openStream` call, with the default `none` leaving the parent unset and
+the original pooled value unchanged. Streaming telemetry completion is finalized truthfully: a
+stream that drains to terminal end is finalized once through `StreamHandle.await` on its opening
+worker lane before `next` returns `none`, so an observer receives `onAttempt` and the terminal
+`.response status` `onClientComplete`; a repeated `next` returns `none` without re-awaiting, and
+closing before drain cancels the handle with `.failure .cancelled`. See
 `packages/transport-leanin/README.md` for the pooled API, configuration, error mapping, stop
 limits, and checks.
 
@@ -190,18 +247,27 @@ its carriers once; the route starts no sc-blob-owned runtime, carrier loop, exec
 background task, timer, or blocking bridge. `AsyncM` operations run as
 `LeanIn.Task.EAsync TransportError` computations on the task's current owner lane, and `runAsync`
 applies the transport so the task can await the result. `Async.create` maps the configured
-protocol preference, limits, connection settings, body bound, connection limit, pending limit,
-drain deadline, and optional shared `OriginPool` onto `TransportLeanin.Client.Config` with one
-attempt and no redirects; retention and coalescing are passed unchanged to the streaming
-`StreamOptions`. `.http1` is the default, `.http2` serves buffered responses and both streaming
-modes, and `.negotiate` selects cleartext h2c prior knowledge or an adaptive verified HTTPS
-`h2`/`http/1.1` handshake. `Async.Config.maxConnections` bounds the per-worker HTTP/1.1 connection
-pool, while HTTP/2 multiplexes concurrent streams over one connection per worker and origin.
+protocol preference, limits, connection settings, body bound, connection limit,
+pending limit, drain deadline, telemetry observer, destination role, and optional shared
+`OriginPool` onto `TransportLeanin.Client.Config` with one attempt and no redirects; retention
+and coalescing are passed unchanged to the streaming `StreamOptions`. `Async.Config.telemetry`
+defaults to the inert `{}` and is forwarded unchanged; `Async.Config.destinationRole` defaults to
+`none` and is passed as `CallOptions.destinationRole` on every call, with both excluded from pool
+keys and connection sharing. `Async` passes no explicit parent, so the upstream client captures
+any ambient typed `Task.Local` parent on the caller lane. `.http1` is the default, `.http2` serves
+buffered responses and both streaming modes, and `.negotiate` selects cleartext h2c prior
+knowledge or an adaptive verified HTTPS `h2`/`http/1.1` handshake.
+`Async.Config.maxConnections` bounds the per-worker HTTP/1.1 connection pool, while HTTP/2
+multiplexes concurrent streams over one connection per worker and origin.
 `streaming` pulls the response head before returning; `next` and `close` are owner-lane
 operations (a wrong-lane `next` is a typed `.failed` refusal and a wrong-lane `close` raises the
-mapped failure through the effect error channel). Unpinned `Async.close` drains and closes
-idempotently, refuses an on-lane call as `.busy`, stops no carrier, and has no idle-eviction
-sweep. A program using one shared `LeanIn.Runtime.Executor` with N worker lanes and carriers can
+mapped failure through the effect error channel). A stream that drains to terminal end is
+finalized once through `StreamHandle.await` on its owner lane before `next` returns `none`, so an
+observer receives `onAttempt` and the terminal `.response status` `onClientComplete`; a repeated
+`next` returns `none` without re-awaiting, and a close before drain cancels with `.failure
+.cancelled`. Unpinned `Async.close` drains and closes idempotently, refuses an on-lane call as
+`.busy`, stops no carrier, and has no idle-eviction sweep. A program using one shared
+`LeanIn.Runtime.Executor` with N worker lanes and carriers can
 run Blob operations through `runAsync` on its lanes and REST-style requests through
 `TransportLeanin.Client` on the same lanes, closing both the `Async` transport and the REST
 `Client` unpinned before stopping the carriers. See `packages/transport-leanin/README.md` for the
@@ -211,7 +277,8 @@ loopback suite.
 The repository gate runs the transfer package check (`packages/transfer-leanin/check/run.sh`),
 the transfer planning and Std transfer suites (`tests/transfer-plan/run.sh`,
 `tests/transfer-std/run.sh`), the LeanIn download and upload loopback suites
-(`tests/transfer-leanin-download/run.sh`, `tests/transfer-leanin-upload/run.sh`), the pooled
+(`tests/transfer-leanin-download/run.sh`, `tests/transfer-leanin-upload/run.sh`, including the
+transfer seam and telemetry contract executables), the pooled
 loopback suite (`tests/transport-leanin-pooled/run.sh`), the async loopback suite
 (`tests/transport-leanin-async/run.sh`), and a loopback benchmark smoke. Each check or suite can
 also be run on its own from the repository root in the dev shell.
@@ -377,6 +444,7 @@ nix develop path:$PWD -c examples/s3/run.sh
 ```text
 Blob/SigV4.lean         canonical request, header signing, presigning
 Blob/Provider.lean      provider descriptors: endpoint, capability values, feature status
+Blob/Telemetry.lean     runtime-agnostic transfer observation seam and bounded records
 Blob/Transport.lean     buffered/streaming transport seam and signing client
 Blob/Condition.lean     one write's shared precondition: token, wire header, capability refusal
 Blob/S3.lean            endpoints, URLs, operation request builders

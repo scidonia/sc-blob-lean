@@ -56,9 +56,11 @@
 import Blob.Transfer
 import Blob.S3.Multipart
 import Blob.S3.Object
+import Blob.Telemetry
 import Blob.Transport
 import BlobTransportLeanin
 import BlobTransferLeanin.Common
+import BlobTransferLeanin.TransferTelemetry
 import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
 import LeanIn.Task.Error
@@ -140,6 +142,146 @@ private def fsErrorClassText : LeanIn.FS.FsError → String
   | .os errno _ => s!"file read failed: os error {errno}"
   | .runtime _ => "file read failed: runtime"
 
+/-! ## Telemetry scope -/
+
+private structure UploadScope where
+  observer : Blob.Telemetry.Observer
+  root : Http.Telemetry.TraceContext
+  destinationRole : Option Http.Telemetry.DestinationRole
+  totalBytes : IO.Ref Nat
+  partCount : IO.Ref Nat
+  retries : IO.Ref Nat
+  emitLock : Std.BaseMutex
+
+private def startUploadScope? (observer : Blob.Telemetry.Observer)
+    (pooled : Blob.Transport.Leanin.Pooled) : IO (Option UploadScope) := do
+  if Blob.Telemetry.Observer.isInert observer then
+    pure none
+  else
+    match ← startTransferTrace? observer with
+    | none => pure none
+    | some root =>
+        let totalBytes ← IO.mkRef 0
+        let partCount ← IO.mkRef 0
+        let retries ← IO.mkRef 0
+        let emitLock ← Std.BaseMutex.new
+        pure (some {
+          observer := observer
+          root := root
+          destinationRole := Blob.Transport.Leanin.Pooled.destinationRole pooled
+          totalBytes := totalBytes
+          partCount := partCount
+          retries := retries
+          emitLock := emitLock })
+
+private def rootScopedUpload (pooled : Pooled) (scope? : Option UploadScope) : Pooled :=
+  match scope? with
+  | some scope => pooled.withParent (some scope.root)
+  | none => pooled
+
+private def withUploadEmitLock (scope : UploadScope) (action : IO Unit) : IO Unit := do
+  scope.emitLock.lock
+  try
+    action
+  finally
+    scope.emitLock.unlock
+
+private def emitUploadStart (scope? : Option UploadScope) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope =>
+      match scope.observer.onTransferStart with
+      | none => pure ()
+      | some notify =>
+          notify {
+            direction := .upload
+            trace := some scope.root
+            destinationRole := scope.destinationRole }
+
+private def emitUploadComplete (scope? : Option UploadScope)
+    (result : Except Blob.Transfer.Failure Blob.Transfer.UploadResult) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope => do
+      let outcome :=
+        match result with
+        | .ok _ => Blob.Telemetry.Outcome.success
+        | .error cause => .failure (failureKindOf cause)
+      match scope.observer.onTransferComplete with
+      | none => pure ()
+      | some notify =>
+          let totalBytes ← scope.totalBytes.get
+          let partCount ← scope.partCount.get
+          let retries ← scope.retries.get
+          notify {
+            direction := .upload
+            outcome := outcome
+            bytes := { requestBytes := totalBytes }
+            partCount := partCount
+            retries := retries
+            trace := some scope.root
+            destinationRole := scope.destinationRole }
+
+private def emitUploadAttempt (scope? : Option UploadScope)
+    (kind : Blob.Telemetry.AttemptKind) (attempt offset length : Nat)
+    (attemptTrace? : Option Http.Telemetry.TraceContext)
+    (outcome : Blob.Telemetry.Outcome) (bytes : Nat) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope => withUploadEmitLock scope do
+      scope.totalBytes.modify (· + bytes)
+      match scope.observer.onAttempt with
+      | none => pure ()
+      | some notify =>
+          notify {
+            kind := kind
+            attempt := attempt
+            offset := offset
+            length := length
+            outcome := outcome
+            bytes := { requestBytes := bytes }
+            trace := attemptTrace?
+            destinationRole := scope.destinationRole }
+
+private def emitUploadRetry (scope? : Option UploadScope)
+    (kind : Blob.Telemetry.AttemptKind) (attempt : Nat)
+    (outcome : Blob.Telemetry.Outcome)
+    (attemptTrace? : Option Http.Telemetry.TraceContext) : IO Unit := do
+  match scope? with
+  | none => pure ()
+  | some scope => withUploadEmitLock scope do
+      scope.retries.modify (· + 1)
+      match scope.observer.onRetry with
+      | none => pure ()
+      | some notify =>
+          notify {
+            kind := kind
+            attempt := attempt
+            nextAttempt := attempt + 1
+            outcome := outcome
+            trace := attemptTrace?
+            destinationRole := scope.destinationRole }
+
+private def emitUploadPayload (scope? : Option UploadScope)
+    (kind : Blob.Telemetry.AttemptKind) (attempt : Nat)
+    (attemptTrace? : Option Http.Telemetry.TraceContext) (bytes : Nat) : IO Unit := do
+  if bytes == 0 then
+    pure ()
+  else
+    match scope? with
+    | none => pure ()
+    | some scope => withUploadEmitLock scope do
+        match scope.observer.onPayload with
+        | none => pure ()
+        | some notify =>
+            notify {
+              kind := kind
+              attempt := attempt
+              direction := Http.Telemetry.PayloadDirection.request
+              bytes := bytes
+              trace := attemptTrace?
+              destinationRole := scope.destinationRole }
+
 /-! ## Private file runner and streaming body source -/
 
 private abbrev FileExecutor := LeanIn.Runtime.Executor 256
@@ -165,7 +307,8 @@ length is exact. Each `openReader` starts a fresh cursor at `offset` with its ow
 executor, and each `next` reads at most `chunkBytes` positionally. A file read failure is recorded
 in `failureSlot` and reported to the transport as `.error` with a bounded class-only detail. -/
 private def partBodySource (file : LeanIn.FS.File) (offset length : Nat)
-    (failureSlot : Std.Mutex (Option LeanIn.FS.FsError)) : IO Http.BodySource := do
+    (failureSlot : Std.Mutex (Option LeanIn.FS.FsError))
+    (onBytes : Option (Nat → IO Unit) := none) : IO Http.BodySource := do
   pure
     { length := some length
       openReader := do
@@ -194,6 +337,9 @@ private def partBodySource (file : LeanIn.FS.File) (offset length : Nat)
                     else
                       offsetRef.set (current + got)
                       remainingRef.set (remaining - got)
+                      match onBytes with
+                      | some notify => notify got
+                      | none => pure ()
                       pure (.piece bytes)
                 | .error error =>
                     failureSlot.atomically do set (some error)
@@ -202,29 +348,65 @@ private def partBodySource (file : LeanIn.FS.File) (offset length : Nat)
 /-! ## Single PUT route -/
 
 private def singleUpload (pooled : Pooled) (client : Blob.Client PooledM)
-    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (length : Nat) :
+    (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (length : Nat)
+    (scope? : Option UploadScope) :
     IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
+  let attemptTrace? ←
+    match scope? with
+    | none => pure none
+    | some scope => startAttemptTrace? scope.observer scope.root
+  let attemptPooled :=
+    match attemptTrace? with
+    | some trace => pooled.withParent (some trace)
+    | none => pooled
   let failureSlot ← Std.Mutex.new (none : Option LeanIn.FS.FsError)
-  let source ← partBodySource file 0 length failureSlot
+  let bytesRef? ←
+    match scope? with
+    | none => pure none
+    | some _ => some <$> IO.mkRef 0
+  let onBytes?
+    : Option (Nat → IO Unit) :=
+    match bytesRef? with
+    | none => none
+    | some ref =>
+        some fun count => do
+          ref.modify (· + count)
+          emitUploadPayload scope? .whole 1 attemptTrace? count
+  let source ← partBodySource file 0 length failureSlot onBytes?
   let result ←
-    runPooled pooled (Blob.S3.Object.putObject client object (.source source) {})
+    runPooled attemptPooled (Blob.S3.Object.putObject client object (.source source) {})
+  let bytes ←
+    match bytesRef? with
+    | some ref => ref.get
+    | none => pure 0
   match ← failureSlot.atomically do return (← get) with
-  | some error => pure (.error (failureOfFs error))
+  | some error =>
+      let failure := failureOfFs error
+      emitUploadAttempt scope? .whole 1 0 length attemptTrace?
+        (.failure (failureKindOf failure)) bytes
+      pure (.error failure)
   | none =>
       match result with
       | .ok () =>
+          emitUploadAttempt scope? .whole 1 0 length attemptTrace? .success bytes
           pure (.ok
             { bytesRead := length
               partCount := 1
               etag := none })
-      | .error failure => pure (.error (mapObjectFailure failure))
+      | .error failure =>
+          let mapped := mapObjectFailure failure
+          emitUploadAttempt scope? .whole 1 0 length attemptTrace?
+            (.failure (failureKindOf mapped)) bytes
+          pure (.error mapped)
 
 /-! ## Multipart part route -/
 
 private def uploadPartWithRetry (pooled : Pooled) (client : Blob.Client PooledM)
     (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (uploadId : String)
-    (part : Blob.S3.Multipart.PlannedPart) (options : Blob.Transfer.UploadOptions) :
+    (part : Blob.S3.Multipart.PlannedPart) (options : Blob.Transfer.UploadOptions)
+    (scope? : Option UploadScope) :
     IO (Except Blob.Transfer.Failure String) := do
+  let kind := Blob.Telemetry.AttemptKind.part part.partNumber
   let partScoped (failure : Blob.Transfer.Failure) : Blob.Transfer.Failure :=
     .part
       { partNumber := part.partNumber
@@ -234,24 +416,60 @@ private def uploadPartWithRetry (pooled : Pooled) (client : Blob.Client PooledM)
   let mut outcome : Option (Except Blob.Transfer.Failure String) := none
   let mut attempt := 1
   while attempt <= options.maxAttempts && outcome.isNone do
+    let attemptTrace? ←
+      match scope? with
+      | none => pure none
+      | some scope => startAttemptTrace? scope.observer scope.root
+    let attemptPooled :=
+      match attemptTrace? with
+      | some trace => pooled.withParent (some trace)
+      | none => pooled
     let failureSlot ← Std.Mutex.new (none : Option LeanIn.FS.FsError)
-    let source ← partBodySource file part.offset part.length failureSlot
+    let bytesRef? ←
+      match scope? with
+      | none => pure none
+      | some _ => some <$> IO.mkRef 0
+    let onBytes?
+      : Option (Nat → IO Unit) :=
+      match bytesRef? with
+      | none => none
+      | some ref =>
+          some fun count => do
+            ref.modify (· + count)
+            emitUploadPayload scope? kind attempt attemptTrace? count
+    let source ← partBodySource file part.offset part.length failureSlot onBytes?
     let result ←
-      runPooled pooled
+      runPooled attemptPooled
         (Blob.S3.Multipart.uploadPart client object uploadId part.partNumber
           (.source source))
+    let bytes ←
+      match bytesRef? with
+      | some ref => ref.get
+      | none => pure 0
     match ← failureSlot.atomically do return (← get) with
     | some error =>
-        outcome := some (.error (partScoped (failureOfFs error)))
+        let failure := failureOfFs error
+        emitUploadAttempt scope? kind attempt part.offset part.length attemptTrace?
+          (.failure (failureKindOf failure)) bytes
+        outcome := some (.error (partScoped failure))
     | none =>
         match result with
-        | .ok etag => outcome := some (.ok etag)
+        | .ok etag =>
+            emitUploadAttempt scope? kind attempt part.offset part.length attemptTrace?
+              .success bytes
+            outcome := some (.ok etag)
         | .error failure =>
+            let mapped := mapMultipartFailure failure
+            let attemptOutcome :=
+              Blob.Telemetry.Outcome.failure (failureKindOf mapped)
+            emitUploadAttempt scope? kind attempt part.offset part.length attemptTrace?
+              attemptOutcome bytes
             let retryable := retryableMultipart failure
             if retryable && attempt < options.maxAttempts then
+              emitUploadRetry scope? kind attempt attemptOutcome attemptTrace?
               pure ()
             else
-              outcome := some (.error (partScoped (mapMultipartFailure failure)))
+              outcome := some (.error (partScoped mapped))
     attempt := attempt + 1
   pure (outcome.getD (.error (partScoped (.options "maxAttempts must be positive"))))
 
@@ -262,7 +480,8 @@ private structure PartUploadState where
 
 private def uploadParts (pooled : Pooled) (client : Blob.Client PooledM)
     (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (uploadId : String)
-    (plan : Blob.S3.Multipart.Plan) (options : Blob.Transfer.UploadOptions) :
+    (plan : Blob.S3.Multipart.Plan) (options : Blob.Transfer.UploadOptions)
+    (scope? : Option UploadScope) :
     IO (Except Blob.Transfer.Failure (Array (Nat × String))) := do
   let parts := plan.parts
   let count := parts.size
@@ -301,7 +520,7 @@ private def uploadParts (pooled : Pooled) (client : Blob.Client PooledM)
               outcome := some missing
               running := false
           | some part =>
-              match ← uploadPartWithRetry pooled client file object uploadId part options with
+              match ← uploadPartWithRetry pooled client file object uploadId part options scope? with
               | .ok etag =>
                   state.atomically do
                     let current ← get
@@ -352,21 +571,23 @@ private def uploadParts (pooled : Pooled) (client : Blob.Client PooledM)
 
 private def multipartUpload (pooled : Pooled) (client : Blob.Client PooledM)
     (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef) (length : Nat)
-    (plan : Blob.S3.Multipart.Plan) (options : Blob.Transfer.UploadOptions) :
+    (plan : Blob.S3.Multipart.Plan) (options : Blob.Transfer.UploadOptions)
+    (scope? : Option UploadScope) :
     IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
-  match ← runPooled pooled (Blob.S3.Multipart.createMultipartUpload client object) with
+  let rootPooled := rootScopedUpload pooled scope?
+  match ← runPooled rootPooled (Blob.S3.Multipart.createMultipartUpload client object) with
   | .error failure => pure (.error (mapMultipartFailure failure))
   | .ok uploadId =>
-      match ← uploadParts pooled client file object uploadId plan options with
+      match ← uploadParts pooled client file object uploadId plan options scope? with
       | .error failure =>
           -- Abort is cleanup: its outcome is discarded so the original typed cause is returned.
           let _ ←
-            runPooled pooled
+            runPooled rootPooled
               (Blob.S3.Multipart.abortMultipartUpload client object uploadId)
           pure (.error failure)
       | .ok parts =>
           match ←
-            runPooled pooled
+            runPooled rootPooled
               (Blob.S3.Multipart.completeMultipartUpload client object uploadId parts) with
           | .error failure => pure (.error (mapMultipartFailure failure))
           | .ok () =>
@@ -379,7 +600,8 @@ private def multipartUpload (pooled : Pooled) (client : Blob.Client PooledM)
 
 private def uploadWithHandle (pooled : Pooled) (client : Blob.Client PooledM)
     (file : LeanIn.FS.File) (object : Blob.S3.ObjectRef)
-    (options : Blob.Transfer.UploadOptions) :
+    (options : Blob.Transfer.UploadOptions)
+    (scope? : Option UploadScope) :
     IO (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := do
   match ← runFile (LeanIn.FS.File.size file) with
   | .error error => pure (.error (failureOfFs error))
@@ -390,9 +612,15 @@ private def uploadWithHandle (pooled : Pooled) (client : Blob.Client PooledM)
       | .ok selection =>
           match selection with
           | .single selectedLength =>
-              singleUpload pooled client file object selectedLength
+              match scope? with
+              | some scope => scope.partCount.set 1
+              | none => pure ()
+              singleUpload pooled client file object selectedLength scope?
           | .multipart plan =>
-              multipartUpload pooled client file object length plan options
+              match scope? with
+              | some scope => scope.partCount.set plan.parts.size
+              | none => pure ()
+              multipartUpload pooled client file object length plan options scope?
 
 private def closeAndFinish {α : Type} (file : LeanIn.FS.File)
     (result : Except Blob.Transfer.Failure α) :
@@ -412,26 +640,43 @@ Runs in `PooledM` with the caller's signed client and `FileEnv` (caller-owned `B
 operation, so no caller computes or drives a worker lane; run it from an unpinned task. The
 single streaming `PUT` and multipart create/complete/abort run on the calling task, and multipart
 part attempts always run on `IO.asTask` workers even when `options.concurrency == 1`; those
-workers are unpinned tasks and call `runPooled` directly. -/
+workers are unpinned tasks and call `runPooled` directly.
+
+The optional trailing `observer` receives bounded transfer observations only when it is not
+inert: a transfer-start record at entry (before validation and planning) and one
+transfer-complete record on every exit with the bounded outcome, summed request payload bytes,
+planned part count, and retry count; one attempt record per single-`PUT` or part try with its
+request payload bytes and bounded outcome (including retries and local read failures); a retry
+record between a retryable failed part attempt and the next attempt; and a request payload
+record per nonzero body pull. A trace whose root parents multipart create/complete/abort and
+whose per-attempt span parents each single `PUT` or part `PUT` through `Pooled.withParent` is
+allocated only for a non-inert observer. An inert observer allocates no trace or counter, copies
+no pooled value, emits no record, and leaves the control flow and wire behavior unchanged. -/
 def uploadFile
     (client : Blob.Client Blob.Transport.Leanin.PooledM)
     (env : FileEnv)
     (object : Blob.S3.ObjectRef)
     (source : String)
-    (options : Blob.Transfer.UploadOptions := {}) :
+    (options : Blob.Transfer.UploadOptions := {})
+    (observer : Blob.Telemetry.Observer := {}) :
     Blob.Transport.Leanin.PooledM
       (Except Blob.Transfer.Failure Blob.Transfer.UploadResult) := fun pooled => do
-  match options.validate with
-  | .error failure => pure (.error failure)
-  | .ok () =>
-      match ← runFile (openUploadSource env source) with
-      | .error error => pure (.error (failureOfFs error))
-      | .ok file => do
-          let result ←
-            try
-              uploadWithHandle pooled client file object options
-            catch _ =>
-              pure (.error (.io "upload failed"))
-          closeAndFinish file result
+  let scope? ← startUploadScope? observer pooled
+  emitUploadStart scope?
+  let result ←
+    match options.validate with
+    | .error failure => pure (.error failure)
+    | .ok () =>
+        match ← runFile (openUploadSource env source) with
+        | .error error => pure (.error (failureOfFs error))
+        | .ok file => do
+            let result ←
+              try
+                uploadWithHandle pooled client file object options scope?
+              catch _ =>
+                pure (.error (.io "upload failed"))
+            closeAndFinish file result
+  emitUploadComplete scope? result
+  pure result
 
 end Blob.Transfer.Leanin

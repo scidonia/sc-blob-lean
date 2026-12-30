@@ -18,3 +18,6 @@ cd "$repo_root/tests/transfer-leanin-upload"
 lake build blob-transfer-leanin-upload-check
 lake exe blob-transfer-leanin-upload-check \
   "$artifacts/blob-transfer-leanin-upload-peer" "$artifacts"
+lake build blob-transfer-leanin-upload-telemetry-check
+lake exe blob-transfer-leanin-upload-telemetry-check \
+  "$artifacts/blob-transfer-leanin-upload-peer" "$artifacts"

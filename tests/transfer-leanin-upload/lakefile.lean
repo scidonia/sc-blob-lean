@@ -44,3 +44,8 @@ directory are passed as its arguments. -/
 lean_exe «blob-transfer-leanin-upload-check» where
   root := `UploadContract
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The upload telemetry contract consumer. -/
+lean_exe «blob-transfer-leanin-upload-telemetry-check» where
+  root := `UploadTelemetryContract
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

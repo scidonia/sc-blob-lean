@@ -28,7 +28,7 @@ The module exposes:
 | --- | --- | --- |
 | `UploadPlan` | `inductive`: `single (length : Nat)` or `multipart (plan : Blob.S3.Multipart.Plan)` | The upload mode chosen from a declared byte length and the shared upload options. |
 | `planUpload` | `Nat → Blob.Transfer.UploadOptions → Except Blob.Transfer.Failure UploadPlan` | Pure planning: validate the options, then select single or multipart; a multipart plan refusal returns `.uploadPlan`. |
-| `uploadFile` | `Blob.Client Blob.Transport.Leanin.PooledM → FileEnv → Blob.S3.ObjectRef → String → (options : Blob.Transfer.UploadOptions := {}) → PooledM (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)` | Upload the local file at the source path to the object through the pooled LeanIn transport (default protocol preference `.http1`). |
+| `uploadFile` | `Blob.Client Blob.Transport.Leanin.PooledM → FileEnv → Blob.S3.ObjectRef → String → (options : Blob.Transfer.UploadOptions := {}) → (observer : Blob.Telemetry.Observer := {}) → PooledM (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)` | Upload the local file at the source path to the object through the pooled LeanIn transport (default protocol preference `.http1`), with an optional transfer observation observer. |
 
 `UploadPlan` derives `Repr`, `BEq`, and `DecidableEq`.
 
@@ -38,10 +38,14 @@ def uploadFile
     (env : FileEnv)
     (object : Blob.S3.ObjectRef)
     (source : String)
-    (options : Blob.Transfer.UploadOptions := {}) :
+    (options : Blob.Transfer.UploadOptions := {})
+    (observer : Blob.Telemetry.Observer := {}) :
     Blob.Transport.Leanin.PooledM
       (Except Blob.Transfer.Failure Blob.Transfer.UploadResult)
 ```
+
+The trailing `observer` defaults to the inert `{}`, so an existing call that omits it is unchanged;
+see "Transfer telemetry" below.
 
 `uploadFile` runs in `PooledM` (`ReaderT Pooled IO`) and creates no clock, client, transport, or
 blocking pool. The caller supplies the signed `Blob.Client PooledM`, the `FileEnv` (caller-owned
@@ -157,6 +161,62 @@ underlying failure. The retry decision itself is made on the raw multipart failu
 wrapping. Abort is cleanup: its result is discarded, so an abort failure never replaces the
 original part failure. A completion failure does not trigger an abort.
 
+## Transfer telemetry
+
+`uploadFile` accepts a trailing defaulted `(observer : Blob.Telemetry.Observer := {})`. The seam
+is documented in `docs/transfer-leanin.md`; every record contains only bounded values (numbers,
+bounded constructors, counts, a trace context, and a logical destination role), never a URL, path,
+object key, header, credential, token, upload identifier, signature, or free-form provider text.
+
+When `Blob.Telemetry.Observer.isInert observer` is `true` (the default), `uploadFile` allocates no
+trace or byte/part/retry counters, emits no callback, sets no HTTP parent through
+`Pooled.withParent`, and leaves the request sequence, file reads, result, and failures unchanged.
+When the observer is non-inert, `uploadFile` reads the configured destination role with
+`Pooled.destinationRole` and allocates one process-wide monotone transfer trace and root span from
+a mutex-protected counter (no clock, socket, or randomness; nonzero lowercase hexadecimal ids) and
+one attempt span per single-`PUT` or part try under the same trace id:
+
+- `onTransferStart : TransferStart → IO Unit` fires once at entry, before option validation and
+  source opening, with `direction := .upload`, the root `trace`, and the configured
+  `destinationRole` (the planned counts are not known at entry and stay `none`).
+- A single streaming `PUT` is one `AttemptObservation` through `onAttempt` with `kind := .whole`,
+  `attempt := 1`, `offset := 0`, `length` equal to the file size, the bounded `outcome`, `bytes :=
+  { requestBytes := pulled }` counting the body octets pulled from the source, the attempt `trace`,
+  and `destinationRole`.
+- Each multipart part try is one `AttemptObservation` with `kind := .part partNumber`,
+  one-based `attempt := 1 .. options.maxAttempts`, `offset` and `length` from the planned part,
+  the bounded `outcome`, the pulled request payload bytes, the attempt `trace`, and
+  `destinationRole`. An attempt observation is emitted for every attempt whether it succeeds, fails
+  retryably, is exhausted, or fails while reading the local file.
+- `onRetry : RetryObservation → IO Unit` fires between a retryable failed part attempt and the next
+  attempt, with `kind`, the failed `attempt`, `nextAttempt := attempt + 1`, the failed attempt's
+  bounded `outcome` and `trace`, and `destinationRole`.
+- Each nonzero request body pull emits a `PayloadObservation` through `onPayload` with the attempt
+  `kind` and `attempt`, `direction := .request`, the pulled byte count, the attempt `trace`, and
+  `destinationRole`.
+- `onTransferComplete : TransferComplete → IO Unit` fires once on every exit path after start
+  (including validation, open, size, plan, upload, close, and cancellation failures), with
+  `direction := .upload`, the bounded `outcome`, `bytes := { requestBytes := total }`, the planned
+  `partCount` (`0` when validation, source open, size, or planning fails before selection; `1` for
+  single `PUT`; the planned part count for multipart), the cumulative `retries`, the root `trace`,
+  and `destinationRole`.
+- Multipart create, complete, and abort are transport operations rather than part attempts; they
+  run through `pooled.withParent (some rootTrace)` so their HTTP records parent to the transfer
+  root span. Each single `PUT` or part `PUT` runs through `pooled.withParent (some attemptTrace)`,
+  so its HTTP client lifecycle records a `parent` equal to the attempt span.
+
+Failure kinds are bounded: `.options` for option refusals, `.uploadPlan` for multipart-plan
+refusals, `.io` for file or fallback failures, `.cancelled` for cancellation (including transport
+`.protocol .cancelled`), `.transport` for other transport failures, `.service` (nullary) for a
+service failure (provider code and message are not copied), `.object` for other object or
+multipart failures. `.other` is part of the vocabulary but the current failure mapping produces
+none. A failed part attempt maps its underlying failure through the same vocabulary (`.part`
+unwraps to the inner failure), and the returned typed
+`Failure.part` still carries its part identity and underlying failure unchanged.
+
+The pooled upload route is the only upload route that carries `Blob.Telemetry`; the async LeanIn
+transport route keeps its own transport telemetry, and no async upload API exists.
+
 ## Worker-lane pool precondition
 
 `uploadFile` runs from an unpinned task with a `Pooled` built by
@@ -227,14 +287,23 @@ nix develop path:$PWD -c tests/transfer-leanin-upload/run.sh
 ```
 
 The script compiles a loopback HTTP/1.1 peer bound only to `127.0.0.1`, builds the contract
-executable, and runs it; it prints one `PASS` or `FAIL` line per assertion and exits nonzero on
-a mismatch. A silently skipped case is a defect. The suite drives the public `planUpload` and
+executables, and runs them; each prints one `PASS` or `FAIL` line per assertion and exits nonzero
+on a mismatch. A silently skipped case is a defect. The suite drives the public `planUpload` and
 `uploadFile` boundary from unpinned callers over started-carrier pools built with `Pooled.create`
-(each scenario closes its pool with `Pooled.close` before stopping the carriers) and covers a single
-streaming `PUT` including a zero-length file, concurrent multipart upload with a retried part and
-completion, abort on part failure with the typed part-scoped service failure, and option/plan
-refusals before any request (plus an affirmative control), plus a two-worker unpinned multipart
-upload with concurrency two over `Pooled.Config{ maxConnections := 1 }`.
+(each scenario closes its pool with `Pooled.close` before stopping the carriers). The existing
+upload contract (`UploadContract.lean`, 144 checks) covers a single streaming `PUT` including a
+zero-length file, concurrent multipart upload with a retried part and completion, abort on part
+failure with the typed part-scoped service failure, and option/plan refusals before any request
+(plus an affirmative control), plus a two-worker unpinned multipart upload with concurrency two
+over `Pooled.Config{ maxConnections := 1 }`. The upload telemetry contract
+(`UploadTelemetryContract.lean`, 1215 checks; scenarios ULT1–ULT6 in
+`tests/transfer-leanin-upload/UploadTelemetry.contract.md`) covers the inert default (no
+callbacks, unchanged result and peer requests, HTTP `parent` remains `none`), single `PUT`
+`.whole` start/attempt/complete ordering, payload bytes and success outcome, multipart part
+attempts with payload bytes and a retry observation plus terminal success (`up2`), exhausted
+multipart part failure with all attempts, retry, terminal failure kind and preserved `Failure.part`
+(`up3`), record redaction with same-run affirmative marker controls, and attempt-span parenting of
+HTTP lifecycles plus root parenting of create/complete/abort and `destinationRole` on both seams.
 
 The package builds with:
 

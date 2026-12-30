@@ -88,14 +88,15 @@ body and applies no body bound.
 The same import root `BlobTransportLeanin` also exports a pooled route over the multi-worker
 `TransportLeanin.Client`. Its names live in `Blob.Transport.Leanin`: `Pooled`, `Pooled.Config`,
 `PooledM`, `runPooled`, `Pooled.create`, `Pooled.close`, `Pooled.workerCount`,
-`Pooled.maxConnections`, and `instance : Blob.Transport PooledM`, plus the error-mapping entries
+`Pooled.maxConnections`, `Pooled.withParent`, `Pooled.destinationRole`, and
+`instance : Blob.Transport PooledM`, plus the error-mapping entries
 `errorOf`, `clientErrorOf`, `sessionFailureOf`, and `streamPolicyErrorOf`. `errorOf` is defined in
 `BlobTransportLeanin/Pooled.lean` and re-exported by the root module, so the LeanIn routes
 share one failure classification.
 
 | Entry point | Purpose |
 | --- | --- |
-| `Pooled` | Opaque pooled transport; carries the upstream client, the caller's controls factory, executor, worker count, configured connection limit, round-robin counter, and closed marker. No public constructor or eliminator exposes the client, executor, or configuration. |
+| `Pooled` | Opaque pooled transport; carries the upstream client, the caller's controls factory, executor, worker count, configured connection limit, round-robin counter, closed marker, and optional explicit per-call trace parent. No public constructor or eliminator exposes the client, executor, or configuration. |
 | `Pooled.Config` | Connection, bounds, and client configuration (fields below). |
 | `PooledM : Type → Type` | `ReaderT Pooled IO`, the pooled transport effect. |
 | `runPooled : Pooled → PooledM α → IO α` | Run one class action with the pooled transport. |
@@ -103,6 +104,8 @@ share one failure classification.
 | `Pooled.close : Pooled → IO (Option TransportLeanin.Client.Error)` | Drains and closes the client from an unpinned caller, releasing shared origin-pool references; returns its first typed close failure or `none` idempotently. |
 | `Pooled.workerCount : Pooled → Nat` | Number of worker lanes in the pool's executor. |
 | `Pooled.maxConnections : Pooled → Nat` | Configured per-worker HTTP/1.1 connection limit. |
+| `Pooled.withParent : Pooled → Option Http.Telemetry.TraceContext → Pooled` | Returns an immutable copy sharing the client, controls, executor, counters, and configuration, whose subsequent `Client.run` and `Client.openStream` calls pass `parent` as `CallOptions.parent`; `none` clears the explicit parent and the original keeps its own. |
+| `Pooled.destinationRole : Pooled → Option Http.Telemetry.DestinationRole` | Reads back the configured bounded logical destination role (default `none`). |
 | `instance : Blob.Transport PooledM` | `buffered` runs `Client.run`; `streaming` opens a stream through `Client.openStream` with the configured protocol preference, body-retention, and coalescing settings. |
 
 `Pooled.Config` carries the client's connection, bounds, and lifecycle settings:
@@ -129,9 +132,13 @@ share one failure classification.
 attempt (`retry.maxAttempts := 1`), no redirect following (`redirectLimits.maxRedirects := 0`), no
 profile or signer, `now := pure 0`, and `telemetry := config.telemetry`; the blob layer sends one
 request and the caller applies retry or redirect decisions from `Blob.Driver`. Every pooled
-`Client.run` and `Client.openStream` call passes `{ destinationRole := config.destinationRole }`
-as its `CallOptions`, leaving `parent` and `requestId?` unset. `Client.new` validates
-same-executor and closed-pool refusals.
+`Client.run` and `Client.openStream` call passes `{ parent := impl.parent, destinationRole :=
+config.destinationRole }` as its `CallOptions`, leaving `requestId?` unset. `impl.parent` is
+`none` by default and is set only through `Pooled.withParent`, which returns an immutable copy
+sharing the upstream client, controls, executor, counters, and configuration; the original keeps
+its own parent, `none` clears the explicit parent, and with `parent := none` every pooled call
+behaves as before. `Pooled.destinationRole` reads `config.destinationRole` back. `Client.new`
+validates same-executor and closed-pool refusals.
 
 ### Caller-owned carriers and worker lanes
 
@@ -268,7 +275,11 @@ close-on-abandon, pre-signalled stop refusal, and explicit HTTP/2 error semantic
 Cleartext HTTP/2 single-range downloads for both retention settings and
 the actual H2 DATA coalescing on/off observation are covered by the benchmark harness's `h2c`
 lanes (`h2-nonretaining`, `h2-nonretaining-coalesce`, `h2-retaining`), not by this loopback
-suite.
+suite. `Pooled.withParent` and `Pooled.destinationRole` are additionally exercised over the
+loopback peer by the transfer seam suite `tests/transfer-leanin-download/run.sh`
+(`SeamContract.lean`, TS2–TS4), which checks inert defaults, explicit parent forwarding on
+buffered `HEAD` and streaming `GET`, clearing with `withParent none`, and role readback with
+unchanged wire requests.
 
 ## Async client-backed transport
 
@@ -478,7 +489,8 @@ record.
   does not affect pool keys or connection sharing, and differing observers or roles still share
   an `OriginPool` connection. Ambient typed `Task.Local` parents are captured upstream on async
   caller-lane calls; the pooled blocking bridge does not propagate a caller `Task.Local`, so the
-  parent stays `none` there. `BlobTransportStd` and the legacy direct `LeaninM`
+  parent stays `none` there unless an explicit parent is set with `Pooled.withParent` (forwarded
+  as `CallOptions.parent`, default `none`). `BlobTransportStd` and the legacy direct `LeaninM`
   `openExchange`/`openStream` routes remain untelemetried.
 - A raw TCP end is not an HTTP end for TLS: only the session's clean `close_notify` reaches the
   engine as an end of input, and a truncated stream is a typed TLS failure.
